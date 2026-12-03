@@ -1,0 +1,3161 @@
+import asyncio
+import logging
+import os
+import re
+import time
+from datetime import date
+from pathlib import Path
+
+from dotenv import load_dotenv
+from telethon import Button, TelegramClient, events
+
+from . import agent, db, sheets
+from .scheduler import (CLIENT_DELIVERY_TEXT_LIMIT, DEFAULT_COMPLETION_TEXT, DEFAULT_REVISION_REPLY_TEXT,
+                        completion_text)
+from .pricing import writer_payout
+from .tg_limits import send_long_message
+
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger(__name__)
+
+SESSIONS_DIR = Path(__file__).resolve().parent.parent / "data"
+DELIVERABLES_DIR = Path(__file__).resolve().parent.parent / "data" / "deliverables"
+
+# Как часто control-бот проверяет новые заказы/правки/эскалации/оплаты — каждый
+# тик почти всегда no-op (дешёвые SELECT'ы по data/bot.db), короткий интервал
+# держит задержку уведомления сотрудника/админа в пределах минуты вместо
+# прежних 15 (см. также bot/scheduler.py — та же логика на стороне персоны).
+SCHEDULER_INTERVAL_SECONDS = 60
+
+FIELD_ORDER = ["work_type", "topic", "deadline", "originality", "methodics", "wishes", "referral"]
+
+FIELD_ICONS = {
+    "work_type": "📚",
+    "topic": "📝",
+    "deadline": "⏰",
+    "originality": "🎓",
+    "methodics": "📎",
+    "wishes": "💬",
+    "referral": "🤝",
+}
+
+# (иконка, человекочитаемая метка) на каждый статус заказа — полный список значений
+# status см. в bot/agent.py (stage_instruction). Неизвестный статус просто
+# показывается как есть, с нейтральной иконкой — на случай нового статуса,
+# который забыли сюда добавить.
+STATUS_LABELS = {
+    "collecting": ("📝", "Сбор данных"),
+    "quoted": ("💬", "Названа цена"),
+    "discount_offered": ("🎁", "Предложена скидка"),
+    "awaiting_prepayment": ("⏳", "Ждём предоплату"),
+    "in_progress": ("🛠", "В работе"),
+    "awaiting_final_payment": ("💳", "Ждём доплату"),
+    "awaiting_final_release": ("📦", "Файлы отправляются"),
+    "completed": ("✅", "Завершён"),
+    "revision_requested": ("🔧", "Правки переданы исполнителю"),
+    "revision_in_progress": ("🔧", "Правки в работе"),
+    "declined": ("🚫", "Отказано (техническая тема)"),
+}
+
+MENU_PAGE_SIZE = 6  # элементов на страницу в /start-/menu навигации (см. _render_category_page ниже)
+
+
+# Двухшаговые диалоги с админом (/add_writer, /remove_writer, причина «На
+# доработку», файл-замена) хранятся в db.pending_admin_input, а не в памяти
+# процесса — переживает рестарт control-бота между вопросом и ответом
+# (issues.md #6). kind ∈ {"add_writer", "remove_writer", "reject_delivery",
+# "reject_reply", "replace_delivery", "replace_reply", "submit_work", "submit_reply"}.
+
+
+def _admin_ids() -> set[int]:
+    raw = os.environ.get("ADMIN_TELEGRAM_IDS", "")
+    ids = {int(x.strip()) for x in raw.split(",") if x.strip()}
+    ids |= {s["telegram_id"] for s in db.list_staff("admin")}
+    return ids
+
+
+def _worker_ids() -> set[int]:
+    """.env — исходный список на запуске; db.staff — те, кого добавили динамически
+    через /add_writer, без правки .env и рестарта (см. также _admin_ids)."""
+    raw = os.environ.get("WORKER_TELEGRAM_IDS", "")
+    ids = {int(x.strip()) for x in raw.split(",") if x.strip()}
+    ids |= {s["telegram_id"] for s in db.list_staff("worker")}
+    return ids
+
+
+def _role_for(sender_id: int) -> str | None:
+    """'admin' wins if the ID is in both lists — admins can do everything a
+    worker can (claim/deliver/reply) plus see client identity/money and use
+    admin-only commands."""
+    if sender_id in _admin_ids():
+        return "admin"
+    if sender_id in _worker_ids():
+        return "worker"
+    return None
+
+
+def _is_authorized(sender_id: int) -> bool:
+    return _role_for(sender_id) is not None
+
+
+def _claimant(session: dict) -> int | None:
+    """Кому слать уведомления по заказу: claimed_by, если этот человек ещё в команде.
+    Снятый через /remove_writer (или убранный из .env) исполнитель остаётся в
+    claimed_by, пока админ не сделает /reassign или /unclaim, но ни правок клиента,
+    ни его файлов, ни других сообщений по заказу больше не получает (issues.md #25)."""
+    claimed_by = session.get("claimed_by")
+    return claimed_by if claimed_by and _is_authorized(claimed_by) else None
+
+
+# Статусы, в которых у заказа есть живая работа для исполнителя — только их можно
+# передать другому (/reassign) или вернуть в свободные (/unclaim).
+_REASSIGNABLE_STATUSES = ("in_progress", "revision_requested", "revision_in_progress")
+
+
+def _other_orders_lines(session: dict, role: str) -> list[str]:
+    """У клиента несколько открытых заказов сразу (issues.md #36) — карточка говорит, какой
+    это из них, чтобы команда не путала их и не удивлялась второму заказу того же клиента.
+    Админу — ещё и остальные заказы (id и стадия). Один заказ — ничего, карточка как раньше."""
+    if not session.get("order_id") or "persona" not in session:
+        return []
+    orders = db.list_chat_orders(session["persona"], session["chat_id"])
+    if not agent._is_multi(orders):
+        return []
+    labels = agent._order_labels(orders)
+    live = agent._live_orders(orders)
+    lines = [f"🗂 Открытых заказов у клиента: {len(live)} — это «{labels.get(session['order_id'], '?')}»"]
+    if role == "admin":
+        for o in live:
+            if o["order_id"] == session["order_id"]:
+                continue
+            icon, label = STATUS_LABELS.get(o.get("status"), ("🔘", o.get("status")))
+            lines.append(f"   • «{labels.get(o['order_id'])}» {o['order_id']} — {icon} {label}")
+    return lines
+
+
+def _chat_claimants(persona: str, chat_id: int) -> dict[int, list[str]]:
+    """Исполнители, у которых в этом чате есть живая работа: {telegram_id: [order_id, ...]}.
+    Пауза — на весь чат (issues.md #36), поэтому предупреждать о ней нужно всех их, а не
+    только исполнителя заказа в фокусе."""
+    result: dict[int, list[str]] = {}
+    for order in db.list_chat_orders(persona, chat_id):
+        if order.get("status") not in _REASSIGNABLE_STATUSES:
+            continue
+        claimant = _claimant(order)
+        if claimant:
+            result.setdefault(claimant, []).append(order["order_id"])
+    return result
+CORRECTION_NOTIFY_ALERT_AFTER = 3
+# Сколько неудачных отправок клиенту подряд (scheduler._send_failed) до алерта админам.
+CLIENT_SEND_ALERT_AFTER = 3
+
+
+def _save(session: dict) -> None:
+    """Сохраняет сессию целиком (см. agent._persist — тот же приём: всё, что не
+    входит в основные messages/collected/greeted/done, уходит как есть)."""
+    db.persist_session(session["persona"], session["chat_id"], session)
+
+
+def _format_order(session: dict, role: str) -> str:
+    """Админ видит всё, включая кто клиент и сколько денег. Исполнитель видит
+    только содержание работы — тип, тему, срок, файлы, статус — без личности
+    клиента и без цены. Иконки — только оформление; специально НЕ используем
+    Telegram-разметку (**bold** и т.п.) здесь, потому что часть полей — это
+    свободный текст клиента, и разметка в чужом вводе могла бы что-нибудь
+    сломать или создать поддельную кликабельную ссылку в клиенте админа."""
+    collected = session["collected"]
+    lines = [f"📄 Заказ {session['order_id']} ({session['persona']})"]
+    if role == "admin":
+        lines.append(f"👤 Клиент: {session.get('client_username') or '(без username)'} (chat_id {session['chat_id']})")
+    lines.extend(_other_orders_lines(session, role))
+    lines.append("")
+
+    for field in FIELD_ORDER:
+        value = collected.get(field)
+        if value:
+            icon = FIELD_ICONS.get(field, "•")
+            suffix = ""
+            if field == "deadline":
+                suffix = _deadline_suffix(value)
+            lines.append(f"{icon} {agent.FIELD_LABELS.get(field, field)}: {value}{suffix}")
+
+    files = _uploaded_files(session["persona"], session["chat_id"], session.get("order_started_at"), session.get("order_id"))
+    if files:
+        lines.append(f"📂 Файлов от клиента: {len(files)}")
+    if session.get("claimed_at"):
+        lines.append(f"🕒 Взято в работу: {session['claimed_at']}")
+    if role == "admin" and session.get("claimed_by") and _claimant(session) is None:
+        lines.append(f"⚠️ Исполнитель больше не в команде — передайте заказ: /reassign {session['order_id']} @username")
+
+    if role == "admin" and (session.get("price") is not None or session.get("prepaid_amount") is not None):
+        lines.append("")
+        if session.get("price") is not None:
+            lines.append(f"💰 Цена: {session['price']} ₽")
+        if session.get("prepaid_amount") is not None:
+            lines.append(f"💵 Уже оплачено: {session['prepaid_amount']} ₽")
+
+    lines.append("")
+    status_icon, status_label = STATUS_LABELS.get(session["status"], ("🔘", session["status"]))
+    lines.append(f"{status_icon} Статус: {status_label}")
+    # «В работе» у исполнителя без кнопки сдачи иначе выглядит как поломка — поясняем,
+    # что работа уже сдана и ждёт админа (или одобрена и ждёт отправки клиенту).
+    if session["status"] == "in_progress" and session.get("delivered_at"):
+        lines.append("✅ Сдано, одобрено — уйдёт клиенту на ближайшем тике" if session.get("deliverable_approved")
+                     else "🔎 Сдано, ждёт проверки администратора")
+    if session["status"] in ("revision_requested", "revision_in_progress") and session.get("worker_replied_at"):
+        lines.append("✅ Ответ на правки одобрен — уйдёт клиенту на ближайшем тике" if session.get("worker_reply_approved")
+                     else "🔎 Ответ на правки ждёт проверки администратора")
+        if (session.get("correction_requested_at") or "") >= session["worker_replied_at"]:
+            lines.append("➕ Клиент дописал правки после этого ответа — после отправки они вернутся исполнителю")
+    if session.get("correction_urgent") and session["status"] in ("revision_requested", "revision_in_progress"):
+        lines.append("🚨 Правки отмечены как срочные")
+    return "\n".join(lines)
+
+
+def _uploaded_files(persona: str, chat_id: int, since: str | None = None,
+                    order_id: str | None = None) -> list[str]:
+    """Файлы, присланные этим клиентом методисту/боту. data/uploads/<persona>/
+    <chat_id>/ не разбита по заказам физически (в отличие от DELIVERABLES_DIR,
+    которая хранится под order_id) — она копится за все заказы этого чата
+    подряд. Без фильтра по времени файл из уже завершённого прошлого заказа
+    того же клиента продолжал бы всплывать в бродкасте/дашбордах следующего
+    (issues.md #12). `since` — session['order_started_at'] вызывающей стороны;
+    None (сессия ещё не проставила штамп — старые записи до этого поля) не
+    фильтрует ничего, как и раньше."""
+    upload_dir = agent.UPLOADS_DIR / persona / str(chat_id)
+    if not upload_dir.exists():
+        return []
+    # С issues.md #36 у клиента может быть несколько открытых заказов сразу, и отсечка по времени
+    # отдала бы исполнителю файлы параллельного заказа. Новые файлы помечены заказом, к которому
+    # их отнёс ход агента (db.order_files): помеченные отдаём только своему заказу; без пометки
+    # (пришли до #36) — по-старому, по времени.
+    tags = db.file_order_tags(persona, chat_id) if order_id else {}
+    since_epoch = time.mktime(time.strptime(since, "%Y-%m-%d %H:%M:%S")) if since else None
+    files = []
+    for p in upload_dir.iterdir():
+        if not p.is_file():
+            continue
+        tagged = tags.get(str(p))
+        if tagged is not None:
+            if tagged == order_id:
+                files.append(str(p))
+            continue
+        if since_epoch is not None and p.stat().st_mtime < since_epoch:
+            continue
+        files.append(str(p))
+    return files
+
+
+async def _staff_text(client: TelegramClient) -> str:
+    """Текст команды — общий для /list_staff и раздела «Команда» в /start-меню.
+    Везде — @username/имя через _display_name, а не голый telegram_id (команда
+    попросила: никаких id в упоминаниях коллег)."""
+    env_admin_ids = {int(x.strip()) for x in os.environ.get("ADMIN_TELEGRAM_IDS", "").split(",") if x.strip()}
+    env_worker_ids = {int(x.strip()) for x in os.environ.get("WORKER_TELEGRAM_IDS", "").split(",") if x.strip()}
+    dynamic = db.list_staff()
+
+    lines = ["👥 Команда:"]
+    unresolved = False
+
+    def _track(name: str) -> str:
+        nonlocal unresolved
+        if name.startswith("id "):
+            unresolved = True
+        return name
+
+    if env_admin_ids:
+        names = [_track(await _display_name(client, i)) for i in sorted(env_admin_ids)]
+        lines.append("Админы (.env, статично): " + ", ".join(names))
+    if env_worker_ids:
+        names = [_track(await _display_name(client, i)) for i in sorted(env_worker_ids)]
+        lines.append("Исполнители (.env, статично): " + ", ".join(names))
+    if dynamic:
+        lines.append("\nДобавлены через /add_writer (снять — /remove_writer):")
+        for s in dynamic:
+            label = f"@{s['username']}" if s["username"] else _track(await _display_name(client, s["telegram_id"]))
+            lines.append(f"  {label} — {s['role']}")
+    else:
+        lines.append("\nЧерез /add_writer никто не добавлен.")
+
+    if unresolved:
+        lines.append(
+            "\nℹ️ Для кого-то из команды не удалось определить имя — Telegram не "
+            "даёт боту искать профиль того, кто ему ни разу не писал. Пусть пришлёт "
+            "этому боту /start один раз, после этого имя определится само."
+        )
+    return "\n".join(lines)
+
+
+def _order_line(session: dict) -> str:
+    """Короткая подпись заказа для кнопки в списке (свободные/мои/все в
+    работе) — полную карточку показывает drill-in (см. _render_item). Тема
+    обрезается, чтобы не упереться в лимит длины текста инлайн-кнопки."""
+    work_type = session["collected"].get("work_type") or "Без типа"
+    topic = session["collected"].get("topic")
+    deadline = session["collected"].get("deadline")
+    label = work_type
+    if topic:
+        short_topic = topic if len(topic) <= 24 else topic[:23] + "…"
+        label += f": {short_topic}"
+    if deadline and len(label) < 40:
+        label += f" — {deadline}"
+    return label
+
+
+async def _display_name(client: TelegramClient, telegram_id: int) -> str:
+    """@username если есть, иначе имя, иначе просто id — для любого места, где
+    команде показывают, кто из своих что сделал (кто взял заказ, какой админ
+    переиграл решение, список команды), вместо голого числового telegram_id.
+    Резолвится через client.get_entity, которое падает для .env-админов, ни разу
+    не писавших этому боту (Telegram не отдаёт такую сущность боту) — тогда
+    просто остаётся id, как и раньше."""
+    try:
+        entity = await client.get_entity(telegram_id)
+    except Exception:
+        return f"id {telegram_id}"
+    if getattr(entity, "username", None):
+        return f"@{entity.username}"
+    name = " ".join(filter(None, [getattr(entity, "first_name", None), getattr(entity, "last_name", None)]))
+    return name or f"id {telegram_id}"
+
+
+async def _apply_claim(client: TelegramClient, order_id: str, sender_id: int) -> bool:
+    """Общая логика для /claim и кнопки «Взять заказ»: атомарный захват, короткое
+    "занято" — остальным подписчикам (чтобы не пытались забрать тот же заказ), и
+    отдельно ОБОИМ админам — полная карточка заказа с указанием, кто его взял.
+    Второе не зависит от /subscribe (как и все остальные admin-уведомления в этом
+    файле) — админы должны видеть это, даже если ни разу не подписывались сами."""
+    won = db.claim_order(order_id, sender_id)
+    if not won:
+        return False
+    claimant_name = await _display_name(client, sender_id)
+    for telegram_id in db.list_subscribers():
+        if telegram_id == sender_id:
+            continue
+        try:
+            await client.send_message(telegram_id, f"Заказ {order_id} забрал(а) {claimant_name}.")
+        except Exception:
+            logger.exception("Failed to notify subscriber=%s about claim", telegram_id)
+
+    order = db.get_order(order_id)
+    if order:
+        admin_text = f"Заказ {order_id} взял(а) в работу {claimant_name}.\n\n{_format_order(order, 'admin')}"
+        for admin_id in _admin_ids():
+            if admin_id == sender_id:
+                continue
+            try:
+                await client.send_message(admin_id, admin_text)
+            except Exception:
+                logger.exception("Failed to notify admin=%s about claim order_id=%s", admin_id, order_id)
+    return True
+
+
+async def _resolve_staff(client: TelegramClient, arg: str, sender_id: int) -> int | None:
+    """Аргумент /reassign: «me»/«я», числовой Telegram ID или @username. Возвращает
+    telegram_id, только если это действующий член команды (иначе None)."""
+    arg = arg.strip()
+    if arg.lower() in ("me", "я"):
+        return sender_id
+    arg = arg.lstrip("@")
+    target_id = None
+    if arg.lstrip("-").isdigit():
+        target_id = int(arg)
+    else:
+        for s in db.list_staff():
+            if s["username"] and s["username"].lower() == arg.lower():
+                target_id = s["telegram_id"]
+                break
+        if target_id is None:
+            try:
+                target_id = (await client.get_entity(arg)).id
+            except Exception:
+                return None
+    return target_id if _is_authorized(target_id) else None
+
+
+async def _apply_reassign(client: TelegramClient, order_id: str, new_id: int | None,
+                          actor_id: int) -> tuple[dict | None, str | None]:
+    """/reassign (new_id — новый исполнитель) и /unclaim (new_id=None — обратно в
+    свободные, заказ снова уйдёт подписчикам с кнопкой «Взять»). Нужны в первую
+    очередь после /remove_writer: без них заказы снятого исполнителя зависали
+    (issues.md #25). Возвращает (order, None) или (None, текст ошибки)."""
+    order = db.get_order(order_id)
+    if order is None:
+        return None, "Нет такого заказа."
+    if order["status"] not in _REASSIGNABLE_STATUSES:
+        return None, f"Заказ в статусе «{order['status']}» — передавать по нему нечего."
+    old_id = order.get("claimed_by")
+    if new_id is None:
+        if not old_id:
+            return None, "Заказ и так свободен."
+        if order["status"] != "in_progress":
+            return None, (
+                "Заказ на правках — в свободные его не вернуть (кнопки «Взять» для правок нет). "
+                f"Передайте конкретному исполнителю: /reassign {order_id} @username или /reassign {order_id} me."
+            )
+        if order.get("delivered_at"):
+            return None, (
+                "Работа по заказу уже сдана и ждёт проверки — сначала одобрите или верните её, "
+                f"либо передайте конкретному исполнителю: /reassign {order_id} @username."
+            )
+    elif new_id == old_id:
+        return None, "Заказ и так закреплён за этим исполнителем."
+
+    if old_id:
+        await _submit_cancel(old_id, order_id)  # брошенный черновик сдачи прежнего исполнителя
+
+    order["claimed_by"] = new_id
+    order["claimed_at"] = time.strftime("%Y-%m-%d %H:%M:%S") if new_id else None
+    order["orphan_alerted"] = False
+    order["correction_notify_failures"] = 0
+    if new_id is None:
+        order["broadcast_sent"] = False  # _broadcast_new_orders разошлёт его заново как свободный
+    elif order["status"] == "revision_in_progress" and not order.get("worker_replied_at"):
+        # Новому исполнителю нужны сами правки и кнопка ответа — их пришлёт
+        # _notify_corrections на ближайшем тике.
+        order["status"] = "revision_requested"
+        order["correction_notified"] = False
+    _save(order)
+
+    actor_name = await _display_name(client, actor_id)
+    old_name = await _display_name(client, old_id) if old_id else "никто"
+    new_name = await _display_name(client, new_id) if new_id else "свободные заказы"
+
+    if old_id and old_id != actor_id and _is_authorized(old_id):
+        try:
+            await client.send_message(
+                old_id,
+                f"Заказ {order_id} снят с вас администратором — сдавать по нему больше ничего не нужно.",
+            )
+        except Exception:
+            logger.exception("Failed to notify previous claimant=%s about reassign order_id=%s", old_id, order_id)
+
+    if new_id and new_id != actor_id:
+        role = _role_for(new_id) or "worker"
+        text = f"Вам передан заказ {order_id}:\n{_format_order(order, role)}"
+        if order["status"] == "revision_requested":
+            text += "\n\nПо заказу есть правки клиента — они придут следующим сообщением."
+        elif order.get("delivered_at") or order.get("worker_replied_at"):
+            text += "\n\nПрежний исполнитель уже сдал результат, он на проверке у администратора. " \
+                    "Если его вернут на доработку — уведомление придёт вам."
+        try:
+            await _send_card(client, new_id, text, _my_order_buttons(order, new_id))
+        except Exception:
+            logger.exception("Failed to notify new claimant=%s about reassign order_id=%s", new_id, order_id)
+
+    for admin_id in _admin_ids():
+        if admin_id == actor_id:
+            continue
+        try:
+            await client.send_message(admin_id, f"Заказ {order_id}: {actor_name} передал(а) его — {old_name} → {new_name}.")
+        except Exception:
+            logger.exception("Failed to notify admin=%s about reassign order_id=%s", admin_id, order_id)
+
+    return order, None
+
+
+def _removed_writer_orders_view(telegram_id: int) -> tuple[str, list | None]:
+    """Хвост ответа на /remove_writer: открытые заказы снятого человека и как их
+    передать. Правки и файлы клиентов по ним он больше не получает (_claimant)."""
+    orders = [o for o in db.list_claimed_orders(telegram_id) if o["status"] in _REASSIGNABLE_STATUSES]
+    if not orders:
+        return "\n\nОткрытых заказов за ним нет.", None
+    lines = [f"\n\n⚠️ За ним остались открытые заказы ({len(orders)}) — их нужно передать:"]
+    rows = []
+    for o in orders:
+        status_label = STATUS_LABELS.get(o["status"], ("", o["status"]))[1]
+        lines.append(f"• {o['order_id']} — {_order_line(o)} ({status_label})")
+        if o["status"] == "in_progress" and not o.get("delivered_at"):
+            rows.append([Button.inline(f"↩️ {o['order_id']} → в свободные", f"unclaim:{o['order_id']}")])
+    lines.append("\nПередать: /reassign <заказ> @username (или me — себе). "
+                 "Вернуть в свободные: /unclaim <заказ> или кнопкой ниже.")
+    return "\n".join(lines), rows or None
+
+
+async def _apply_pause_payment(client: TelegramClient, order_id: str, note: str = "") -> tuple[dict | None, str | None]:
+    """Общая логика для /pause_payment и кнопки «Оплата не найдена». Возвращает
+    (order, None) при успехе или (None, текст ошибки)."""
+    order = db.get_order(order_id)
+    if order is None:
+        return None, "Нет такого заказа."
+
+    reason = "Оплата клиента не найдена в банке" + (f": {note}" if note else "")
+    order["paused"] = True
+    order["escalation_reason"] = reason
+    order["escalated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    order["escalation_notified"] = True  # вы сами это инициировали, повторно уведомлять не нужно
+    order["payment_pause_client_pending"] = True
+    _save(order)
+
+    claimed_by = _claimant(order)
+    if claimed_by:
+        try:
+            await client.send_message(
+                claimed_by,
+                f"Заказ {order_id}: приостановите работу — оплата клиента пока не "
+                "подтвердилась банком. Сообщим, когда можно будет продолжать.",
+            )
+        except Exception:
+            logger.exception("Failed to notify claimant=%s about payment pause order_id=%s", claimed_by, order_id)
+
+    return order, None
+
+
+async def _apply_resume_payment(client: TelegramClient, order_id: str) -> tuple[dict | None, str | None]:
+    """Общая логика для /resume_payment и кнопки «Оплата нашлась»."""
+    order = db.get_order(order_id)
+    if order is None:
+        return None, "Нет такого заказа."
+    if not order["paused"]:
+        return None, "Этот заказ и так не на паузе."
+
+    order["paused"] = False
+    order["escalation_reason"] = None
+    order["escalated_at"] = None
+    order["escalation_notified"] = False
+    order["escalation_notify_count"] = 0
+    order["escalation_last_notified_at"] = None
+    order["payment_resume_client_pending"] = True
+    _save(order)
+
+    claimed_by = _claimant(order)
+    if claimed_by:
+        try:
+            await client.send_message(claimed_by, f"Оплата по заказу {order_id} подтверждена — можно продолжать/начинать работу.")
+        except Exception:
+            logger.exception("Failed to notify claimant=%s about payment resume order_id=%s", claimed_by, order_id)
+
+    return order, None
+
+
+async def _apply_resume_generic(client: TelegramClient, persona: str, chat_id: int) -> bool:
+    """Общая логика для /resume и кнопки «Resume» на обычной эскалации ИИ
+    (не привязанной к конкретному order_id). True, если чат правда был на паузе.
+    Если заказ был закреплён за исполнителем и мы предупреждали его о паузе
+    (см. _notify_escalations) — сообщаем и о том, что можно продолжать."""
+    session = db.get_session(persona, chat_id) | {"persona": persona, "chat_id": chat_id}
+    if not session["paused"]:
+        return False
+    session["paused"] = False
+    session["escalation_reason"] = None
+    session["escalated_at"] = None
+    session["escalation_notified"] = False
+    session["escalation_source"] = None
+    session["escalation_notify_count"] = 0
+    session["escalation_last_notified_at"] = None
+    _save(session)
+
+    for claimed_by, order_ids in _chat_claimants(persona, chat_id).items():
+        try:
+            await client.send_message(
+                claimed_by,
+                f"Заказ {', '.join(order_ids)}: спорная ситуация решена, можно продолжать работу.",
+            )
+        except Exception:
+            logger.exception("Failed to notify claimant=%s about escalation resume chat=%s", claimed_by, chat_id)
+
+    return True
+
+
+async def _apply_approve_deliverable(order_id: str, actor_id: int) -> tuple[dict | None, str | None]:
+    order = db.get_order(order_id)
+    if order is None:
+        return None, "Заказ не найден."
+    # Работа ещё должна ждать проверки (delivered_at) и не быть отправлена клиенту
+    # (status меняется планировщиком с 'in_progress' сразу после одобрения — см.
+    # check_deliveries в scheduler.py) — иначе это стало неактуально, пока карточка
+    # висела у второго админа (issues.md #5).
+    if order["status"] != "in_progress" or not order.get("delivered_at"):
+        return None, "Эта работа уже не ждёт проверки — возможно, её уже отправили клиенту или обработал другой админ."
+    if order.get("deliverable_approved"):
+        return None, "Уже одобрено — возможно, другим админом."
+    order["deliverable_approved"] = True
+    _save(order)
+    return order, None
+
+
+CLIENT_TEXT_KIND = "client_delivery_text"
+
+
+def _client_text_error(order: dict | None) -> str | None:
+    """Текст клиенту к готовой работе (issues.md #29) меняется, только пока работа
+    ждёт проверки и ещё не одобрена: после одобрения планировщик может отправить её
+    в любой тик, и админ должен видеть ровно то, что уйдёт."""
+    if order is None:
+        return "Заказ не найден."
+    if order["status"] != "in_progress" or not order.get("delivered_at"):
+        return "Эта работа уже не ждёт проверки — возможно, её уже отправили клиенту или вернули на доработку."
+    if order.get("deliverable_approved"):
+        return "Работа уже одобрена — текст клиенту можно поменять только до одобрения."
+    return None
+
+
+async def _apply_client_delivery_text(client: TelegramClient, order_id: str, text: str | None,
+                                      actor_id: int) -> tuple[dict | None, str | None]:
+    """text=None — вернуть стандартный текст. Карточку проверки рассылаем всем
+    админам заново, чтобы одобряли уже с новым текстом."""
+    order = db.get_order(order_id)
+    error = _client_text_error(order)
+    if error:
+        return None, error
+    text = (text or "").strip() or None
+    if text and len(text) > CLIENT_DELIVERY_TEXT_LIMIT:
+        return None, f"Слишком длинно ({len(text)} симв.) — не больше {CLIENT_DELIVERY_TEXT_LIMIT}."
+    order["client_delivery_text"] = text
+    order["deliverable_review_notified"] = True  # карточку разошлём сами, ниже
+    _save(order)
+    if not await _send_deliverable_review(client, order):
+        # ни один админ не получил — пусть периодический тик повторит
+        order["deliverable_review_notified"] = False
+        _save(order)
+    return order, None
+
+
+async def _apply_reject_deliverable(client: TelegramClient, order_id: str, reason: str,
+                                     actor_id: int) -> tuple[dict | None, str | None]:
+    """Сброс готовит заказ к повторному /deliver — статус остаётся 'in_progress'
+    (сюда попадают только заказы, которые ещё не дошли до планировщика, см.
+    check_deliveries в scheduler.py), поэтому исполнитель просто сдаёт заново."""
+    order = db.get_order(order_id)
+    if order is None:
+        return None, "Заказ не найден."
+    if order["status"] != "in_progress" or not order.get("delivered_at"):
+        return None, ("Эта работа уже не ждёт проверки — возможно, её уже одобрили и отправили клиенту "
+                       "(отменить нельзя), либо обработал другой админ.")
+
+    was_approved = order.get("deliverable_approved")
+    rejected_paths = order["deliverable_paths"]
+    order["deliverable_paths"] = []
+    order["deliverable_note"] = None  # иначе комментарий отклонённой сдачи всплыл бы при повторной (issues.md #23)
+    order["client_delivery_text"] = None  # текст клиенту писался к отклонённым файлам (issues.md #29)
+    order["delivered_at"] = None
+    order["deliverable_approved"] = False
+    order["deliverable_review_notified"] = False
+    _save(order)
+    _discard_draft_files(rejected_paths)  # иначе копились в data/deliverables (issues.md #28)
+
+    if was_approved:
+        # Второй админ уже успел одобрить эту же карточку — сообщаем ему, что его
+        # решение только что переиграли, а не молча теряем его действие.
+        actor_name = await _display_name(client, actor_id)
+        for admin_id in _admin_ids():
+            if admin_id == actor_id:
+                continue
+            try:
+                await client.send_message(
+                    admin_id,
+                    f"⚠️ Заказ {order_id}: вы одобрили сдачу работы, но админ {actor_name} только что "
+                    "отправил её на доработку раньше, чем это ушло клиенту — отправка отменена.",
+                )
+            except Exception:
+                logger.exception("Failed to notify admin=%s about overridden approval order_id=%s", admin_id, order_id)
+
+    claimed_by = _claimant(order)
+    if claimed_by:
+        try:
+            await client.send_message(
+                claimed_by,
+                f"Заказ {order_id}: работа отправлена на доработку администратором.\n"
+                f"Комментарий: {reason}\n\n"
+                "Исправьте и сдайте заново кнопкой ниже.",
+                buttons=[[Button.inline("📤 Сдать заново", f"sub:w:{order_id}")]],
+            )
+        except Exception:
+            logger.exception("Failed to notify claimant=%s about rejected deliverable order_id=%s", claimed_by, order_id)
+
+    return order, None
+
+
+async def _apply_approve_reply(order_id: str, actor_id: int) -> tuple[dict | None, str | None]:
+    order = db.get_order(order_id)
+    if order is None:
+        return None, "Заказ не найден."
+    if not order.get("worker_replied_at"):
+        return None, "Этот ответ уже не ждёт проверки — возможно, его уже отправили клиенту или обработал другой админ."
+    if order.get("worker_reply_approved"):
+        return None, "Уже одобрено — возможно, другим админом."
+    order["worker_reply_approved"] = True
+    _save(order)
+    return order, None
+
+
+async def _apply_reject_reply(client: TelegramClient, order_id: str, reason: str,
+                               actor_id: int) -> tuple[dict | None, str | None]:
+    order = db.get_order(order_id)
+    if order is None:
+        return None, "Заказ не найден."
+    if not order.get("worker_replied_at"):
+        return None, ("Этот ответ уже не ждёт проверки — возможно, его уже одобрили и отправили клиенту "
+                       "(отменить нельзя), либо обработал другой админ.")
+
+    was_approved = order.get("worker_reply_approved")
+    rejected_paths = order["worker_reply_paths"]
+    order["worker_reply_text"] = None
+    order["worker_reply_paths"] = []
+    order["worker_replied_at"] = None
+    order["worker_reply_approved"] = False
+    order["worker_reply_review_notified"] = False
+    _save(order)
+    _discard_draft_files(rejected_paths)
+
+    if was_approved:
+        actor_name = await _display_name(client, actor_id)
+        for admin_id in _admin_ids():
+            if admin_id == actor_id:
+                continue
+            try:
+                await client.send_message(
+                    admin_id,
+                    f"⚠️ Заказ {order_id}: вы одобрили ответ на правки, но админ {actor_name} только что "
+                    "отправил его на доработку раньше, чем это ушло клиенту — отправка отменена.",
+                )
+            except Exception:
+                logger.exception("Failed to notify admin=%s about overridden reply approval order_id=%s", admin_id, order_id)
+
+    claimed_by = _claimant(order)
+    if claimed_by:
+        try:
+            await client.send_message(
+                claimed_by,
+                f"Заказ {order_id}: ответ на правки отправлен на доработку администратором.\n"
+                f"Комментарий: {reason}\n\n"
+                "Исправьте и ответьте заново кнопкой ниже.",
+                buttons=[[Button.inline("📤 Ответить заново", f"sub:r:{order_id}")]],
+            )
+        except Exception:
+            logger.exception("Failed to notify claimant=%s about rejected reply order_id=%s", claimed_by, order_id)
+
+    return order, None
+
+
+# Сдача работы исполнителем: и командами /deliver, /reply, и кнопками «📤 Сдать
+# работу» / «📤 Ответить на правки» — оба пути идут через одни и те же проверки
+# (_submit_precheck), сохранение файлов (_store_files) и запись в заказ
+# (_finalize_delivery/_finalize_reply), чтобы правила не разошлись.
+# kind: "w" — сдача готовой работы (in_progress), "r" — ответ на правки
+# (revision_in_progress).
+
+def _submit_precheck(order: dict | None, sender_id: int, kind: str, for_button: bool = False) -> str | None:
+    """None, если этот исполнитель может сейчас сдавать по этому заказу; иначе
+    текст причины. for_button=True дополнительно не пускает повторную сдачу, пока
+    прежняя ещё ждёт админа (кнопка в этот момент и не показывается); /deliver и
+    /reply этого не проверяют — как и раньше, они позволяют дослать файл."""
+    if order is None:
+        return "Нет такого заказа."
+    if order["claimed_by"] != sender_id:
+        return "Этот заказ закреплён не за вами."
+    if kind == "w":
+        if order["status"] != "in_progress":
+            return f"Заказ сейчас в статусе «{order['status']}», сдать готовую работу можно только для заказа в работе."
+        if for_button and order.get("delivered_at"):
+            return "Работа по этому заказу уже сдана и ждёт проверки администратора."
+    else:
+        if order["status"] != "revision_in_progress":
+            return f"По этому заказу сейчас не ждут ответа на правки (статус «{order['status']}»)."
+        if for_button and order.get("worker_replied_at"):
+            return "Ответ на правки уже отправлен и ждёт проверки администратора."
+    return None
+
+
+async def _store_files(order: dict, messages: list, corrections: bool = False) -> tuple[list[str], str | None]:
+    """Проверяет (agent._file_rejection_reason) и скачивает файлы из messages в
+    DELIVERABLES_DIR/<persona>/<order_id>[/corrections]. Возвращает (пути, None)
+    или ([], текст ошибки) — проверка идёт по ВСЕМ файлам до первого скачивания,
+    так что отклонённый файл альбома не оставляет на диске остальные."""
+    files = [m for m in messages if m.file]
+    for m in files:
+        rejection = agent._file_rejection_reason(m)
+        if rejection:
+            return [], f"Файл «{m.file.name or m.file.ext or '?'}» не принят: {rejection}. Пришлите другой формат/файл поменьше."
+    if not files:
+        return [], None
+    dest_dir = DELIVERABLES_DIR / order["persona"] / order["order_id"]
+    if corrections:
+        dest_dir = dest_dir / "corrections"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    return [await m.download_media(file=str(dest_dir)) for m in files], None
+
+
+def _finalize_delivery(order: dict, new_paths: list[str], note: str | None) -> None:
+    order["deliverable_paths"] = order["deliverable_paths"] + new_paths
+    order["deliverable_note"] = note
+    order["delivered_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    order["deliverable_approved"] = False
+    order["deliverable_review_notified"] = False
+    _save(order)
+
+
+def _finalize_reply(order: dict, new_paths: list[str], reply_text: str | None) -> None:
+    order["worker_reply_text"] = reply_text or None
+    order["worker_reply_paths"] = list(order["worker_reply_paths"]) + new_paths
+    order["worker_replied_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    order["worker_reply_approved"] = False
+    order["worker_reply_review_notified"] = False
+    _save(order)
+
+
+async def _deliver_core(order_id: str, sender_id: int, messages: list, raw_text: str) -> str:
+    """Общая логика для /deliver — как для обычного сообщения (одно `messages`),
+    так и для альбома (несколько messages, см. events.Album ниже): NewMessage
+    видит только то сообщение группы, где есть подпись «/deliver ID», остальные
+    файлы альбома иначе терялись бы молча (issues.md #3)."""
+    order = db.get_order(order_id)
+    error = _submit_precheck(order, sender_id, "w")
+    if error:
+        return error
+    if not [m for m in messages if m.file]:
+        return "Прикрепите файл(ы) готовой работы к этому сообщению."
+    saved_paths, error = await _store_files(order, messages)
+    if error:
+        return error
+
+    parts = raw_text.split(maxsplit=2)
+    note_text = parts[2].strip() if len(parts) > 2 else order["deliverable_note"]
+    _finalize_delivery(order, saved_paths, note_text)
+    return "Принято, отправлено на проверку администратору."
+
+
+async def _reply_core(order_id: str, sender_id: int, messages: list, raw_text: str) -> str:
+    """То же самое для /reply — см. _deliver_core."""
+    order = db.get_order(order_id)
+    error = _submit_precheck(order, sender_id, "r")
+    if error:
+        return error
+
+    parts = raw_text.split(maxsplit=2)
+    reply_text = parts[2].strip() if len(parts) > 2 else ""
+    if not reply_text and not [m for m in messages if m.file]:
+        return "Добавьте текст ответа и/или файл: /reply <ID заказа> <сообщение>"
+
+    saved_paths, error = await _store_files(order, messages, corrections=True)
+    if error:
+        return error
+    _finalize_reply(order, saved_paths, reply_text)
+    return "Принято, отправлено на проверку администратору."
+
+
+SUBMIT_KIND_BY_LETTER = {"w": "submit_work", "r": "submit_reply"}
+SUBMIT_LETTER_BY_KIND = {kind: letter for letter, kind in SUBMIT_KIND_BY_LETTER.items()}
+
+# Telethon обрабатывает входящие сообщения хендлерами параллельно: два файла,
+# присланных подряд, иначе одновременно прочитали бы один и тот же черновик и
+# один из них потерялся бы при записи. Замок — на исполнителя, не глобальный.
+_submit_locks: dict[int, asyncio.Lock] = {}
+
+
+def _submit_lock(sender_id: int) -> asyncio.Lock:
+    lock = _submit_locks.get(sender_id)
+    if lock is None:
+        lock = _submit_locks[sender_id] = asyncio.Lock()
+    return lock
+
+
+def _submit_button(session: dict, sender_id: int):
+    """Кнопка сдачи для заказа, взятого этим исполнителем, или None — когда сдавать
+    сейчас нечего (уже на проверке у админа, одобрено, завершён, чужой заказ).
+    Единственное место, которое решает, показывать ли кнопку."""
+    order_id = session.get("order_id")
+    if not order_id or session.get("claimed_by") != sender_id:
+        return None
+    if session["status"] == "in_progress" and not session.get("delivered_at"):
+        return Button.inline("📤 Сдать работу", f"sub:w:{order_id}")
+    if session["status"] == "revision_in_progress" and not session.get("worker_replied_at"):
+        return Button.inline("📤 Ответить на правки", f"sub:r:{order_id}")
+    return None
+
+
+def _my_order_buttons(session: dict, sender_id: int) -> list[list] | None:
+    """Кнопки под карточкой заказа в /myorders и в разделе «Мои заказы» меню."""
+    rows = []
+    files = _uploaded_files(session["persona"], session["chat_id"], session.get("order_started_at"), session.get("order_id"))
+    if files:
+        rows.append([Button.inline(f"📎 Файлы ({len(files)})", f"files:{session['order_id']}")])
+    submit = _submit_button(session, sender_id)
+    if submit is not None:
+        rows.append([submit])
+    return rows or None
+
+
+def _submit_draft_view(order_id: str, letter: str, payload: dict, intro: bool = False) -> tuple[str, list]:
+    what = "сдача готовой работы" if letter == "w" else "ответ на правки"
+    if intro:
+        if letter == "w":
+            body = ("Пришлите файл(ы) готовой работы — можно несколькими сообщениями или альбомом. "
+                    "Комментарий администратору — текстом или подписью к файлу (новый текст заменяет прежний). "
+                    "Комментарий видит только команда, клиенту он не отправляется — клиент получит "
+                    "файлы со стандартным сообщением.")
+        else:
+            body = ("Пришлите файл и/или текст ответа на правки — можно несколькими сообщениями. "
+                    "Новый текст заменяет прежний. ⚠️ Текст ответа после проверки администратором "
+                    "уйдёт клиенту как есть — пишите его клиенту, не команде.")
+        text = f"📤 Заказ {order_id} — {what}.\n\n{body}\n\nКогда всё готово — нажмите «Отправить на проверку»."
+    else:
+        label = "комментарий" if letter == "w" else "текст ответа"
+        text = (
+            f"📤 Заказ {order_id} — {what}.\n"
+            f"Принято файлов: {len(payload.get('paths') or [])}, {label}: {'есть' if payload.get('note') else 'нет'}.\n\n"
+            "Ещё файл или текст — или нажмите «Отправить на проверку»."
+        )
+    buttons = [
+        [Button.inline("✅ Отправить на проверку", f"sub:ok:{order_id}")],
+        [Button.inline("✖ Отмена", f"sub:no:{order_id}")],
+    ]
+    return text, buttons
+
+
+def _discard_draft_files(paths: list[str] | None) -> None:
+    """Удаляет с диска файлы брошенного/отменённого черновика — только внутри
+    DELIVERABLES_DIR, и только те, что мы сами скачали в этом черновике."""
+    root = DELIVERABLES_DIR.resolve()
+    for p in paths or []:
+        try:
+            path = Path(p).resolve()
+            if root in path.parents:
+                path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Failed to delete draft file %s", p)
+
+
+async def _submit_start(sender_id: int, letter: str, order_id: str) -> tuple[str | None, tuple[str, list] | None]:
+    """Нажата «📤 Сдать работу»/«📤 Ответить на правки». Возвращает (ошибка, None)
+    или (None, (текст, кнопки)) для ответа исполнителю. Повторное нажатие по тому же
+    заказу возвращает к уже начатому черновику; по другому — заменяет его (одна
+    ячейка на пользователя, как и у остальных диалогов в pending_admin_input)."""
+    error = _submit_precheck(db.get_order(order_id), sender_id, letter, for_button=True)
+    if error:
+        return error, None
+    kind = SUBMIT_KIND_BY_LETTER[letter]
+    async with _submit_lock(sender_id):
+        previous = db.get_pending_admin_input(sender_id)
+        if previous and previous["kind"] == kind and previous["order_id"] == order_id:
+            return None, _submit_draft_view(order_id, letter, previous["payload"] or {})
+        if previous and previous["kind"] in SUBMIT_LETTER_BY_KIND:
+            _discard_draft_files((previous["payload"] or {}).get("paths"))
+        payload = {"paths": [], "note": None}
+        db.set_pending_admin_input(sender_id, kind, order_id, payload)
+    return None, _submit_draft_view(order_id, letter, payload, intro=True)
+
+
+async def _submit_collect(event, messages: list, text: str) -> None:
+    """Очередное сообщение (или альбом) исполнителя, пока открыт черновик: файлы
+    проверяются и скачиваются сразу, текст/подпись становится комментарием.
+    `event` — NewMessage или Album: нужны только sender_id и respond()."""
+    sender_id = event.sender_id
+    async with _submit_lock(sender_id):
+        pending = db.get_pending_admin_input(sender_id)
+        letter = SUBMIT_LETTER_BY_KIND.get(pending["kind"]) if pending else None
+        if letter is None:
+            return  # черновик успели отправить/отменить, пока шло скачивание предыдущего сообщения
+        payload = pending["payload"] or {"paths": [], "note": None}
+        order_id = pending["order_id"]
+
+        if not _is_authorized(sender_id):  # сняли доступ (/remove_writer) посреди сдачи
+            _discard_draft_files(payload.get("paths"))
+            db.clear_pending_admin_input(sender_id)
+            return
+        if text.startswith("/"):
+            _discard_draft_files(payload.get("paths"))
+            db.clear_pending_admin_input(sender_id)
+            return  # передумал — команда обработается своим хендлером
+
+        order = db.get_order(order_id)
+        error = _submit_precheck(order, sender_id, letter, for_button=True)
+        if error:
+            _discard_draft_files(payload.get("paths"))
+            db.clear_pending_admin_input(sender_id)
+            await event.respond(f"{error}\nЧерновик сдачи сброшен.")
+            return
+
+        has_files = any(m.file for m in messages)
+        if not has_files and not text:
+            await event.respond("Пришлите файл или текст — либо нажмите кнопку под предыдущим сообщением.")
+            return
+        new_paths, error = await _store_files(order, messages, corrections=(letter == "r"))
+        if error:
+            await event.respond(error)
+            return
+
+        payload["paths"] = list(payload.get("paths") or []) + new_paths
+        if text:
+            payload["note"] = text
+        if not db.update_pending_admin_payload(sender_id, payload):
+            _discard_draft_files(new_paths)
+            return
+        view_text, view_buttons = _submit_draft_view(order_id, letter, payload)
+        await event.respond(view_text, buttons=view_buttons)
+
+
+async def _submit_confirm(sender_id: int, order_id: str) -> str | None:
+    """«✅ Отправить на проверку»: None при успехе, иначе текст ошибки. Заказ читается
+    заново — пока исполнитель собирал файлы, он мог измениться."""
+    async with _submit_lock(sender_id):
+        pending = db.get_pending_admin_input(sender_id)
+        letter = SUBMIT_LETTER_BY_KIND.get(pending["kind"]) if pending else None
+        if letter is None or pending["order_id"] != order_id:
+            return "Эта сдача уже отправлена или отменена. Нажмите «Сдать работу» заново, если нужно."
+        payload = pending["payload"] or {}
+        paths = [p for p in (payload.get("paths") or []) if os.path.exists(p)]
+        note = payload.get("note")
+
+        order = db.get_order(order_id)
+        error = _submit_precheck(order, sender_id, letter, for_button=True)
+        if error:
+            # Заказ ушёл из состояния, в котором эту сдачу вообще можно принять —
+            # черновик больше никому не нужен.
+            _discard_draft_files(payload.get("paths"))
+            db.clear_pending_admin_input(sender_id)
+            return f"{error} Черновик сдачи сброшен."
+        if letter == "w" and not paths:
+            return "Сначала пришлите файл готовой работы."
+        if letter == "r" and not paths and not note:
+            return "Добавьте текст ответа и/или файл."
+
+        if letter == "w":
+            _finalize_delivery(order, paths, note)
+        else:
+            _finalize_reply(order, paths, note)
+        db.clear_pending_admin_input(sender_id)
+    return None
+
+
+async def _submit_cancel(sender_id: int, order_id: str | None = None) -> bool:
+    """«✖ Отмена» (order_id задан — только для этого заказа) или любая /команда
+    посреди сдачи (order_id=None). Удаляет скачанные файлы. False — отменять нечего."""
+    async with _submit_lock(sender_id):
+        pending = db.get_pending_admin_input(sender_id)
+        if pending is None or pending["kind"] not in SUBMIT_LETTER_BY_KIND:
+            return False
+        if order_id is not None and pending["order_id"] != order_id:
+            return False
+        _discard_draft_files((pending["payload"] or {}).get("paths"))
+        db.clear_pending_admin_input(sender_id)
+        return True
+
+
+# Админская «📝 Заменить файл» (issues.md #27) — тоже черновик: файлы (по одному,
+# несколькими сообщениями или альбомом) сначала копятся в payload["paths"], и только
+# потом админ выбирает, что с ними сделать: заменить все файлы сдачи, добавить к
+# текущим или заменить конкретный. Раньше первый же файл затирал весь список
+# (работа + антиплагиат → один файл), а альбом обрабатывался по сообщению — каждое
+# затирало предыдущее и рассылало новую карточку всем админам.
+# payload = {"paths": новые файлы, "text": новый текст ответа (только для ответа на
+# правки, из подписи), "base": список файлов заказа, который админ видел в последнем
+# сообщении черновика — номера кнопок «Вместо N» относятся к нему}.
+REPLACE_KIND_BY_LETTER = {"d": "replace_delivery", "r": "replace_reply"}
+REPLACE_LETTER_BY_KIND = {kind: letter for letter, kind in REPLACE_KIND_BY_LETTER.items()}
+REPLACE_PER_FILE_BUTTONS_MAX = 8  # дальше — только «заменить все»/«добавить»
+
+
+def _replace_current_paths(order: dict, letter: str) -> list[str]:
+    return list(order["deliverable_paths"] if letter == "d" else order["worker_reply_paths"])
+
+
+def _replace_still_pending(order: dict, letter: str) -> bool:
+    """Тот же принцип, что и в _apply_reject_* — не подменяем файл того, что
+    уже могли отправить клиенту, пока карточка висела у второго админа."""
+    if letter == "d":
+        return bool(order["status"] == "in_progress" and order.get("delivered_at"))
+    return bool(order.get("worker_replied_at"))
+
+
+NOT_PENDING_TEXT = "Эта работа уже не ждёт проверки — возможно, её уже отправили клиенту или обработал другой админ."
+
+
+def _short_name(path: str, limit: int = 32) -> str:
+    name = Path(path).name
+    return name if len(name) <= limit else name[: limit - 1] + "…"
+
+
+def _replace_draft_view(order_id: str, letter: str, current: list[str], payload: dict,
+                        intro: bool = False) -> tuple[str, list]:
+    what = "готовой работы" if letter == "d" else "ответа на правки"
+    listing = "\n".join(f"{i}. {Path(p).name}" for i, p in enumerate(current, 1)) or "(файлов нет)"
+    text = f"📝 Заказ {order_id} — замена файлов {what}.\n\nСейчас в сдаче:\n{listing}"
+    cancel = [Button.inline("✖ Отмена", f"rpl:no:{letter}:{order_id}")]
+    if intro:
+        if letter == "d":
+            hint = ("Подпись к файлу клиенту не уходит — клиент получит файлы со стандартным сообщением.")
+        else:
+            hint = ("Подпись к файлу станет новым текстом ответа, который клиент получит как есть "
+                    "(без подписи текст останется прежним).")
+        text += (
+            "\n\nПришлите новый файл(ы) — можно несколькими сообщениями или альбомом. "
+            f"{hint}\nПотом выберите: заменить все файлы, добавить к текущим или заменить конкретный."
+        )
+        return text, [cancel]
+
+    new = payload.get("paths") or []
+    text += "\n\nНовые файлы:\n" + "\n".join(f"• {Path(p).name}" for p in new)
+    if letter == "r" and payload.get("text"):
+        text += f"\n\nНовый текст ответа клиенту: «{payload['text']}»"
+    text += "\n\nЕщё файл — или выберите, что сделать:"
+
+    rows = []
+    if current:
+        rows.append([Button.inline("🔁 Заменить все файлы", f"rpl:all:{letter}:{order_id}")])
+        rows.append([Button.inline("➕ Добавить к текущим", f"rpl:add:{letter}:{order_id}")])
+        if 1 < len(current) <= REPLACE_PER_FILE_BUTTONS_MAX:
+            for i, p in enumerate(current):
+                rows.append([Button.inline(f"🔁 Вместо {i + 1}. {_short_name(p)}", f"rpl:{i}:{letter}:{order_id}")])
+    else:
+        rows.append([Button.inline("✅ Применить", f"rpl:add:{letter}:{order_id}")])
+    rows.append(cancel)
+    return text, rows
+
+
+async def _replace_start(sender_id: int, letter: str, order_id: str) -> tuple[str | None, tuple[str, list] | None]:
+    """Нажата «📝 Заменить файл» на карточке проверки. (ошибка, None) или (None, вид)."""
+    order = db.get_order(order_id)
+    if order is None:
+        return "Заказ не найден.", None
+    if not _replace_still_pending(order, letter):
+        return NOT_PENDING_TEXT, None
+    kind = REPLACE_KIND_BY_LETTER[letter]
+    current = _replace_current_paths(order, letter)
+    async with _submit_lock(sender_id):
+        previous = db.get_pending_admin_input(sender_id)
+        if previous and previous["kind"] == kind and previous["order_id"] == order_id and (previous["payload"] or {}).get("paths"):
+            payload = previous["payload"]
+            payload["base"] = current
+            db.update_pending_admin_payload(sender_id, payload)
+            return None, _replace_draft_view(order_id, letter, current, payload)
+        if previous:
+            _discard_draft_files((previous["payload"] or {}).get("paths"))
+        payload = {"paths": [], "text": None, "base": current}
+        db.set_pending_admin_input(sender_id, kind, order_id, payload)
+    return None, _replace_draft_view(order_id, letter, current, payload, intro=True)
+
+
+async def _replace_collect(event, messages: list, text: str) -> None:
+    """Очередное сообщение (или альбом целиком) админа, пока открыта замена файла."""
+    sender_id = event.sender_id
+    async with _submit_lock(sender_id):
+        pending = db.get_pending_admin_input(sender_id)
+        letter = REPLACE_LETTER_BY_KIND.get(pending["kind"]) if pending else None
+        if letter is None:
+            return
+        payload = pending["payload"] or {"paths": [], "text": None}
+        order_id = pending["order_id"]
+
+        if _role_for(sender_id) != "admin" or text.startswith("/"):
+            # сняли права посреди замены — или админ передумал: команда обработается своим хендлером
+            _discard_draft_files(payload.get("paths"))
+            db.clear_pending_admin_input(sender_id)
+            return
+
+        order = db.get_order(order_id)
+        if order is None or not _replace_still_pending(order, letter):
+            _discard_draft_files(payload.get("paths"))
+            db.clear_pending_admin_input(sender_id)
+            await event.respond("Заказ не найден." if order is None else NOT_PENDING_TEXT)
+            return
+
+        if not any(m.file for m in messages):
+            await event.respond("Прикрепите файл замены к сообщению (или отправьте команду, чтобы отменить).")
+            return
+        new_paths, error = await _store_files(order, messages, corrections=(letter == "r"))
+        if error:
+            await event.respond(error)
+            return
+
+        current = _replace_current_paths(order, letter)
+        payload["paths"] = list(payload.get("paths") or []) + new_paths
+        if letter == "r" and text:
+            payload["text"] = text
+        payload["base"] = current
+        if not db.update_pending_admin_payload(sender_id, payload):
+            _discard_draft_files(new_paths)
+            return
+        view_text, view_buttons = _replace_draft_view(order_id, letter, current, payload)
+    await event.respond(view_text, buttons=view_buttons)
+
+
+async def _replace_apply(client: TelegramClient, sender_id: int, action: str, letter: str,
+                         order_id: str) -> tuple[str | None, str | None, tuple[str, list] | None]:
+    """Кнопка под черновиком замены: action ∈ {"all", "add", "no", "<индекс>"}.
+    Возвращает (ошибка, заметка для сообщения черновика, новый вид черновика или None).
+    Новый вид — когда файлы сдачи изменились с тех пор, как админ видел список
+    (исполнитель досдал файл через /deliver): номер в кнопке мог уже указывать не туда."""
+    async with _submit_lock(sender_id):
+        pending = db.get_pending_admin_input(sender_id)
+        if (pending is None or pending["kind"] != REPLACE_KIND_BY_LETTER[letter]
+                or pending["order_id"] != order_id):
+            return "Эта замена уже применена или отменена.", None, None
+        payload = pending["payload"] or {}
+
+        if action == "no":
+            _discard_draft_files(payload.get("paths"))
+            db.clear_pending_admin_input(sender_id)
+            return None, "✖ Замена отменена, новые файлы удалены.", None
+
+        order = db.get_order(order_id)
+        if order is None or not _replace_still_pending(order, letter):
+            _discard_draft_files(payload.get("paths"))
+            db.clear_pending_admin_input(sender_id)
+            return ("Заказ не найден." if order is None else NOT_PENDING_TEXT), None, None
+
+        new = [p for p in (payload.get("paths") or []) if os.path.exists(p)]
+        if not new:
+            return "Сначала пришлите файл замены.", None, None
+
+        current = _replace_current_paths(order, letter)
+        if current != payload.get("base"):
+            payload["base"] = current
+            db.update_pending_admin_payload(sender_id, payload)
+            return ("Файлы в сдаче изменились — проверьте список и выберите снова.", None,
+                    _replace_draft_view(order_id, letter, current, payload))
+
+        if action == "all":
+            result, what = new, "заменил все файлы"
+        elif action == "add":
+            result, what = current + new, "добавил файл(ы)"
+        else:
+            index = int(action)
+            if not 0 <= index < len(current):
+                return "Нет такого файла — выберите снова.", None, None
+            result = current[:index] + new + current[index + 1:]
+            what = f"заменил файл «{Path(current[index]).name}»"
+
+        if letter == "d":
+            order["deliverable_paths"] = result
+            order["deliverable_approved"] = False
+            order["deliverable_review_notified"] = True  # карточку разошлём сами, ниже
+            notice = f"Заказ {order_id}: администратор {what} в готовой работе перед отправкой клиенту."
+        else:
+            order["worker_reply_paths"] = result
+            if payload.get("text"):
+                order["worker_reply_text"] = payload["text"]
+            order["worker_reply_approved"] = False
+            order["worker_reply_review_notified"] = True
+            notice = f"Заказ {order_id}: администратор {what} в ответе на правки перед отправкой клиенту."
+        _save(order)
+        db.clear_pending_admin_input(sender_id)
+        _discard_draft_files([p for p in current if p not in result])  # заменённые файлы (issues.md #28)
+
+    claimed_by = _claimant(order)
+    if claimed_by:
+        try:
+            await client.send_message(claimed_by, notice)
+        except Exception:
+            logger.exception("Failed to notify claimant=%s about replaced file order_id=%s", claimed_by, order_id)
+    if letter == "d":
+        await _send_deliverable_review(client, order)
+    else:
+        await _send_reply_review(client, order)
+    names = ", ".join(Path(p).name for p in result)
+    return None, f"✅ Готово: {what}. В сдаче теперь: {names}. Карточка на одобрение отправлена заново.", None
+
+
+async def _send_card(client: TelegramClient, to: int, text: str, buttons, files=None,
+                     files_caption: str | None = None) -> None:
+    """Карточка с кнопками и файлы к ней — двумя сообщениями.
+
+    Telethon отправляет список файлов (даже из одного) альбомом — SendMultiMediaRequest,
+    у которого нет reply_markup, и buttons= молча теряются (issues.md #22). Поэтому
+    файлы уходят первым сообщением без кнопок, а карточка — следом обычным сообщением:
+    кнопки всегда на месте и внизу, а текст не упирается в лимит подписи (1024).
+    Если файлы не ушли, карточка всё равно отправляется — с пометкой об этом."""
+    if files:
+        try:
+            await client.send_file(to, list(files), caption=files_caption)
+        except Exception:
+            logger.exception("Failed to send card files to=%s", to)
+            text += "\n\n⚠️ Файлы к этой карточке отправить не удалось."
+    # Длинная тема/пожелания/правки клиента могли не влезть и в 4096 — тогда
+    # карточка не уходила совсем (issues.md #26); кнопки остаются на последнем куске.
+    await send_long_message(client, to, text, buttons=buttons)
+
+
+async def _broadcast_new_orders(client: TelegramClient) -> None:
+    for session in db.list_unbroadcast_orders():
+        files = _uploaded_files(session["persona"], session["chat_id"], session.get("order_started_at"), session.get("order_id"))
+        buttons = [Button.inline("✅ Взять заказ", f"claim:{session['order_id']}")]
+        for telegram_id in db.list_subscribers():
+            role = _role_for(telegram_id)
+            if role is None:
+                continue
+            text = "Новый оплаченный заказ:\n" + _format_order(session, role)
+            try:
+                await _send_card(client, telegram_id, text, buttons, files,
+                                 f"Файлы клиента к заказу {session['order_id']}")
+            except Exception:
+                logger.exception("Failed to broadcast order_id=%s to subscriber=%s", session["order_id"], telegram_id)
+
+        session["broadcast_sent"] = True
+        _save(session)
+
+
+async def _notify_corrections(client: TelegramClient) -> None:
+    """Клиент запросил правки — уведомляем ТОЛЬКО того, кто взял заказ в работу
+    (не рассылка всем), с текстом правок и всем, что клиент прислал по заказу."""
+    for session in db.list_pending_corrections():
+        claimed_by = session["claimed_by"]
+        if not claimed_by:
+            continue
+        if _claimant(session) is None:
+            # Исполнитель снят с команды — правки и файлы клиента ему не шлём, а один раз
+            # говорим админам, что заказ надо передать (issues.md #25). Правки остаются в
+            # очереди и уйдут новому исполнителю после /reassign.
+            if not session.get("orphan_alerted"):
+                name = await _display_name(client, claimed_by)
+                await _alert_admins(
+                    client,
+                    f"⚠️ По заказу {session['order_id']} пришли правки, но исполнитель {name} больше "
+                    f"не в команде — правки ему не отправлены.\nПередайте заказ: "
+                    f"/reassign {session['order_id']} @username (или себе: /reassign {session['order_id']} me).",
+                )
+                session["orphan_alerted"] = True
+                _save(session)
+            continue
+        prefix = "🚨 СРОЧНО — " if session.get("correction_urgent") else ""
+        if session.get("worker_replied_at"):
+            # Клиент дописал правки, пока прежний ответ на проверке у админа (issues.md #24):
+            # ответить сейчас нельзя (_submit_precheck), после отправки прежнего ответа
+            # клиенту scheduler снова поставит правки в очередь — придёт карточка с кнопкой.
+            text = (
+                f"{prefix}Клиент дописал правки по заказу {session['order_id']}, пока ваш ответ "
+                f"на проверке у администратора:\n{session['correction_text']}\n\n"
+                "Ответить на них можно будет после проверки — придёт ещё одно уведомление с кнопкой."
+            )
+            buttons = None
+        else:
+            text = (
+                f"{prefix}Правки по заказу {session['order_id']}:\n{session['correction_text']}\n\n"
+                "Ответить (можно приложить файл) — кнопкой ниже."
+            )
+            buttons = [[Button.inline("📤 Ответить на правки", f"sub:r:{session['order_id']}")]]
+        files = _uploaded_files(session["persona"], session["chat_id"], session.get("order_started_at"), session.get("order_id"))
+        try:
+            await _send_card(client, claimed_by, text, buttons, files,
+                             f"Файлы клиента к заказу {session['order_id']}")
+        except Exception:
+            logger.exception("Failed to notify claimant=%s about correction order_id=%s", claimed_by, session["order_id"])
+            # Повторим на следующем тике, но после нескольких неудач подряд говорим админам —
+            # раньше это молча ретраилось вечно (issues.md #25).
+            session["correction_notify_failures"] = session.get("correction_notify_failures", 0) + 1
+            if session["correction_notify_failures"] == CORRECTION_NOTIFY_ALERT_AFTER:
+                name = await _display_name(client, claimed_by)
+                await _alert_admins(
+                    client,
+                    f"⚠️ Не удаётся отправить исполнителю {name} правки по заказу {session['order_id']} "
+                    f"({CORRECTION_NOTIFY_ALERT_AFTER} попытки подряд). Возможно, он заблокировал бота. "
+                    f"Попытки продолжаются; передать заказ: /reassign {session['order_id']} @username.",
+                )
+            _save(session)
+            continue
+
+        session["correction_notified"] = True
+        session["correction_notify_failures"] = 0
+        session["status"] = "revision_in_progress"
+        _save(session)
+
+
+async def _alert_admins(client: TelegramClient, text: str) -> None:
+    for admin_id in _admin_ids():
+        try:
+            await client.send_message(admin_id, text)
+        except Exception:
+            logger.exception("Failed to send alert to admin=%s", admin_id)
+
+
+def _paused_scope_note(session: dict) -> str:
+    """Пауза глушит весь чат, а не один заказ (issues.md #36) — при нескольких открытых заказах
+    админ должен это видеть: бот молчит по всем ним."""
+    orders = db.list_chat_orders(session["persona"], session["chat_id"])
+    if not agent._is_multi(orders):
+        return ""
+    return (f"⚠️ У клиента {len(agent._live_orders(orders))} открытых заказа(ов) — пауза действует на весь "
+            "чат, бот молчит по всем ним. Ниже — заказ, о котором шла речь.\n\n")
+
+
+def _escalation_card(session: dict) -> tuple[str, list]:
+    """Текст и кнопки карточки эскалации — общие для разового пуша
+    (_notify_escalations) и дашборда /escalations, чтобы не держать два текста
+    в синхроне вручную."""
+    resume_button = Button.inline("▶️ Включить обратно", f"resume_esc:{session['persona']}:{session['chat_id']}")
+    # «Не напоминать мне» — только нажавшему (_apply_mute_me); «…всем» / «Оставить
+    # выключенным» — всем админам сразу (_apply_keep_off). Чат в обоих случаях на паузе.
+    mute_me_button = Button.inline("🔕 Не напоминать мне", f"mute_me_esc:{session['persona']}:{session['chat_id']}")
+
+    if session.get("escalation_source") == "manual":
+        # Админ сам написал клиенту напрямую из аккаунта персоны (см.
+        # agent.handle_manual_admin_message) — это не спорная ситуация, поэтому
+        # текст и набор кнопок другие: без "решите вопрос и пришлите /resume",
+        # а с явным выбором "оставить выключенным" (просто подтвердить и убрать
+        # кнопки) или "включить обратно" (бот снова отвечает в этом чате).
+        client = session.get("client_username") or str(session["chat_id"])
+        text = (
+            f"⏸ Бот {session['persona']} приостановлен для переписки с {client} "
+            f"(chat_id {session['chat_id']}) — админ написал клиенту вручную "
+            f"напрямую из этого аккаунта.\n\n"
+            f"{_paused_scope_note(session)}"
+            f"{_format_order(session, 'admin') if session.get('order_id') else ''}\n\n"
+            "Бот не отвечает в этом чате, пока вы не включите его обратно."
+        )
+        buttons = [
+            [Button.inline("🔒 Оставить выключенным (всем)", f"keep_off_esc:{session['persona']}:{session['chat_id']}")],
+            [mute_me_button],
+            [resume_button],
+        ]
+        return text, buttons
+
+    text = (
+        f"🚨 Нужна помощь администратора (персона {session['persona']}, chat_id "
+        f"{session['chat_id']}):\n{session['escalation_reason']}\n\n"
+        f"{_paused_scope_note(session)}"
+        f"{_format_order(session, 'admin') if session.get('order_id') else ''}\n\n"
+        f"Бот не отвечает в этом чате, пока вы не решите вопрос вручную (можно "
+        f"зайти в аккаунт {session['persona']} напрямую) и не пришлёте:\n"
+        f"/resume {session['persona']} {session['chat_id']}\n\n"
+        f"Кнопки «🔕» оставляют чат на паузе и только выключают повторные напоминания — "
+        f"себе или всем админам."
+    )
+    # «…всем админам» — тот же keep_off_esc, что и «Оставить выключенным» у ручного
+    # перехвата: без этих кнопок единственный способ остановить напоминания раз в 30 минут —
+    # снять паузу, даже если админ ещё не решил, что ответить клиенту.
+    buttons = [
+        [resume_button],
+        [mute_me_button],
+        [Button.inline("🔕 Не напоминать всем админам", f"keep_off_esc:{session['persona']}:{session['chat_id']}")],
+    ]
+    return text, buttons
+
+
+def _apply_keep_off(persona: str, chat_id: int) -> bool:
+    """«Оставить выключенным» / «Не напоминать» на карточке эскалации: чат остаётся
+    на паузе, escalation_notified=True убирает его из list_pending_escalations, и
+    повторные напоминания (_notify_escalations) прекращаются для всех админов.
+    False, если чат уже не на паузе (кто-то успел нажать «Включить обратно»)."""
+    session = db.get_session(persona, chat_id) | {"persona": persona, "chat_id": chat_id}
+    if not session["paused"]:
+        return False
+    if not session["escalation_notified"]:
+        session["escalation_notified"] = True
+        _save(session)
+    return True
+
+
+def _muted_admins(session: dict) -> set[int]:
+    """Кто из админов нажал «Не напоминать мне» именно для текущей эскалации чата."""
+    if session.get("escalation_muted_for") != session.get("escalated_at"):
+        return set()
+    return {int(x) for x in session.get("escalation_muted_by") or []}
+
+
+def _apply_mute_me(persona: str, chat_id: int, admin_id: int) -> bool:
+    """«Не напоминать мне»: повторные напоминания по этой эскалации больше не идут
+    нажавшему админу, остальным — идут по расписанию. Чат остаётся на паузе.
+    False, если чат уже не на паузе."""
+    session = db.get_session(persona, chat_id) | {"persona": persona, "chat_id": chat_id}
+    if not session["paused"]:
+        return False
+    muted = _muted_admins(session)
+    if admin_id not in muted:
+        session["escalation_muted_by"] = sorted(muted | {admin_id})
+        session["escalation_muted_for"] = session.get("escalated_at")
+        _save(session)
+    return True
+
+
+def _escalation_reminder_interval_minutes(notify_count: int) -> int:
+    """Расписание повторных пушей, пока эскалация открыта: 1-й пуш сразу
+    (notify_count=0), следующие 4 — раз в 5 минут (доводит до 5 пушей за первые
+    ~20 минут), затем 5 — раз в 15 минут, дальше — раз в 30 минут, пока админ не
+    нажмёт «Resume»/«Включить обратно» (см. _apply_resume_generic)."""
+    if notify_count == 0:
+        return 0
+    if notify_count < 5:
+        return 5
+    if notify_count < 10:
+        return 15
+    return 30
+
+
+def _minutes_since(timestamp_str: str | None) -> float:
+    if not timestamp_str:
+        return float("inf")
+    then = time.mktime(time.strptime(timestamp_str, "%Y-%m-%d %H:%M:%S"))
+    return max(time.time() - then, 0) / 60
+
+
+async def _mention_markdown(client: TelegramClient, telegram_id: int) -> str:
+    """Настоящий Telegram-тег, а не просто текст с именем: Telethon распознаёт
+    ссылку вида tg://user?id=... в markdown-сообщении и сам подменяет её на
+    MentionName-сущность при отправке (см. MessageParseMethods._parse_message_text
+    в самой библиотеке) — получается кликабельное подсвеченное упоминание, как
+    обычный тег в группе. Если сущность админа не резолвится (ещё ни разу не
+    писал ни одному из ботов), Telethon тихо превращает это обратно в plain-текст
+    — сообщение всё равно уходит, просто без подсветки."""
+    name = await _display_name(client, telegram_id)
+    return f"[{name}](tg://user?id={telegram_id})"
+
+
+async def _notify_escalations(client: TelegramClient) -> None:
+    """Эскалация от ИИ, ручной перехват админом (см. agent.handle_manual_admin_message)
+    и т.п. — уведомляем ОБОИХ админов с полным контекстом, и — если заказ уже
+    кем-то взят в работу — отдельно самого исполнителя (один раз, при первом
+    пуше), коротко и без деталей спора/клиента (тот же принцип, что и у
+    _apply_pause_payment ниже), чтобы работа не продолжалась, пока админ не
+    разберётся. В отличие от разового пуша раньше, эскалация теперь пушит
+    админов повторно по нарастающему расписанию (_escalation_reminder_interval_minutes),
+    пока кто-то явно не нажмёт «Resume»/«Включить обратно» (снимает паузу и
+    останавливает напоминания — _apply_resume_generic), «Не напоминать мне»
+    (_apply_mute_me — только этому админу) или «Оставить выключенным» /
+    «Не напоминать всем админам» (_cb_keep_off_esc → _apply_keep_off — чат остаётся на паузе,
+    но напоминания останавливаются для всех админов сразу, не только у того, кто
+    нажал)."""
+    for session in db.list_pending_escalations():
+        count = session.get("escalation_notify_count") or 0
+        last = session.get("escalation_last_notified_at") or session.get("escalated_at")
+        if _minutes_since(last) < _escalation_reminder_interval_minutes(count):
+            continue
+
+        muted = _muted_admins(session)
+        recipients = [a for a in _admin_ids() if a not in muted]
+        if not recipients:
+            # каждый админ по отдельности нажал «Не напоминать мне» — то же, что «всем»
+            session["escalation_notified"] = True
+            _save(session)
+            continue
+        text, buttons = _escalation_card(session)
+        header = f"🚨🚨🚨 НАПОМИНАНИЕ #{count + 1}: БОТ {session['persona'].upper()} ЖДЁТ АДМИНА 🚨🚨🚨"
+        for admin_id in recipients:
+            mention = await _mention_markdown(client, admin_id)
+            try:
+                await client.send_message(admin_id, f"{header}\n{mention}\n\n{text}", buttons=buttons)
+            except Exception:
+                logger.exception("Failed to notify admin=%s about escalation chat=%s", admin_id, session["chat_id"])
+
+        if count == 0:
+            for claimed_by, order_ids in _chat_claimants(session["persona"], session["chat_id"]).items():
+                ids = ", ".join(order_ids)
+                try:
+                    await client.send_message(
+                        claimed_by,
+                        f"Заказ {ids}: по этому заказу возникла спорная ситуация, "
+                        "администратор сейчас разбирается с клиентом напрямую. Пожалуйста, "
+                        "приостановите работу над заказом — сообщим, когда можно будет продолжать.",
+                    )
+                except Exception:
+                    logger.exception("Failed to notify claimant=%s about escalation chat=%s", claimed_by, session["chat_id"])
+
+        session["escalation_notify_count"] = count + 1
+        session["escalation_last_notified_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        _save(session)
+
+
+def _decline_card(session: dict) -> str:
+    """Карточка для админов: персона сама вежливо отказала клиенту по технической теме. Только
+    текст без Telegram-разметки — поля свободный ввод клиента (см. _format_order)."""
+    collected = session["collected"]
+    lines = [
+        "🚫 Отказали клиенту: техническая тема",
+        f"Аккаунт: {session['persona']}",
+        f"Клиент: {session.get('client_username') or '(без username)'} (chat_id {session['chat_id']})",
+    ]
+    for field in ("work_type", "topic", "deadline"):
+        if collected.get(field):
+            lines.append(f"{FIELD_ICONS.get(field, '•')} {agent.FIELD_LABELS.get(field, field)}: {collected[field]}")
+    lines.append(f"Причина: {session.get('decline_reason') or 'не указана'}")
+    lines.append("")
+    lines.append(
+        "Бот сам вежливо отказал клиенту, чат не на паузе. Если хотите взять заказ — напишите "
+        f"клиенту вручную из аккаунта {session['persona']}: бот сам замолчит в этом чате."
+    )
+    return "\n".join(lines)
+
+
+async def _notify_declines(client: TelegramClient) -> None:
+    """Персона отказала клиенту по технической теме — оба админа узнают об этом один раз, без паузы."""
+    for session in db.list_pending_declines():
+        text = _decline_card(session)
+        for admin_id in _admin_ids():
+            try:
+                await client.send_message(admin_id, text)
+            except Exception:
+                logger.exception("Failed to notify admin=%s about decline chat=%s", admin_id, session["chat_id"])
+        session["decline_notified"] = True
+        _save(session)
+
+
+def _payment_review_card(session: dict) -> tuple[str, list, list]:
+    """Текст, кнопки и файлы карточки проверки оплаты — общие для разового пуша
+    (_notify_payment_reviews), дашборда /payments и drill-in из /start-меню."""
+    text = (
+        f"💳 Проверьте оплату — {session['payment_claim_note']}.\n\n"
+        f"{_format_order(session, 'admin')}\n\n"
+        f"Если перевод не найден — /pause_payment {session['order_id']} [комментарий]: "
+        "клиента попросят уточнить оплату, а исполнителя (если заказ уже взят) попросят "
+        f"приостановиться. Когда деньги найдутся — /resume_payment {session['order_id']}."
+    )
+    # Скриншот(ы), приложенные именно к этому confirm_payment_sent, отдельно от
+    # остальных файлов клиента (методичка и т.п.) — см. agent._tool_confirm_payment_sent.
+    proof_files = session.get("payment_proof_paths") or []
+    all_files = _uploaded_files(session["persona"], session["chat_id"], session.get("order_started_at"), session.get("order_id"))
+    other_count = len([f for f in all_files if f not in proof_files])
+    if other_count:
+        text += f"\n\nЕщё файлов в переписке (методичка и т.п.): {other_count} — см. /myorders → 📎 Файлы."
+    files = proof_files or all_files
+    buttons = [[Button.inline("⏸ Оплата не найдена", f"pause_payment:{session['order_id']}")]]
+    if files:
+        buttons.append([Button.inline("📎 Показать чек", f"m:proof:{session['order_id']}")])
+    return text, buttons, files
+
+
+async def _notify_payment_reviews(client: TelegramClient) -> None:
+    """Клиент заявил, что перевёл деньги (ручная оплата, никто это не проверял
+    автоматически) — уведомляем ОБОИХ админов постфактум, с любым чеком/
+    скриншотом, который клиент прислал, чтобы можно было свериться с банком."""
+    for session in db.list_pending_payment_reviews():
+        text, buttons, files = _payment_review_card(session)
+        delivered = 0
+        for admin_id in _admin_ids():
+            try:
+                await _send_card(client, admin_id, text, buttons, files,
+                                 f"Чек / файлы клиента к заказу {session['order_id']}")
+                delivered += 1
+            except Exception:
+                logger.exception("Failed to notify admin=%s about payment review chat=%s", admin_id, session["chat_id"])
+        if not delivered:
+            continue  # ни один админ не получил — повторим на следующем тике (issues.md #26)
+
+        session["payment_claim_notified"] = True
+        _save(session)
+
+
+def _deliverable_review_card(session: dict) -> tuple[str, list, list]:
+    """Текст, кнопки и файлы карточки проверки сданной работы — общие для
+    _send_deliverable_review (пуш и /reviews) и drill-in из /start-меню."""
+    text = (
+        f"📦 Работа на проверку — заказ {session['order_id']} ({session['persona']}).\n\n"
+        f"{_format_order(session, 'admin')}\n\n"
+        f"💬 Комментарий исполнителя (только для команды, клиенту не уходит): "
+        f"{session.get('deliverable_note') or '(нет)'}\n\n"
+        f"📨 Клиент получит файлы с текстом: «{completion_text(session)}»"
+    )
+    if session.get("client_delivery_text"):
+        text += ("\n\n✏️ Текст админа добавлен перед стандартным. Поменять его можно только до "
+                 "одобрения; после каждой правки карточка приходит всем админам заново.")
+    buttons = [
+        [Button.inline("✅ Одобрить", f"approve_delivery:{session['order_id']}")],
+        [Button.inline("❌ На доработку", f"reject_delivery:{session['order_id']}")],
+        [Button.inline("📝 Заменить файл", f"replace_delivery:{session['order_id']}")],
+        [Button.inline("✏️ Текст клиенту", f"cdt:set:{session['order_id']}")],
+    ]
+    if session.get("client_delivery_text"):
+        buttons.append([Button.inline("↩️ Стандартный текст", f"cdt:reset:{session['order_id']}")])
+    paths = session["deliverable_paths"]
+    if paths:
+        buttons.append([Button.inline("📎 Показать файл", f"m:file:d:{session['order_id']}")])
+    return text, buttons, paths
+
+
+async def _send_deliverable_review(client: TelegramClient, session: dict, admin_ids: list[int] | None = None) -> int:
+    """Отправляет карточку на проверку сданной работы. Общая для периодического
+    тика (_notify_pending_deliveries, всем админам), мгновенной пересылки после
+    замены файла админом (replace_delivery ниже) и дашборда /reviews (только
+    запросившему админу, через admin_ids). Возвращает, скольким админам карточка ушла."""
+    text, buttons, paths = _deliverable_review_card(session)
+    delivered = 0
+    for admin_id in (admin_ids if admin_ids is not None else _admin_ids()):
+        try:
+            await _send_card(client, admin_id, text, buttons, paths,
+                             f"Сданная работа по заказу {session['order_id']}")
+            delivered += 1
+        except Exception:
+            logger.exception("Failed to notify admin=%s about deliverable review order_id=%s", admin_id, session["order_id"])
+    return delivered
+
+
+async def _notify_pending_deliveries(client: TelegramClient) -> None:
+    """Работа сдана через /deliver — клиенту ничего не уйдёт (см. check_deliveries
+    в scheduler.py), пока админ не нажмёт «Одобрить»."""
+    for session in db.list_pending_deliverable_reviews():
+        if not await _send_deliverable_review(client, session):
+            # Ни один админ карточку не получил — раньше флаг ставился всё равно, и пуша
+            # больше не было никогда (issues.md #26). Повторим на следующем тике.
+            continue
+        session["deliverable_review_notified"] = True
+        _save(session)
+
+
+def _reply_review_card(session: dict) -> tuple[str, list, list]:
+    """Тот же принцип, что и _deliverable_review_card, но для ответа на правки."""
+    text = (
+        f"🔧 Ответ на правки на проверку — заказ {session['order_id']} ({session['persona']}).\n\n"
+        f"{_format_order(session, 'admin')}\n\n"
+        f"📨 Клиент получит этот текст как есть: "
+        f"«{session.get('worker_reply_text') or DEFAULT_REVISION_REPLY_TEXT}»"
+        f"{'' if session.get('worker_reply_text') else ' (исполнитель текста не написал — стандартный)'}"
+    )
+    buttons = [
+        [Button.inline("✅ Одобрить", f"approve_reply:{session['order_id']}")],
+        [Button.inline("❌ На доработку", f"reject_reply:{session['order_id']}")],
+        [Button.inline("📝 Заменить файл", f"replace_reply:{session['order_id']}")],
+    ]
+    paths = session["worker_reply_paths"]
+    if paths:
+        buttons.append([Button.inline("📎 Показать файл", f"m:file:r:{session['order_id']}")])
+    return text, buttons, paths
+
+
+async def _send_reply_review(client: TelegramClient, session: dict, admin_ids: list[int] | None = None) -> int:
+    """Тот же принцип, что и _send_deliverable_review, но для ответа на правки."""
+    text, buttons, paths = _reply_review_card(session)
+    delivered = 0
+    for admin_id in (admin_ids if admin_ids is not None else _admin_ids()):
+        try:
+            await _send_card(client, admin_id, text, buttons, paths,
+                             f"Ответ на правки по заказу {session['order_id']}")
+            delivered += 1
+        except Exception:
+            logger.exception("Failed to notify admin=%s about reply review order_id=%s", admin_id, session["order_id"])
+    return delivered
+
+
+async def _notify_pending_replies(client: TelegramClient) -> None:
+    """Ответ на правки сдан через /reply — тот же принцип, что и у деливери:
+    клиенту ничего не уйдёт, пока админ не одобрит (см. check_correction_replies
+    в scheduler.py)."""
+    for session in db.list_pending_reply_reviews():
+        if not await _send_reply_review(client, session):
+            continue  # см. _notify_pending_deliveries (issues.md #26)
+        session["worker_reply_review_notified"] = True
+        _save(session)
+
+
+async def _notify_client_send_failures(client: TelegramClient) -> None:
+    """Планировщик персоны (scheduler._send_failed) несколько тиков подряд не может
+    отправить клиенту работу / реквизиты / ответ на правки. Сам аккаунт персоны
+    админам не пишет, поэтому алерт шлёт бот команды — один раз на серию неудач;
+    попытки при этом продолжаются (issues.md #26)."""
+    for session in db.list_unalerted_client_send_failures(CLIENT_SEND_ALERT_AFTER):
+        who = session.get("client_username") or f"chat_id {session['chat_id']}"
+        delivered = 0
+        for admin_id in _admin_ids():
+            try:
+                await client.send_message(
+                    admin_id,
+                    f"⚠️ Аккаунт {session['persona']} не может отправить клиенту {who} "
+                    f"(заказ {session.get('order_id') or '—'}) уже "
+                    f"{session['client_send_failures']} раз подряд.\n"
+                    f"{session.get('client_send_failure_info') or ''}\n\n"
+                    "Статус заказа не менялся, попытки продолжаются раз в минуту. Возможно, клиент "
+                    f"заблокировал аккаунт или удалил чат — проверьте переписку в аккаунте {session['persona']}.",
+                )
+                delivered += 1
+            except Exception:
+                logger.exception("Failed to alert admin=%s about client send failure chat=%s", admin_id, session["chat_id"])
+        if not delivered:
+            continue
+        # Перечитываем перед записью: планировщик персоны пишет эту же строку (issues.md #20),
+        # и его успешная отправка между нашим чтением и записью не должна откатиться.
+        fresh = db.get_order(session["order_id"])
+        if fresh is None:
+            continue
+        if fresh.get("client_send_failures", 0) < CLIENT_SEND_ALERT_AFTER:
+            continue  # уже ушло — алерт устарел, но и флаг ставить незачем
+        fresh["client_send_alerted"] = True
+        _save(fresh)
+
+
+def _client_due(order: dict) -> int:
+    """Сколько сейчас должен клиент — только та сумма, которую бот уже назвал
+    и ждёт подтверждения (см. agent._tool_request_prepayment/_tool_confirm_payment_sent):
+    на стадии awaiting_prepayment это вся предоплата, на awaiting_final_payment —
+    остаток. На остальных стадиях 0 — либо оплата ещё не запрошена (collecting/
+    quoted/discount_offered), либо клиент уже заявил «оплатил» и бот ему верит
+    (trust-on-word — см. README «Реквизиты для оплаты»), так что это больше не
+    «ждём от клиента», а «ждём проверки/исполнителя»."""
+    status = order.get("status")
+    price = order.get("price") or 0
+    prepaid = order.get("prepaid_amount") or 0
+    if status == "awaiting_prepayment":
+        return prepaid
+    if status == "awaiting_final_payment":
+        return max(price - prepaid, 0)
+    return 0
+
+
+def _writer_due(order: dict) -> int:
+    """Сколько сейчас должны исполнителю — фиксированный % от цены
+    (pricing.writer_payout), с момента, когда админ одобрил сданную работу
+    (deliverable_approved — см. _apply_approve_deliverable; не просто
+    delivered_at, чтобы не показывать «должны», пока работу могут ещё
+    вернуть на доработку), и до тех пор, пока админ не отметит /paid_writer
+    <order_id>. Не привязано к тому, подтвердил ли уже клиент доплату —
+    исполнитель отработал независимо от того, когда компания получит деньги."""
+    if not order.get("claimed_by") or not order.get("deliverable_approved") or order.get("writer_paid"):
+        return 0
+    return writer_payout(order.get("price") or 0)
+
+
+async def _sync_cash_register(client: TelegramClient) -> None:
+    """Полностью перезаписывает вкладку «Касса» снимком того, что сейчас не
+    закрыто — клиентские остатки (_client_due) и невыплаченные гонорары
+    исполнителям (_writer_due). Не журнал (та роль у «Заказы» — sheets.py
+    upsert_order, одна строка на заказ на все стадии), а живой список: как
+    только обе стороны закрыты, заказ просто пропадает из следующего снимка."""
+    rows = []
+    for order in db.list_orders_with_price():
+        client_due = _client_due(order)
+        writer_due = _writer_due(order)
+        if client_due <= 0 and writer_due <= 0:
+            continue
+        writer_name = await _display_name(client, order["claimed_by"]) if order.get("claimed_by") else ""
+        rows.append({
+            "order_id": order["order_id"],
+            "persona": order["persona"],
+            "client": order.get("client_username") or str(order["chat_id"]),
+            "status": STATUS_LABELS.get(order.get("status"), ("", order.get("status") or ""))[1],
+            "price": order.get("price"),
+            "client_due": client_due,
+            "writer": writer_name,
+            "writer_due": writer_due,
+        })
+
+    try:
+        sheets.sync_cash_register(rows)
+    except Exception as exc:
+        logger.exception("Failed to sync cash register to Google Sheets")
+        db.record_sheet_sync_result(False, str(exc))
+        return
+    db.record_sheet_sync_result(True)
+
+
+SHEET_SYNC_ALERT_THRESHOLD = 3  # подряд неудачных попыток синхронизации, прежде чем бить тревогу
+
+
+async def _check_sheet_sync_health(client: TelegramClient) -> None:
+    """Google Таблица — не источник истины для бота (это data/bot.db), но на
+    неё смотрят люди; молчаливое расхождение иначе никто не заметит (см.
+    agent.sync_order_to_sheet, issues.md #9). Бьёт тревогу один раз за серию
+    неудач — admin_alerted сбрасывается при первой же успешной синхронизации."""
+    state = db.get_sheet_sync_state()
+    if state["consecutive_failures"] < SHEET_SYNC_ALERT_THRESHOLD or state["admin_alerted"]:
+        return
+    text = (
+        f"⚠️ Синхронизация с Google Таблицей не работает уже {state['consecutive_failures']} "
+        f"попыток подряд (с {state['last_failure_at']}).\n"
+        f"Последняя ошибка: {state['last_error']}\n\n"
+        "Заказы в самом боте (data/bot.db) продолжают обрабатываться нормально — "
+        "проблема только с отражением в таблице."
+    )
+    for admin_id in _admin_ids():
+        try:
+            await client.send_message(admin_id, text)
+        except Exception:
+            logger.exception("Failed to notify admin=%s about sheet sync failure", admin_id)
+    db.mark_sheet_sync_alerted()
+
+
+def _parse_deadline(value: str | None) -> date | None:
+    if not value:
+        return None
+    try:
+        return date(*time.strptime(value, "%Y-%m-%d")[:3])
+    except ValueError:
+        return None
+
+
+def _deadline_when_text(days_left: int) -> str:
+    if days_left < 0:
+        return f"просрочен на {-days_left} дн."
+    if days_left == 0:
+        return "сегодня"
+    if days_left == 1:
+        return "завтра"
+    return f"через {days_left} дн."
+
+
+def _deadline_suffix(value: str) -> str:
+    """Приписка вида ' (через 5 дн.)' к сроку сдачи в карточке заказа (_format_order) —
+    не парсится, просто игнорируется, если модель когда-то сохранила не ГГГГ-ММ-ДД."""
+    deadline = _parse_deadline(value)
+    if deadline is None:
+        return ""
+    days_left = (deadline - date.today()).days
+    return f" ({_deadline_when_text(days_left)})"
+
+
+# Пороги дней-до-срока → номер стадии напоминания (см. db._SESSION_EXTRA_COLUMNS
+# ['deadline_reminder_stage']): чем меньше дней осталось, тем выше стадия. Идём по
+# ним от большей к меньшей, чтобы не отправить два напоминания за один тик, если
+# бот был выключен и пропустил промежуточный порог.
+DEADLINE_REMINDER_THRESHOLDS = [(0, 3), (1, 2), (3, 1)]  # (days_left <=, stage)
+
+
+async def _notify_deadline_reminders(client: TelegramClient) -> None:
+    """Срок сдачи (collected['deadline'], формат ГГГГ-ММ-ДД — agent.py учит модель
+    приводить его к этому формату) приближается или прошёл — напоминаем исполнителю,
+    который взял заказ, а если заказ ещё никем не взят или срок уже просрочен — и
+    админам, чтобы заказ не потерялся. deadline_reminder_stage не даёт слать одно и
+    то же напоминание повторно на каждом тике."""
+    today = date.today()
+    for session in db.list_in_progress_orders():
+        deadline = _parse_deadline(session["collected"].get("deadline"))
+        if deadline is None:
+            continue
+        days_left = (deadline - today).days
+
+        target_stage = 0
+        for max_days_left, stage in DEADLINE_REMINDER_THRESHOLDS:
+            if days_left <= max_days_left:
+                target_stage = stage
+                break
+        if target_stage <= session.get("deadline_reminder_stage", 0):
+            continue
+
+        order_id = session.get("order_id") or f"{session['persona']}-{session['chat_id']}"
+        topic = session["collected"].get("topic") or "(без темы)"
+        work_type = session["collected"].get("work_type") or "?"
+        text = (
+            f"⏰ Срок сдачи по заказу {order_id} ({work_type}, «{topic}») — "
+            f"{deadline.isoformat()} ({_deadline_when_text(days_left)})."
+        )
+
+        claimed_by = _claimant(session)
+        recipients = {claimed_by} if claimed_by else set()
+        if not claimed_by or target_stage >= 3:
+            # никем не взятый заказ или уже просроченный — обязательно подключаем админов
+            recipients |= _admin_ids()
+
+        for telegram_id in recipients:
+            try:
+                await client.send_message(telegram_id, text)
+            except Exception:
+                logger.exception("Failed to send deadline reminder order_id=%s to=%s", order_id, telegram_id)
+
+        session["deadline_reminder_stage"] = target_stage
+        _save(session)
+
+
+# Правки висят без ответа исполнителя: (часов с последних правок >=, стадия). Стадия 1 —
+# напоминание исполнителю, 2 — ему же и админам. Срочные правки — короче. Как и у сроков
+# сдачи, идём от большей стадии к меньшей, чтобы после простоя не слать обе сразу.
+CORRECTION_REMINDER_THRESHOLDS = [(48, 2), (24, 1)]
+CORRECTION_REMINDER_THRESHOLDS_URGENT = [(8, 2), (3, 1)]
+
+
+async def _notify_unanswered_corrections(client: TelegramClient) -> None:
+    """Правки переданы исполнителю (revision_in_progress), а ответа всё нет — раньше
+    об этом никто не напоминал: _notify_deadline_reminders смотрит только in_progress
+    (issues.md #28). Отсчёт от correction_requested_at — клиент дописал правки, и
+    круг напоминаний начинается заново."""
+    now = time.time()
+    for session in db.list_active_orders():
+        if session["status"] != "revision_in_progress" or session.get("worker_replied_at"):
+            continue  # ответ уже на проверке у админа — ждём не исполнителя
+        requested_at = session.get("correction_requested_at")
+        if not requested_at:
+            continue
+        try:
+            hours = (now - time.mktime(time.strptime(requested_at, "%Y-%m-%d %H:%M:%S"))) / 3600
+        except ValueError:
+            continue
+        urgent = bool(session.get("correction_urgent"))
+        thresholds = CORRECTION_REMINDER_THRESHOLDS_URGENT if urgent else CORRECTION_REMINDER_THRESHOLDS
+        target_stage = next((stage for min_hours, stage in thresholds if hours >= min_hours), 0)
+        same_round = session.get("correction_reminder_for") == requested_at
+        if target_stage <= (session.get("correction_reminder_stage", 0) if same_round else 0):
+            continue
+
+        order_id = session["order_id"]
+        prefix = "🚨 СРОЧНО — " if urgent else ""
+        excerpt = session.get("correction_text") or ""
+        if len(excerpt) > 300:
+            excerpt = excerpt[:299] + "…"
+        waiting = f"{int(hours)} ч."
+        claimed_by = _claimant(session)
+        if claimed_by:
+            try:
+                await client.send_message(
+                    claimed_by,
+                    f"⏰ {prefix}Правки по заказу {order_id} ждут вашего ответа уже {waiting}\n\n{excerpt}",
+                    buttons=[[Button.inline("📤 Ответить на правки", f"sub:r:{order_id}")]],
+                )
+            except Exception:
+                logger.exception("Failed to send correction reminder order_id=%s to=%s", order_id, claimed_by)
+        if target_stage >= 2 or not claimed_by:
+            who = await _display_name(client, claimed_by) if claimed_by else "исполнитель больше не в команде"
+            await _alert_admins(
+                client,
+                f"⏰ {prefix}Правки по заказу {order_id} без ответа уже {waiting} ({who}).\n"
+                f"Передать заказ: /reassign {order_id} @username.",
+            )
+
+        session["correction_reminder_stage"] = target_stage
+        session["correction_reminder_for"] = requested_at
+        _save(session)
+
+
+def _cat_orders_card(session: dict, role: str) -> tuple[str, list | None]:
+    return _format_order(session, role), [[Button.inline("✅ Взять заказ", f"claim:{session['order_id']}")]]
+
+
+def _cat_my_card(session: dict, role: str) -> tuple[str, list | None]:
+    # Раздел «Мои заказы» показывает только заказы, взятые смотрящим (см.
+    # db.list_claimed_orders), поэтому claimed_by и есть тот, кто нажимает.
+    return _format_order(session, role), _my_order_buttons(session, session.get("claimed_by"))
+
+
+def _cat_active_card(session: dict, role: str) -> tuple[str, list | None]:
+    return _format_order(session, "admin"), None
+
+
+def _cat_esc_line(session: dict) -> str:
+    reason = (session.get("escalation_reason") or "")[:28]
+    return f"{session['persona']} · {reason}"
+
+
+def _cat_esc_card(session: dict, role: str) -> tuple[str, list | None]:
+    return _escalation_card(session)
+
+
+def _cat_pay_line(session: dict) -> str:
+    note = (session.get("payment_claim_note") or "")[:32]
+    return note or f"Заказ {session.get('order_id', '?')}"
+
+
+def _cat_pay_card(session: dict, role: str) -> tuple[str, list | None]:
+    text, buttons, _files = _payment_review_card(session)
+    return text, buttons
+
+
+def _cat_stalled_line(session: dict) -> str:
+    status_label = STATUS_LABELS.get(session["status"], ("", session["status"]))[1]
+    minutes = _minutes_since(session.get("last_activity_at"))
+    silence = f", {minutes / 60:.0f}ч тишины" if minutes != float("inf") else ""
+    return f"{_order_line(session)} — {status_label}{silence}"
+
+
+def _cat_stalled_card(session: dict, role: str) -> tuple[str, list | None]:
+    return _format_order(session, "admin"), None
+
+
+def _cat_rev_fetch(sender_id: int) -> list[dict]:
+    """Сдачи и ответы на правки, ждущие решения, одним списком — каждая сессия
+    помечается временным ключом _rev_kind ('d'/'r'), чтобы line/card знали, какую
+    карточку строить (сессия теоретически может ждать решения по обоим сразу,
+    поэтому это не взаимоисключающий флаг на самой session)."""
+    items = []
+    for s in db.list_open_deliverable_reviews():
+        s["_rev_kind"] = "d"
+        items.append(s)
+    for s in db.list_open_reply_reviews():
+        s["_rev_kind"] = "r"
+        items.append(s)
+    return items
+
+
+def _cat_rev_line(session: dict) -> str:
+    work_type = session["collected"].get("work_type") or "Заказ"
+    kind = "сдача" if session.get("_rev_kind") == "d" else "правки"
+    return f"{work_type} ({kind})"
+
+
+def _cat_rev_card(session: dict, role: str) -> tuple[str, list | None]:
+    if session.get("_rev_kind") == "d":
+        text, buttons, _files = _deliverable_review_card(session)
+    else:
+        text, buttons, _files = _reply_review_card(session)
+    return text, buttons
+
+
+# Реестр разделов /start-меню: fetch(sender_id) — список сессий, line(session) —
+# короткая подпись для кнопки в списке, card(session, role) — (текст, кнопки)
+# для drill-in одного элемента. admin_only гейтит и видимость кнопки в
+# _menu_home_view, и доступ в самом _cb_menu (нельзя обойти прямым callback_data).
+_MENU_CATEGORIES = {
+    "orders": {"label": "🆕 Свободные заказы", "admin_only": False,
+               "fetch": lambda sid: db.list_unclaimed_orders(), "line": _order_line, "card": _cat_orders_card},
+    "my": {"label": "📋 Мои заказы", "admin_only": False,
+           "fetch": lambda sid: db.list_claimed_orders(sid), "line": _order_line, "card": _cat_my_card},
+    "active": {"label": "🗂 Все в работе", "admin_only": True,
+               "fetch": lambda sid: db.list_active_orders(), "line": _order_line, "card": _cat_active_card},
+    "esc": {"label": "🚨 Эскалации", "admin_only": True,
+            "fetch": lambda sid: db.list_active_escalations(), "line": _cat_esc_line, "card": _cat_esc_card},
+    "pay": {"label": "💳 Платежи", "admin_only": True,
+            "fetch": lambda sid: db.list_pending_payment_reviews(), "line": _cat_pay_line, "card": _cat_pay_card},
+    "rev": {"label": "✅ Проверки", "admin_only": True,
+            "fetch": _cat_rev_fetch, "line": _cat_rev_line, "card": _cat_rev_card},
+    # Названа цена/выставлен счёт, но клиент дальше молчит — раньше это было видно
+    # только вручную по Google Таблице (issues.md #14); check_silence отдельно
+    # шлёт автонапоминание клиенту по тому же набору статусов.
+    "stalled": {"label": "⏳ Ждём клиента", "admin_only": True,
+                "fetch": lambda sid: db.list_stalled_quotes_and_invoices(),
+                "line": _cat_stalled_line, "card": _cat_stalled_card},
+}
+
+
+def _nearest_deadlines(sessions: list[dict], today: date, limit: int = 3) -> list[tuple[int, date, str]]:
+    """Сессии с распознаваемым дедлайном, отсортированные по возрастанию
+    days_left (просроченные, с отрицательным числом, — первыми), топ-`limit`.
+    Общая для личного списка заказов сотрудника и общего списка «всё в
+    работе», которым пользуется админский блок дашборда."""
+    items = []
+    for s in sessions:
+        deadline = _parse_deadline(s["collected"].get("deadline"))
+        if deadline is None:
+            continue
+        order_id = s.get("order_id") or f"{s['persona']}-{s['chat_id']}"
+        items.append(((deadline - today).days, deadline, order_id))
+    items.sort(key=lambda t: t[0])
+    return items[:limit]
+
+
+def _deadline_lines(sessions: list[dict], today: date, heading: str) -> list[str]:
+    nearest = _nearest_deadlines(sessions, today)
+    if not nearest:
+        return []
+    lines = [heading]
+    lines.extend(
+        f"   • {order_id} — {_deadline_when_text(days_left)} ({deadline.isoformat()})"
+        for days_left, deadline, order_id in nearest
+    )
+    return lines
+
+
+def _dashboard_lines(role: str, sender_id: int) -> list[str]:
+    """Персональная сводка над кнопками главного меню: что уже в работе у
+    этого сотрудника, топ-3 ближайших дедлайна и что требует внимания прямо
+    сейчас (правки, которые ждут ответа, горящие сроки) — плюс, для админа,
+    что копится по всей команде. Дублирует часть фильтров, уже используемых
+    категориями меню (_MENU_CATEGORIES) и _notify_deadline_reminders, но как
+    компактный текст, а не список карточек."""
+    claimed = db.list_claimed_orders(sender_id)
+    attention = []
+    today = date.today()
+    for s in claimed:
+        order_id = s.get("order_id") or f"{s['persona']}-{s['chat_id']}"
+        if s.get("status") == "revision_in_progress":
+            attention.append(f"✏️ правки ждут ответа — {order_id}")
+        deadline = _parse_deadline(s["collected"].get("deadline"))
+        if deadline is not None:
+            days_left = (deadline - today).days
+            if days_left <= 1:
+                attention.append(f"⏰ срок {_deadline_when_text(days_left)} — {order_id}")
+
+    lines = [f"🗂 В работе у вас: {len(claimed)}" if claimed else "🗂 В работе у вас пока ничего нет"]
+    lines.extend(_deadline_lines(claimed, today, "📅 Ближайшие сроки:"))
+    if attention:
+        lines.append("⚠️ Требует внимания:")
+        lines.extend(f"   • {a}" for a in attention)
+
+    if role == "admin":
+        admin_bits = []
+        esc = len(db.list_active_escalations())
+        pay = len(db.list_pending_payment_reviews())
+        rev = len(db.list_open_deliverable_reviews()) + len(db.list_open_reply_reviews())
+        stalled = len(db.list_stalled_quotes_and_invoices())
+        if esc:
+            admin_bits.append(f"🚨 эскалации открыты: {esc}")
+        if pay:
+            admin_bits.append(f"💳 платежи на проверке: {pay}")
+        if rev:
+            admin_bits.append(f"✅ сдачи/ответы на проверке: {rev}")
+        if stalled:
+            admin_bits.append(f"⏳ ждём клиента (котировка/счёт): {stalled}")
+        if admin_bits:
+            lines.append("")
+            lines.append("Ждёт вас как админа:")
+            lines.extend(f"   • {b}" for b in admin_bits)
+
+        # Срок сдачи у заказа на правках уже в прошлом и ничего не значит — не шумим «просрочен».
+        company_deadlines = _deadline_lines([s for s in db.list_active_orders() if s["status"] == "in_progress"],
+                                            today, "📅 Ближайшие сроки по всем заказам:")
+        if company_deadlines:
+            lines.append("")
+            lines.extend(company_deadlines)
+
+    return lines
+
+
+def _menu_home_view(role: str, sender_id: int) -> tuple[str, list]:
+    rows, row = [], []
+    for key, cat in _MENU_CATEGORIES.items():
+        if cat["admin_only"] and role != "admin":
+            continue
+        count = len(cat["fetch"](sender_id))
+        label = f"{cat['label']} ({count})" if count else cat["label"]
+        row.append(Button.inline(label, f"m:cat:{key}:0"))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    if role == "admin":
+        rows.append([Button.inline("👥 Команда", "m:staff")])
+
+    summary = "\n".join(_dashboard_lines(role, sender_id))
+    return f"🏠 Главное меню\n\n{summary}\n\nВыберите раздел:", rows
+
+
+def _render_category_page(key: str, page: int, role: str, sender_id: int) -> tuple[str, list]:
+    cat = _MENU_CATEGORIES[key]
+    items = cat["fetch"](sender_id)
+    total = len(items)
+    if total == 0:
+        return f"{cat['label']}\n\nСейчас пусто.", [[Button.inline("◀️ В меню", "m:home")]]
+
+    pages = max(1, (total + MENU_PAGE_SIZE - 1) // MENU_PAGE_SIZE)
+    page = max(0, min(page, pages - 1))
+    start = page * MENU_PAGE_SIZE
+    chunk = items[start:start + MENU_PAGE_SIZE]
+
+    rows = [[Button.inline(cat["line"](s), f"m:it:{key}:{page}:{i}")] for i, s in enumerate(chunk)]
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(Button.inline("◀️", f"m:cat:{key}:{page - 1}"))
+        nav.append(Button.inline(f"{page + 1}/{pages}", "m:noop"))
+        if page < pages - 1:
+            nav.append(Button.inline("▶️", f"m:cat:{key}:{page + 1}"))
+        rows.append(nav)
+    rows.append([Button.inline("◀️ В меню", "m:home")])
+    return f"{cat['label']} ({total})\n\nВыберите элемент:", rows
+
+
+def _render_item(key: str, page: int, idx: int, role: str, sender_id: int) -> tuple[str, list]:
+    cat = _MENU_CATEGORIES[key]
+    items = cat["fetch"](sender_id)
+    global_idx = page * MENU_PAGE_SIZE + idx
+    if global_idx >= len(items):
+        return ("Этот элемент больше не актуален — список обновился.",
+                [[Button.inline("◀️ Назад", f"m:cat:{key}:{page}")]])
+    text, buttons = cat["card"](items[global_idx], role)
+    rows = [list(r) for r in buttons] if buttons else []
+    rows.append([Button.inline("◀️ Назад", f"m:cat:{key}:{page}")])
+    return text, rows
+
+
+async def run_control_loop(client: TelegramClient) -> None:
+    logger.info("Control bot broadcast loop started")
+    while True:
+        try:
+            await _broadcast_new_orders(client)
+            await _notify_corrections(client)
+            await _notify_payment_reviews(client)
+            await _notify_escalations(client)
+            await _notify_declines(client)
+            await _notify_pending_deliveries(client)
+            await _notify_pending_replies(client)
+            await _notify_client_send_failures(client)
+            await _sync_cash_register(client)
+            await _check_sheet_sync_health(client)
+            await _notify_deadline_reminders(client)
+            await _notify_unanswered_corrections(client)
+        except Exception:
+            logger.exception("Control bot broadcast tick failed")
+        await asyncio.sleep(SCHEDULER_INTERVAL_SECONDS)
+
+
+def run_control_bot() -> None:
+    token = os.environ["CONTROL_BOT_TOKEN"]
+    api_id = int(os.environ["API_ID"])
+    api_hash = os.environ["API_HASH"]
+
+    session_path = SESSIONS_DIR / "session_control"
+    # connection_retries=None — см. issues.md #17: с дефолтными 5 попытками этот
+    # процесс уже падал целиком (control_bot.log, 2026-09-24) после ConnectionError
+    # из run_until_disconnected(), без какого-либо супервизора, который бы его поднял.
+    client = TelegramClient(str(session_path), api_id, api_hash, connection_retries=None)
+
+    @client.on(events.NewMessage(pattern=r"^/start$"))
+    async def _start(event: events.NewMessage.Event) -> None:
+        role = _role_for(event.sender_id)
+        if role is None:
+            await event.respond("Доступ закрыт. Обратитесь к администратору, чтобы добавил ваш Telegram ID в список команды.")
+            return
+        db.set_subscribed(event.sender_id, True)
+        sender = await event.get_sender()
+        greeting_name = getattr(sender, "first_name", None) or (
+            f"@{sender.username}" if getattr(sender, "username", None) else "коллега"
+        )
+        text, buttons = _menu_home_view(role, event.sender_id)
+        await event.respond(f"Привет, {greeting_name}!\n\n{text}", buttons=buttons)
+
+    @client.on(events.NewMessage(pattern=r"^/subscribe$"))
+    async def _subscribe(event: events.NewMessage.Event) -> None:
+        if not _is_authorized(event.sender_id):
+            return
+        db.set_subscribed(event.sender_id, True)
+        await event.respond("Готово, вы подписаны на новые заказы.")
+
+    @client.on(events.NewMessage(pattern=r"^/unsubscribe$"))
+    async def _unsubscribe(event: events.NewMessage.Event) -> None:
+        if not _is_authorized(event.sender_id):
+            return
+        db.set_subscribed(event.sender_id, False)
+        await event.respond("Вы отписаны от новых заказов.")
+
+    @client.on(events.NewMessage(pattern=r"^/menu$"))
+    async def _menu(event: events.NewMessage.Event) -> None:
+        role = _role_for(event.sender_id)
+        if role is None:
+            return
+        text, buttons = _menu_home_view(role, event.sender_id)
+        await event.respond(text, buttons=buttons)
+
+    @client.on(events.NewMessage(pattern=r"^/add_writer$"))
+    async def _add_writer(event: events.NewMessage.Event) -> None:
+        if _role_for(event.sender_id) != "admin":
+            return
+        db.set_pending_admin_input(event.sender_id, "add_writer")
+        await event.respond(
+            "Пришлите @username исполнителя следующим сообщением.\n\n"
+            "Учтите: бот сможет найти его, только если у него есть публичный @username "
+            "и он хотя бы раз писал любому боту (ограничение Telegram для ботов, не наше). "
+            "Если бот его не найдёт — попросите исполнителя сначала прислать /start этому "
+            "боту, затем повторите /add_writer."
+        )
+
+    @client.on(events.NewMessage(pattern=r"^/remove_writer$"))
+    async def _remove_writer(event: events.NewMessage.Event) -> None:
+        if _role_for(event.sender_id) != "admin":
+            return
+        db.set_pending_admin_input(event.sender_id, "remove_writer")
+        await event.respond(
+            "Пришлите @username или Telegram ID исполнителя для удаления следующим сообщением.\n\n"
+            "Учтите: это снимает доступ только тем, кто был добавлен через /add_writer. "
+            "Людей из ADMIN_TELEGRAM_IDS/WORKER_TELEGRAM_IDS в .env так убрать нельзя — "
+            "их нужно снять там же и перезапустить бота."
+        )
+
+    @client.on(events.NewMessage(pattern=r"^/list_staff$"))
+    async def _list_staff(event: events.NewMessage.Event) -> None:
+        if _role_for(event.sender_id) != "admin":
+            return
+        await event.respond(await _staff_text(client))
+
+    @client.on(events.NewMessage())
+    async def _catch_pending_admin_input(event: events.NewMessage.Event) -> None:
+        """Один хендлер на все случаи 'ждём от админа следующее сообщение как
+        ответ' — /add_writer (username), /remove_writer (username/id),
+        reject_delivery/reject_reply (причина доработки) и replace_delivery/
+        replace_reply (файл-замена). Состояние — db.pending_admin_input, не
+        память процесса (issues.md #6): переживает рестарт бота между вопросом
+        и ответом. Independent from slash-command handlers below, so a slash
+        command still routes normally once the pending state is cleared here."""
+        sender_id = event.sender_id
+        text = (event.raw_text or "").strip()
+
+        pending = db.get_pending_admin_input(sender_id)
+        if pending is None:
+            return
+        kind = pending["kind"]
+        order_id = pending["order_id"]
+
+        if kind in SUBMIT_LETTER_BY_KIND:
+            # Черновик сдачи работы исполнителем (кнопки «📤 Сдать работу»/«📤 Ответить
+            # на правки»). Альбом приходит как несколько NewMessage подряд — их
+            # обработает _deliver_reply_album целиком, одним ответом.
+            if event.message.grouped_id is not None:
+                return
+            await _submit_collect(event, [event.message], text)
+            return
+
+        if kind == "add_writer":
+            if not text or text.startswith("/"):
+                db.clear_pending_admin_input(sender_id)
+                return  # админ передумал/ввёл другую команду — она обработается своим хендлером
+
+            username = text.lstrip("@")
+            try:
+                entity = await client.get_entity(username)
+            except Exception:
+                logger.exception("Failed to resolve username=%s for /add_writer by admin=%s", username, sender_id)
+                await event.respond(
+                    f"Не нашёл @{username}. Возможно, у него нет публичного username или он ещё "
+                    "ни разу не писал этому боту — попросите сначала прислать /start, затем "
+                    "повторите /add_writer."
+                )
+                return  # состояние осталось — админ может сразу попробовать другой username
+
+            db.clear_pending_admin_input(sender_id)
+            db.add_staff(entity.id, getattr(entity, "username", None), "worker", sender_id)
+            db.set_subscribed(entity.id, True)
+            await event.respond(
+                f"Готово — @{username} (id {entity.id}) добавлен как исполнитель и подписан на "
+                "новые заказы."
+            )
+            return
+
+        if kind == "remove_writer":
+            if not text or text.startswith("/"):
+                db.clear_pending_admin_input(sender_id)
+                return
+
+            arg = text.lstrip("@")
+            db.clear_pending_admin_input(sender_id)
+            target_id = None
+            if arg.lstrip("-").isdigit():
+                target_id = int(arg)
+            else:
+                for s in db.list_staff():
+                    if s["username"] and s["username"].lower() == arg.lower():
+                        target_id = s["telegram_id"]
+                        break
+
+            if target_id is None or not db.remove_staff(target_id):
+                await event.respond(
+                    f"Не нашёл {text} в динамическом списке команды (добавленном через /add_writer). "
+                    "Если человек в списке из .env — уберите его там вручную и перезапустите бота."
+                )
+                return
+            text, buttons = _removed_writer_orders_view(target_id)
+            await event.respond(
+                f"Готово — удалён(а) из команды (id {target_id}). Доступ к боту потерян немедленно.{text}",
+                buttons=buttons,
+            )
+            return
+
+        if kind in ("reject_delivery", "reject_reply"):
+            if not text or text.startswith("/"):
+                db.clear_pending_admin_input(sender_id)
+                return
+
+            db.clear_pending_admin_input(sender_id)
+            if kind == "reject_delivery":
+                order, error = await _apply_reject_deliverable(client, order_id, text, sender_id)
+            else:
+                order, error = await _apply_reject_reply(client, order_id, text, sender_id)
+            if error:
+                await event.respond(error)
+                return
+            await event.respond(f"Заказ {order_id} возвращён исполнителю на доработку.")
+            return
+
+        if kind == CLIENT_TEXT_KIND:
+            if text.startswith("/") or _role_for(sender_id) != "admin":
+                db.clear_pending_admin_input(sender_id)
+                return  # админ передумал (команда обработается своим хендлером) или снят с роли
+            if not text:
+                await event.respond("Нужен текст обычным сообщением. Или отправьте любую команду, чтобы отменить.")
+                return
+            if len(text) > CLIENT_DELIVERY_TEXT_LIMIT:
+                await event.respond(f"Слишком длинно ({len(text)} симв.) — не больше "
+                                    f"{CLIENT_DELIVERY_TEXT_LIMIT}. Пришлите текст короче.")
+                return
+            db.clear_pending_admin_input(sender_id)
+            order, error = await _apply_client_delivery_text(client, order_id, text, sender_id)
+            if error:
+                await event.respond(error)
+                return
+            await event.respond(f"Готово — текст клиенту по заказу {order_id} сохранён. Карточка с ним "
+                                "разослана админам заново — проверьте и одобрите.")
+            return
+
+        if kind in REPLACE_LETTER_BY_KIND:
+            # Замена файла админом (issues.md #27): альбом целиком обработает
+            # _deliver_reply_album, здесь — одиночные сообщения.
+            if event.message.grouped_id is not None:
+                return
+            await _replace_collect(event, [event.message], text)
+            return
+
+    @client.on(events.NewMessage(pattern=r"^/orders$"))
+    async def _orders(event: events.NewMessage.Event) -> None:
+        role = _role_for(event.sender_id)
+        if role is None:
+            return
+        unclaimed = db.list_unclaimed_orders()
+        if not unclaimed:
+            await event.respond("Нет свободных заказов.")
+            return
+        # Отдельным сообщением на заказ — иначе у каждого не будет своей кнопки «Взять».
+        for session in unclaimed:
+            await event.respond(
+                _format_order(session, role),
+                buttons=[Button.inline("✅ Взять заказ", f"claim:{session['order_id']}")],
+            )
+
+    @client.on(events.NewMessage(pattern=r"^/myorders$"))
+    async def _myorders(event: events.NewMessage.Event) -> None:
+        role = _role_for(event.sender_id)
+        if role is None:
+            return
+        mine = db.list_claimed_orders(event.sender_id)
+        if not mine:
+            await event.respond("У вас пока нет заказов в работе.")
+            return
+        for session in mine:
+            await event.respond(_format_order(session, role), buttons=_my_order_buttons(session, event.sender_id))
+
+    @client.on(events.NewMessage(pattern=r"^/active$"))
+    async def _active(event: events.NewMessage.Event) -> None:
+        """Админский дашборд: все заказы в работе прямо сейчас, у кого угодно из
+        команды — в отличие от /orders (свободные) и /myorders (только свои)."""
+        if _role_for(event.sender_id) != "admin":
+            return
+        active = db.list_active_orders()
+        if not active:
+            await event.respond("Сейчас никто ничего не ведёт в работе.")
+            return
+        for session in active:
+            await event.respond(_format_order(session, "admin"))
+
+    @client.on(events.NewMessage(pattern=r"^/escalations$"))
+    async def _escalations(event: events.NewMessage.Event) -> None:
+        """Админский дашборд: все чаты, сейчас стоящие на паузе (AI-эскалации,
+        /pause, /pause_payment) — не зависит от того, успел ли пуш уже уйти."""
+        if _role_for(event.sender_id) != "admin":
+            return
+        active = db.list_active_escalations()
+        if not active:
+            await event.respond("Сейчас нет открытых эскалаций.")
+            return
+        for session in active:
+            text, buttons = _escalation_card(session)
+            await event.respond(text, buttons=buttons)
+
+    @client.on(events.NewMessage(pattern=r"^/payments$"))
+    async def _payments(event: events.NewMessage.Event) -> None:
+        """Админский дашборд: заявленные клиентом платежи, ещё ждущие сверки с
+        банком (та же выборка, что и разовый пуш _notify_payment_reviews —
+        здесь других способов «отметить решённым» нет, кроме /pause_payment)."""
+        if _role_for(event.sender_id) != "admin":
+            return
+        pending = db.list_pending_payment_reviews()
+        if not pending:
+            await event.respond("Сейчас нет платежей, ждущих проверки.")
+            return
+        for session in pending:
+            text, buttons, files = _payment_review_card(session)
+            try:
+                await _send_card(event.client, event.chat_id, text, buttons, files,
+                                 f"Чек / файлы клиента к заказу {session['order_id']}")
+            except Exception:
+                logger.exception("Failed to render /payments card for order_id=%s", session.get("order_id"))
+
+    @client.on(events.NewMessage(pattern=r"^/reviews$"))
+    async def _reviews(event: events.NewMessage.Event) -> None:
+        """Админский дашборд: сданные работы и ответы на правки, ещё ждущие
+        решения (одобрить/на доработку/заменить файл) — та же карточка, что и
+        разовый пуш, но отправленная только запросившему админу."""
+        if _role_for(event.sender_id) != "admin":
+            return
+        deliverables = db.list_open_deliverable_reviews()
+        replies = db.list_open_reply_reviews()
+        if not deliverables and not replies:
+            await event.respond("Сейчас нет работ, ждущих вашего решения.")
+            return
+        for session in deliverables:
+            await _send_deliverable_review(client, session, admin_ids=[event.sender_id])
+        for session in replies:
+            await _send_reply_review(client, session, admin_ids=[event.sender_id])
+
+    @client.on(events.CallbackQuery(pattern=rb"^m:(.+)$"))
+    async def _cb_menu(event: events.CallbackQuery.Event) -> None:
+        """Навигация /start-меню: главная → раздел (список, с постраничкой) →
+        элемент (полная карточка с теми же кнопками действий, что и в разовых
+        уведомлениях) — всё одним редактируемым сообщением, плюс отдельные
+        действия («Показать чек/файл» — пересылает вложение новым сообщением,
+        поскольку Telegram не позволяет добавить медиа в текстовое сообщение
+        через edit)."""
+        role = _role_for(event.sender_id)
+        if role is None:
+            await event.answer("Нет доступа.", alert=True)
+            return
+        parts = event.pattern_match.group(1).decode().split(":")
+        action = parts[0]
+
+        if action == "noop":
+            await event.answer()
+            return
+
+        if action == "home":
+            await event.answer()
+            text, buttons = _menu_home_view(role, event.sender_id)
+            await event.edit(text, buttons=buttons)
+            return
+
+        if action == "staff":
+            if role != "admin":
+                await event.answer("Нет доступа.", alert=True)
+                return
+            await event.answer()
+            await event.edit(await _staff_text(client), buttons=[[Button.inline("◀️ В меню", "m:home")]])
+            return
+
+        if action in ("cat", "it"):
+            key = parts[1]
+            cat = _MENU_CATEGORIES.get(key)
+            if cat is None or (cat["admin_only"] and role != "admin"):
+                await event.answer("Нет доступа.", alert=True)
+                return
+            await event.answer()
+            if action == "cat":
+                text, buttons = _render_category_page(key, int(parts[2]), role, event.sender_id)
+            else:
+                text, buttons = _render_item(key, int(parts[2]), int(parts[3]), role, event.sender_id)
+            await event.edit(text, buttons=buttons)
+            return
+
+        if action == "proof":
+            order_id = parts[1]
+            order = db.get_order(order_id)
+            files = order.get("payment_proof_paths") if order else None
+            if not files:
+                await event.answer("Файлов нет.", alert=True)
+                return
+            await event.answer()
+            try:
+                await client.send_file(event.sender_id, files, caption=f"Чек по заказу {order_id}")
+            except Exception:
+                logger.exception("Failed to resend payment proof for order_id=%s", order_id)
+            return
+
+        if action == "file":
+            kind, order_id = parts[1], parts[2]
+            order = db.get_order(order_id)
+            files = (order.get("deliverable_paths") if kind == "d" else order.get("worker_reply_paths")) if order else None
+            if not files:
+                await event.answer("Файлов нет.", alert=True)
+                return
+            await event.answer()
+            try:
+                await client.send_file(event.sender_id, files, caption=f"Файл по заказу {order_id}")
+            except Exception:
+                logger.exception("Failed to resend review file for order_id=%s kind=%s", order_id, kind)
+            return
+
+        await event.answer()
+
+    @client.on(events.CallbackQuery(pattern=rb"^files:(.+)$"))
+    async def _cb_files(event: events.CallbackQuery.Event) -> None:
+        role = _role_for(event.sender_id)
+        if role is None:
+            await event.answer("Нет доступа.", alert=True)
+            return
+        order_id = event.pattern_match.group(1).decode()
+        order = db.get_order(order_id)
+        if order is None:
+            await event.answer("Заказ не найден.", alert=True)
+            return
+        if order["claimed_by"] != event.sender_id and role != "admin":
+            await event.answer("Этот заказ закреплён не за вами.", alert=True)
+            return
+        files = _uploaded_files(order["persona"], order["chat_id"], order.get("order_started_at"), order.get("order_id"))
+        if not files:
+            await event.answer("Файлов нет.", alert=True)
+            return
+        await event.answer()
+        try:
+            await client.send_file(event.sender_id, files, caption=f"Файлы по заказу {order_id}")
+        except Exception:
+            logger.exception("Failed to resend files for order_id=%s to sender=%s", order_id, event.sender_id)
+
+    @client.on(events.NewMessage(pattern=r"^/claim (\S+)$"))
+    async def _claim(event: events.NewMessage.Event) -> None:
+        if not _is_authorized(event.sender_id):
+            return
+        order_id = event.pattern_match.group(1)
+        won = await _apply_claim(client, order_id, event.sender_id)
+        if not won:
+            await event.respond("Не получилось — заказ уже кто-то забрал (или такого ID нет).")
+            return
+        await event.respond(f"Заказ {order_id} закреплён за вами.")
+
+    @client.on(events.CallbackQuery(pattern=rb"^claim:(.+)$"))
+    async def _cb_claim(event: events.CallbackQuery.Event) -> None:
+        if not _is_authorized(event.sender_id):
+            await event.answer("Нет доступа.", alert=True)
+            return
+        order_id = event.pattern_match.group(1).decode()
+        won = await _apply_claim(client, order_id, event.sender_id)
+        if not won:
+            await event.answer("Уже кто-то забрал этот заказ.", alert=True)
+            return
+        await event.answer("Заказ закреплён за вами.")
+        try:
+            msg = await event.get_message()
+            await event.edit(f"{msg.text}\n\n✅ Взято вами.", buttons=None)
+        except Exception:
+            logger.exception("Failed to edit claim message for order_id=%s", order_id)
+
+    @client.on(events.NewMessage(pattern=r"^/reassign (\S+) (\S+)$"))
+    async def _reassign(event: events.NewMessage.Event) -> None:
+        if _role_for(event.sender_id) != "admin":
+            return
+        order_id, arg = event.pattern_match.group(1), event.pattern_match.group(2)
+        new_id = await _resolve_staff(client, arg, event.sender_id)
+        if new_id is None:
+            await event.respond(
+                f"Не нашёл {arg} среди команды. Укажите @username или Telegram ID действующего "
+                "исполнителя/админа (или me — себе). Список — /list_staff."
+            )
+            return
+        order, error = await _apply_reassign(client, order_id, new_id, event.sender_id)
+        if error:
+            await event.respond(error)
+            return
+        name = await _display_name(client, new_id)
+        await event.respond(f"Заказ {order_id} закреплён за {name}, исполнитель уведомлён.")
+
+    @client.on(events.NewMessage(pattern=r"^/unclaim (\S+)$"))
+    async def _unclaim(event: events.NewMessage.Event) -> None:
+        if _role_for(event.sender_id) != "admin":
+            return
+        order_id = event.pattern_match.group(1)
+        order, error = await _apply_reassign(client, order_id, None, event.sender_id)
+        if error:
+            await event.respond(error)
+            return
+        await event.respond(f"Заказ {order_id} возвращён в свободные — подписчики получат его заново.")
+
+    @client.on(events.CallbackQuery(pattern=rb"^unclaim:(.+)$"))
+    async def _cb_unclaim(event: events.CallbackQuery.Event) -> None:
+        if _role_for(event.sender_id) != "admin":
+            await event.answer("Нет доступа.", alert=True)
+            return
+        order_id = event.pattern_match.group(1).decode()
+        order, error = await _apply_reassign(client, order_id, None, event.sender_id)
+        if error:
+            await event.answer(error[:200], alert=True)
+            return
+        await event.answer(f"Заказ {order_id} возвращён в свободные.")
+
+    @client.on(events.NewMessage(pattern=r"^/deliver (\S+)"))
+    async def _deliver(event: events.NewMessage.Event) -> None:
+        if not _is_authorized(event.sender_id):
+            return
+        if event.message.grouped_id is not None:
+            return  # альбом из нескольких файлов — обработает _deliver_reply_album ниже
+        order_id = event.pattern_match.group(1)
+        reply = await _deliver_core(order_id, event.sender_id, [event.message], event.raw_text or "")
+        await event.respond(reply)
+
+    @client.on(events.NewMessage(pattern=r"^/reply (\S+)"))
+    async def _reply(event: events.NewMessage.Event) -> None:
+        if not _is_authorized(event.sender_id):
+            return
+        if event.message.grouped_id is not None:
+            return  # альбом из нескольких файлов — обработает _deliver_reply_album ниже
+        order_id = event.pattern_match.group(1)
+        reply = await _reply_core(order_id, event.sender_id, [event.message], event.raw_text or "")
+        await event.respond(reply)
+
+    @client.on(events.Album())
+    async def _deliver_reply_album(event: events.Album.Event) -> None:
+        """/deliver и /reply, но для файлов, присланных альбомом (несколько
+        фото/документов одним сообщением-группой) — обычный NewMessage-хендлер
+        видит только то сообщение группы, где есть подпись-команда, остальные
+        файлы иначе терялись бы молча (issues.md #3). event.raw_text уже находит
+        подпись среди всех сообщений альбома (см. telethon.events.Album)."""
+        if not _is_authorized(event.sender_id):
+            return
+        text = (event.raw_text or "").strip()
+
+        # Открыт черновик сдачи кнопкой — альбом это его очередная порция файлов.
+        # Подпись-команда («/deliver ID …») черновик отменяет, дальше как обычно.
+        pending = db.get_pending_admin_input(event.sender_id)
+        if pending is not None and pending["kind"] in SUBMIT_LETTER_BY_KIND:
+            if text.startswith("/"):
+                await _submit_cancel(event.sender_id)
+            else:
+                await _submit_collect(event, list(event.messages), text)
+                return
+        if pending is not None and pending["kind"] in REPLACE_LETTER_BY_KIND:
+            await _replace_collect(event, list(event.messages), text)
+            if not text.startswith("/"):
+                return
+
+        match = re.match(r"^/deliver (\S+)", text)
+        if match:
+            reply = await _deliver_core(match.group(1), event.sender_id, list(event.messages), text)
+            await event.respond(reply)
+            return
+        match = re.match(r"^/reply (\S+)", text)
+        if match:
+            reply = await _reply_core(match.group(1), event.sender_id, list(event.messages), text)
+            await event.respond(reply)
+
+    @client.on(events.CallbackQuery(pattern=rb"^sub:(w|r|ok|no):(.+)$"))
+    async def _cb_submit(event: events.CallbackQuery.Event) -> None:
+        """Кнопки сдачи работы исполнителем: w/r — начать («📤 Сдать работу» /
+        «📤 Ответить на правки»), ok — «✅ Отправить на проверку», no — «✖ Отмена».
+        Дальше сданное идёт по тому же пути, что и после /deliver//reply: карточка
+        на проверку обоим админам на ближайшем тике (_notify_pending_deliveries /
+        _notify_pending_replies)."""
+        if not _is_authorized(event.sender_id):
+            await event.answer("Нет доступа.", alert=True)
+            return
+        action = event.pattern_match.group(1).decode()
+        order_id = event.pattern_match.group(2).decode()
+
+        if action in ("w", "r"):
+            error, view = await _submit_start(event.sender_id, action, order_id)
+            if error:
+                await event.answer(error, alert=True)
+                return
+            await event.answer()
+            await event.respond(view[0], buttons=view[1])
+            return
+
+        if action == "no":
+            if not await _submit_cancel(event.sender_id, order_id):
+                await event.answer("Эта сдача уже закрыта.", alert=True)
+                return
+            await event.answer("Отменено, файлы удалены.")
+            note = "✖ Сдача отменена."
+        else:
+            error = await _submit_confirm(event.sender_id, order_id)
+            if error:
+                await event.answer(error, alert=True)
+                return
+            await event.answer("Отправлено на проверку.")
+            note = "✅ Отправлено на проверку администратору."
+        try:
+            msg = await event.get_message()
+            await event.edit(f"{msg.text}\n\n{note}", buttons=None)
+        except Exception:
+            logger.exception("Failed to edit submit message for order_id=%s", order_id)
+
+    @client.on(events.CallbackQuery(pattern=rb"^approve_delivery:(.+)$"))
+    async def _cb_approve_delivery(event: events.CallbackQuery.Event) -> None:
+        if _role_for(event.sender_id) != "admin":
+            await event.answer("Нет доступа.", alert=True)
+            return
+        order_id = event.pattern_match.group(1).decode()
+        order, error = await _apply_approve_deliverable(order_id, event.sender_id)
+        if error:
+            await event.answer(error, alert=True)
+            return
+        await event.answer("Одобрено — клиенту уйдёт запрос на доплату/файлы на ближайшем тике.")
+        try:
+            msg = await event.get_message()
+            await event.edit(f"{msg.text}\n\n✅ Одобрено.", buttons=None)
+        except Exception:
+            logger.exception("Failed to edit deliverable-review message for order_id=%s", order_id)
+
+    @client.on(events.CallbackQuery(pattern=rb"^reject_delivery:(.+)$"))
+    async def _cb_reject_delivery(event: events.CallbackQuery.Event) -> None:
+        if _role_for(event.sender_id) != "admin":
+            await event.answer("Нет доступа.", alert=True)
+            return
+        order_id = event.pattern_match.group(1).decode()
+        if db.get_order(order_id) is None:
+            await event.answer("Заказ не найден.", alert=True)
+            return
+        db.set_pending_admin_input(event.sender_id, "reject_delivery", order_id)
+        await event.answer()
+        await event.respond(f"Что нужно доработать по заказу {order_id}? Напишите следующим сообщением — уйдёт исполнителю.")
+
+    @client.on(events.CallbackQuery(pattern=rb"^cdt:(set|reset):(.+)$"))
+    async def _cb_client_delivery_text(event: events.CallbackQuery.Event) -> None:
+        """«✏️ Текст клиенту» / «↩️ Стандартный текст» на карточке проверки (issues.md #29)."""
+        if _role_for(event.sender_id) != "admin":
+            await event.answer("Нет доступа.", alert=True)
+            return
+        action = event.pattern_match.group(1).decode()
+        order_id = event.pattern_match.group(2).decode()
+        error = _client_text_error(db.get_order(order_id))
+        if error:
+            await event.answer(error[:200], alert=True)
+            return
+        if action == "reset":
+            _, error = await _apply_client_delivery_text(client, order_id, None, event.sender_id)
+            if error:
+                await event.answer(error[:200], alert=True)
+                return
+            await event.answer("Вернул стандартный текст — карточка разослана заново.")
+            try:
+                msg = await event.get_message()
+                await event.edit(f"{msg.text}\n\n↩️ Текст сброшен на стандартный — см. новую карточку.", buttons=None)
+            except Exception:
+                logger.exception("Failed to edit deliverable-review message for order_id=%s", order_id)
+            return
+        previous = db.get_pending_admin_input(event.sender_id)
+        if previous:
+            _discard_draft_files((previous["payload"] or {}).get("paths"))
+        db.set_pending_admin_input(event.sender_id, CLIENT_TEXT_KIND, order_id)
+        await event.answer()
+        await event.respond(
+            f"Напишите следующим сообщением текст для клиента по заказу {order_id} — например, "
+            "«отчёт об антиплагиате во втором файле». Он уйдёт вместе с файлами, перед стандартным "
+            f"текстом: «{DEFAULT_COMPLETION_TEXT}»\n\nДо {CLIENT_DELIVERY_TEXT_LIMIT} символов. "
+            "Любая команда — отмена."
+        )
+
+    @client.on(events.CallbackQuery(pattern=rb"^replace_delivery:(.+)$"))
+    async def _cb_replace_delivery(event: events.CallbackQuery.Event) -> None:
+        if _role_for(event.sender_id) != "admin":
+            await event.answer("Нет доступа.", alert=True)
+            return
+        order_id = event.pattern_match.group(1).decode()
+        error, view = await _replace_start(event.sender_id, "d", order_id)
+        if error:
+            await event.answer(error[:200], alert=True)
+            return
+        await event.answer()
+        await event.respond(view[0], buttons=view[1])
+
+    @client.on(events.CallbackQuery(pattern=rb"^replace_reply:(.+)$"))
+    async def _cb_replace_reply(event: events.CallbackQuery.Event) -> None:
+        if _role_for(event.sender_id) != "admin":
+            await event.answer("Нет доступа.", alert=True)
+            return
+        order_id = event.pattern_match.group(1).decode()
+        error, view = await _replace_start(event.sender_id, "r", order_id)
+        if error:
+            await event.answer(error[:200], alert=True)
+            return
+        await event.answer()
+        await event.respond(view[0], buttons=view[1])
+
+    @client.on(events.CallbackQuery(pattern=rb"^rpl:(all|add|no|\d+):(d|r):(.+)$"))
+    async def _cb_replace_draft(event: events.CallbackQuery.Event) -> None:
+        """Кнопки под черновиком замены файла (issues.md #27)."""
+        if _role_for(event.sender_id) != "admin":
+            await event.answer("Нет доступа.", alert=True)
+            return
+        action, letter, order_id = (g.decode() for g in event.pattern_match.groups())
+        error, note, view = await _replace_apply(client, event.sender_id, action, letter, order_id)
+        if error:
+            await event.answer(error[:200], alert=True)
+            if view:
+                await event.respond(view[0], buttons=view[1])
+            return
+        await event.answer()
+        try:
+            msg = await event.get_message()
+            await event.edit(f"{msg.text}\n\n{note}", buttons=None)
+        except Exception:
+            logger.exception("Failed to edit replace-draft message for order_id=%s", order_id)
+
+    @client.on(events.CallbackQuery(pattern=rb"^approve_reply:(.+)$"))
+    async def _cb_approve_reply(event: events.CallbackQuery.Event) -> None:
+        if _role_for(event.sender_id) != "admin":
+            await event.answer("Нет доступа.", alert=True)
+            return
+        order_id = event.pattern_match.group(1).decode()
+        order, error = await _apply_approve_reply(order_id, event.sender_id)
+        if error:
+            await event.answer(error, alert=True)
+            return
+        await event.answer("Одобрено — уйдёт клиенту на ближайшем тике.")
+        try:
+            msg = await event.get_message()
+            await event.edit(f"{msg.text}\n\n✅ Одобрено.", buttons=None)
+        except Exception:
+            logger.exception("Failed to edit reply-review message for order_id=%s", order_id)
+
+    @client.on(events.CallbackQuery(pattern=rb"^reject_reply:(.+)$"))
+    async def _cb_reject_reply(event: events.CallbackQuery.Event) -> None:
+        if _role_for(event.sender_id) != "admin":
+            await event.answer("Нет доступа.", alert=True)
+            return
+        order_id = event.pattern_match.group(1).decode()
+        if db.get_order(order_id) is None:
+            await event.answer("Заказ не найден.", alert=True)
+            return
+        db.set_pending_admin_input(event.sender_id, "reject_reply", order_id)
+        await event.answer()
+        await event.respond(f"Что нужно доработать в ответе на правки по заказу {order_id}? Напишите следующим сообщением — уйдёт исполнителю.")
+
+    @client.on(events.NewMessage(pattern=r"^/pause_payment (\S+)"))
+    async def _pause_payment(event: events.NewMessage.Event) -> None:
+        if _role_for(event.sender_id) != "admin":
+            return
+        order_id = event.pattern_match.group(1)
+        parts = (event.raw_text or "").split(maxsplit=2)
+        note = parts[2].strip() if len(parts) > 2 else ""
+
+        order, error = await _apply_pause_payment(client, order_id, note)
+        if error:
+            await event.respond(error)
+            return
+
+        claimed_by = _claimant(order)
+        await event.respond(
+            f"Заказ {order_id} поставлен на паузу. Клиенту (от лица {order['persona']}) уйдёт "
+            "просьба уточнить оплату"
+            + (", исполнитель уведомлён, что нужно приостановиться." if claimed_by else " (заказ пока никем не взят).")
+            + f"\nКогда оплата найдётся: /resume_payment {order_id}"
+        )
+
+    @client.on(events.CallbackQuery(pattern=rb"^pause_payment:(.+)$"))
+    async def _cb_pause_payment(event: events.CallbackQuery.Event) -> None:
+        if _role_for(event.sender_id) != "admin":
+            await event.answer("Нет доступа.", alert=True)
+            return
+        order_id = event.pattern_match.group(1).decode()
+        order, error = await _apply_pause_payment(client, order_id)
+        if error:
+            await event.answer(error, alert=True)
+            return
+        await event.answer("Пауза установлена, клиент и исполнитель уведомлены.")
+        try:
+            msg = await event.get_message()
+            await event.edit(
+                f"{msg.text}\n\n⏸ На паузе.",
+                buttons=[Button.inline("▶️ Оплата нашлась", f"resume_payment:{order_id}")],
+            )
+        except Exception:
+            logger.exception("Failed to edit pause-payment message for order_id=%s", order_id)
+
+    @client.on(events.NewMessage(pattern=r"^/resume_payment (\S+)$"))
+    async def _resume_payment(event: events.NewMessage.Event) -> None:
+        if _role_for(event.sender_id) != "admin":
+            return
+        order_id = event.pattern_match.group(1)
+        order, error = await _apply_resume_payment(client, order_id)
+        if error:
+            await event.respond(error)
+            return
+
+        claimed_by = _claimant(order)
+        await event.respond(
+            f"Заказ {order_id} снят с паузы. Клиенту (от лица {order['persona']}) уйдёт "
+            "подтверждение, что всё в порядке"
+            + (", исполнитель уведомлён, что можно продолжать." if claimed_by else ".")
+        )
+
+    @client.on(events.CallbackQuery(pattern=rb"^resume_payment:(.+)$"))
+    async def _cb_resume_payment(event: events.CallbackQuery.Event) -> None:
+        if _role_for(event.sender_id) != "admin":
+            await event.answer("Нет доступа.", alert=True)
+            return
+        order_id = event.pattern_match.group(1).decode()
+        order, error = await _apply_resume_payment(client, order_id)
+        if error:
+            await event.answer(error, alert=True)
+            return
+        await event.answer("Заказ снят с паузы.")
+        try:
+            msg = await event.get_message()
+            await event.edit(f"{msg.text}\n\n▶️ Снято с паузы.", buttons=None)
+        except Exception:
+            logger.exception("Failed to edit resume-payment message for order_id=%s", order_id)
+
+    @client.on(events.NewMessage(pattern=r"^/paid_writer (\S+)$"))
+    async def _paid_writer(event: events.NewMessage.Event) -> None:
+        """Отметить, что исполнителю уже перевели его долю (см. _writer_due) —
+        перевод сам, как и оплата клиента, идёт вне бота; это только убирает
+        строку из «Касса» на следующем тике _sync_cash_register."""
+        if _role_for(event.sender_id) != "admin":
+            return
+        order_id = event.pattern_match.group(1)
+        order = db.get_order(order_id)
+        if order is None:
+            await event.respond("Заказ не найден.")
+            return
+        if not order.get("claimed_by"):
+            await event.respond("У этого заказа нет исполнителя.")
+            return
+        if order.get("writer_paid"):
+            await event.respond("Уже отмечено как выплачено.")
+            return
+        order["writer_paid"] = True
+        _save(order)
+        writer_name = await _display_name(client, order["claimed_by"])
+        await event.respond(f"Выплата исполнителю ({writer_name}) по заказу {order_id} отмечена как выполненная.")
+
+    @client.on(events.NewMessage(pattern=r"^/pause (\S+) (\S+)"))
+    async def _pause(event: events.NewMessage.Event) -> None:
+        if _role_for(event.sender_id) != "admin":
+            return
+        persona, chat_id_str = event.pattern_match.group(1), event.pattern_match.group(2)
+        try:
+            chat_id = int(chat_id_str)
+        except ValueError:
+            await event.respond("chat_id должен быть числом.")
+            return
+
+        parts = (event.raw_text or "").split(maxsplit=3)
+        reason = parts[3].strip() if len(parts) > 3 else "остановлено администратором вручную"
+
+        session = db.get_session(persona, chat_id) | {"persona": persona, "chat_id": chat_id}
+        session["paused"] = True
+        session["escalation_reason"] = reason
+        session["escalated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        session["escalation_notified"] = True  # вы сами это инициировали, повторно уведомлять не нужно
+        _save(session)
+        await event.respond(f"Бот поставлен на паузу для {persona}/{chat_id}. Вернуть: /resume {persona} {chat_id}")
+
+    @client.on(events.NewMessage(pattern=r"^/resume (\S+) (\S+)$"))
+    async def _resume(event: events.NewMessage.Event) -> None:
+        if _role_for(event.sender_id) != "admin":
+            return
+        persona, chat_id_str = event.pattern_match.group(1), event.pattern_match.group(2)
+        try:
+            chat_id = int(chat_id_str)
+        except ValueError:
+            await event.respond("chat_id должен быть числом.")
+            return
+
+        if not await _apply_resume_generic(client, persona, chat_id):
+            await event.respond("Этот чат и так не на паузе.")
+            return
+        await event.respond(f"Бот возобновлён для {persona}/{chat_id}.")
+
+    @client.on(events.CallbackQuery(pattern=rb"^resume_esc:([^:]+):(-?\d+)$"))
+    async def _cb_resume_esc(event: events.CallbackQuery.Event) -> None:
+        if _role_for(event.sender_id) != "admin":
+            await event.answer("Нет доступа.", alert=True)
+            return
+        persona = event.pattern_match.group(1).decode()
+        chat_id = int(event.pattern_match.group(2).decode())
+        if not await _apply_resume_generic(client, persona, chat_id):
+            await event.answer("Этот чат и так не на паузе.", alert=True)
+            return
+        await event.answer("Бот возобновлён.")
+        try:
+            msg = await event.get_message()
+            await event.edit(f"{msg.text}\n\n▶️ Возобновлено.", buttons=None)
+        except Exception:
+            logger.exception("Failed to edit escalation message for persona=%s chat=%s", persona, chat_id)
+
+    @client.on(events.CallbackQuery(pattern=rb"^mute_me_esc:([^:]+):(-?\d+)$"))
+    async def _cb_mute_me_esc(event: events.CallbackQuery.Event) -> None:
+        """«Не напоминать мне» — см. _apply_mute_me. Кнопки у нажавшего не убираем:
+        «Включить обратно» и «…всем админам» по-прежнему нужны."""
+        if _role_for(event.sender_id) != "admin":
+            await event.answer("Нет доступа.", alert=True)
+            return
+        persona = event.pattern_match.group(1).decode()
+        chat_id = int(event.pattern_match.group(2).decode())
+        if not _apply_mute_me(persona, chat_id, event.sender_id):
+            await event.answer("Этот чат уже не на паузе.", alert=True)
+            return
+        await event.answer("Вам больше не будет напоминаний по этому чату. Остальным админам — будут.", alert=True)
+
+    @client.on(events.CallbackQuery(pattern=rb"^keep_off_esc:([^:]+):(-?\d+)$"))
+    async def _cb_keep_off_esc(event: events.CallbackQuery.Event) -> None:
+        """«Оставить выключенным» на карточке ручного перехвата (см.
+        _escalation_card) — пауза уже стоит, кнопка подтверждает выбор, убирает
+        кнопки у этого админа и ставит escalation_notified=True, что останавливает
+        повторные напоминания (_notify_escalations) для ВСЕХ админов, не только
+        нажавшего — чат при этом остаётся на паузе, снять её может по-прежнему
+        только «Включить обратно» (resume_esc) или /resume."""
+        if _role_for(event.sender_id) != "admin":
+            await event.answer("Нет доступа.", alert=True)
+            return
+        persona = event.pattern_match.group(1).decode()
+        chat_id = int(event.pattern_match.group(2).decode())
+        if not _apply_keep_off(persona, chat_id):
+            await event.answer("Этот чат уже не на паузе.", alert=True)
+            return
+        await event.answer("Чат остаётся на паузе, напоминаний больше не будет.")
+        try:
+            msg = await event.get_message()
+            await event.edit(f"{msg.text}\n\n🔒 Оставлено на паузе, напоминания выключены.", buttons=None)
+        except Exception:
+            logger.exception("Failed to edit keep-off message for persona=%s chat=%s", persona, chat_id)
+
+    control_loop_started = False
+    while True:
+        try:
+            client.start(bot_token=token)
+            if not control_loop_started:
+                client.loop.create_task(run_control_loop(client))
+                control_loop_started = True
+            logger.info("Control bot started, listening for staff commands...")
+            client.run_until_disconnected()
+            logger.warning("Control bot run_until_disconnected() returned, reconnecting...")
+        except Exception:
+            logger.exception("Control bot crashed, reconnecting in 5s...")
+        time.sleep(5)

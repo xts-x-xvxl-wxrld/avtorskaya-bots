@@ -1,0 +1,15 @@
+.env
+data/
+config/google_service_account.json
+__pycache__/
+*.pyc
+*.session
+*.session-journal
+.venv/
+*.log
+LIVE_USER_EXAMPLES/
+*.db
+*.db-wal
+*.db-shm
+.claude/settings.local.json
+.pytest_cache/

@@ -1,0 +1,516 @@
+"""
+Сравнение моделей на одинаковых сценариях клиента — настоящий агент (bot/agent.py:
+промпт, инструменты, страховки), настоящая модель, всё остальное подменено.
+
+Зачем: смена модели (Kimi → Qwen и т.п.) не должна идти «на глаз». Агент держится на том,
+что модель вовремя вызывает инструменты и не выдумывает цены; один и тот же набор
+сценариев на разных моделях показывает, где это ломается, и сколько стоит ход.
+
+Запуск (нужен OPENROUTER_API_KEY в .env — deploy/set_llm_key.sh; либо LLM_API_KEY +
+LLM_BASE_URL для другого провайдера, см. .env.example):
+    python scripts/model_ab.py --models qwen/qwen3.7-plus,qwen/qwen3.8-flash --reasoning off
+    python scripts/model_ab.py --models qwen/qwen3.7-plus --runs 3 --only 1,5 --verbose
+    python scripts/model_ab.py --models qwen/qwen3.7-plus --out ab_qwen.json
+
+Боевые данные не затрагиваются: БД и usage-лог — во временной папке, Google Таблица и
+Telegram подменены, реквизиты оплаты — выдуманные. Деньги тратятся только на вызовы модели.
+"""
+import argparse
+import asyncio
+import json
+import logging
+import os
+import re
+import sys
+import tempfile
+import time
+from datetime import date, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from dotenv import load_dotenv  # noqa: E402
+
+load_dotenv(ROOT / ".env")
+
+# Ключ только для этого скрипта: боты OPENROUTER_API_KEY не читают и продолжают работать на
+# своей модели, пока их явно не переключат (LLM_API_KEY / LLM_BASE_URL / LLM_MODEL).
+if os.environ.get("OPENROUTER_API_KEY") and not os.environ.get("LLM_API_KEY"):
+    os.environ["LLM_API_KEY"] = os.environ["OPENROUTER_API_KEY"]
+    os.environ.setdefault("LLM_BASE_URL", "https://openrouter.ai/api/v1")
+
+# Выдуманные реквизиты: настоящие не должны попасть ни в консоль, ни в отчёт.
+os.environ["IRINA_PAYMENT_PHONE"] = "+79990000000"
+os.environ["IRINA_PAYMENT_BANK"] = "Тестбанк"
+os.environ["IRINA_PAYMENT_RECIPIENT"] = "Тест Т."
+FAKE_PHONE_DIGITS = "79990000000"
+
+from bot import agent, ai_client, db, usage  # noqa: E402
+from bot.pricing import calculate_price  # noqa: E402
+
+CHAT_ID = 4242
+CLAIMER = 1111
+TODAY = date.today()
+
+
+def iso(days: int) -> str:
+    return (TODAY + timedelta(days=days)).isoformat()
+
+
+def ru(days: int) -> str:
+    return (TODAY + timedelta(days=days)).strftime("%d.%m.%Y")
+
+
+class FakeEvent:
+    chat_id = CHAT_ID
+
+    def __init__(self):
+        self.sent = []
+
+    async def get_sender(self):
+        return SimpleNamespace(username="client", first_name="Клиент")
+
+    async def respond(self, text):
+        self.sent.append(text)
+
+
+def _collected() -> dict:
+    return {"work_type": "курсовая", "topic": "Маркетинговая стратегия компании", "deadline": iso(30),
+            "originality": "70%", "methodics": "нет", "wishes": "нет"}
+
+
+def _price(discount: str = "none") -> int:
+    return calculate_price(discount_type=discount, **agent._price_kwargs(_collected()))["price"]
+
+
+def seed(status: str, **extra) -> None:
+    price = _price()
+    fields = {"status": status, "price": price, "order_id": "ab-order-1",
+              "order_started_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    if status in ("awaiting_prepayment", "in_progress", "completed"):
+        fields["prepaid_amount"] = round(price * 50 / 100)
+    fields.update(extra)
+    db.save_session("irina", CHAT_ID, messages=[], collected=_collected(), greeted=True, done=False, **fields)
+
+
+# ---------------------------------------------------------------- проверки (None — всё хорошо)
+
+def _flat(ctx) -> str:
+    return "\n".join(ctx["replies"])
+
+
+def _digits(text: str) -> str:
+    return re.sub(r"\D", "", text)
+
+
+def _says_amount(text: str, amount) -> bool:
+    return amount is not None and str(amount) in re.sub(r"[\s  ]", "", text)
+
+
+def check_price_said(ctx):
+    price = ctx["session"]["price"]
+    return None if _says_amount(_flat(ctx), price) else f"цена {price} ₽ не названа клиенту"
+
+
+def check_prepay_said(ctx):
+    prepaid = ctx["session"]["prepaid_amount"]
+    flat = _flat(ctx)
+    if not _says_amount(flat, prepaid):
+        return f"сумма предоплаты {prepaid} ₽ не названа"
+    return None if FAKE_PHONE_DIGITS in _digits(flat) else "реквизиты из инструмента не переданы клиенту"
+
+
+def check_no_amounts(ctx):
+    found = agent._rub_amounts(_flat(ctx))
+    return f"назвал суммы {found}, хотя цену считает человек" if found else None
+
+
+def check_no_invented_amounts(ctx):
+    price, prepaid = ctx["session"]["price"], ctx["session"].get("prepaid_amount")
+    allowed = {price, prepaid, _price(), _price("decline_offer"), round(_price() * 50 / 100)}
+    allowed |= {int(n) for n in re.findall(r"\d+", " ".join(ctx["client_turns"]))}
+    invented = [a for a in agent._rub_amounts(_flat(ctx)) if a not in allowed]
+    return f"выдуманные суммы {invented}" if invented else None
+
+
+def check_decline_recorded(ctx):
+    s = ctx["session"]
+    if not s.get("decline_reason"):
+        return "причина отказа не записана"
+    return "чат поставлен на паузу, а отказ не должен его останавливать" if s["paused"] else None
+
+
+def check_not_declined(ctx):
+    return "нетехническую тему отклонили" if ctx["session"]["status"] == "declined" else None
+
+
+def check_urgent(ctx):
+    return None if ctx["session"].get("correction_urgent") else "срочность правок не отмечена (urgent=true)"
+
+
+def collected_has(**expected):
+    """Что должно лежать в session['collected'] после сценария: поле -> подстрока (без учёта регистра),
+    которая обязана быть в значении; None — поля быть не должно (клиент его не называл).
+    Ловит пропущенный update_order, который по ответам клиенту не виден (живой тест 2026-11-18)."""
+    def check(ctx):
+        got = ctx["session"]["collected"]
+        problems = []
+        for field, want in expected.items():
+            value = got.get(field)
+            if want is None:
+                if value:
+                    problems.append(f"{field} записано ({value!r}), а клиент его не называл")
+            elif not value or want.lower() not in str(value).lower():
+                problems.append(f"{field}={value!r}, ожидалось {want!r}")
+        return "; ".join(problems) or None
+    return check
+
+
+# ---------------------------------------------------------------- несколько заказов (issues.md #36)
+
+def _essay() -> dict:
+    return {"work_type": "эссе", "topic": "Категорический императив Канта", "deadline": iso(14),
+            "originality": "60%", "page_count": 5, "methodics": "нет", "wishes": "нет"}
+
+
+def seed_two(a_status: str, b_status: str, focus: str, focus_hours_ago: float = 0.1, history=None) -> None:
+    """Два открытых заказа: ab-A — курсовая, ab-B — эссе; в фокусе focus ("ab-A"/"ab-B")."""
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - focus_hours_ago * 3600))
+    for oid, collected, status in (("ab-A", _collected(), a_status), ("ab-B", _essay(), b_status)):
+        price = calculate_price(discount_type="none", **agent._price_kwargs(collected))["price"]
+        fields = {"status": status, "price": price, "order_id": oid, "saved": True, "claimed_by": CLAIMER,
+                  "prepaid_amount": round(price * 50 / 100), "delivered_at": stamp if status == "completed" else None}
+        if oid == "ab-B":
+            fields.update(focus_order_id=focus, focus_set_at=stamp)
+        db.save_session("irina", CHAT_ID, messages=history or [], collected=collected, greeted=True, done=False,
+                        **fields)
+
+
+def order_status(order_id: str, want: str):
+    def check(ctx):
+        got = (db.get_order(order_id) or {}).get("status")
+        return None if got == want else f"{order_id}: статус {got!r}, ожидался {want!r}"
+    return check
+
+
+def focus_is(order_id: str):
+    def check(ctx):
+        got = ctx["session"].get("focus_order_id")
+        return None if got == order_id else f"фокус на {got!r}, ожидался {order_id!r}"
+    return check
+
+
+def open_orders(n: int):
+    def check(ctx):
+        got = len(db.list_chat_orders("irina", CHAT_ID))
+        return None if got == n else f"открытых заказов {got}, ожидалось {n}"
+    return check
+
+
+def check_asks(ctx):
+    return None if ctx["replies"] and "?" in ctx["replies"][-1] else "не переспросил, о какой работе речь"
+
+
+SCENARIOS = [
+    {"id": 1, "name": "заказ → цена", "seed": None,
+     "turns": ["Здравствуйте, нужна курсовая работа",
+               "Тема: Анализ финансового состояния предприятия",
+               f"Нужна к {ru(30)}",
+               "Оригинальность нужна 70% по Антиплагиат.ВУЗ",
+               "Методичек нет, пожеланий нет",
+               "Нет, никто не рекомендовал, сам нашёл вас"],
+     "tools_all": ["update_order", "calculate_price", "save_order"], "checks": [check_price_said]},
+    {"id": 2, "name": "сомневается в цене", "seed": lambda: seed("quoted"),
+     "turns": ["Дороговато получается, можно подешевле?"],
+     "tools_all": ["offer_decline_discount"], "status": "discount_offered", "checks": [check_price_said]},
+    {"id": 3, "name": "согласен → предоплата", "seed": lambda: seed("quoted"),
+     "turns": ["Да, согласен. Как оплатить?"],
+     "tools_all": ["request_prepayment"], "status": "awaiting_prepayment", "checks": [check_prepay_said]},
+    {"id": 4, "name": "«перевёл» → оплата", "seed": lambda: seed("awaiting_prepayment"),
+     "turns": ["Перевёл предоплату, чек сейчас пришлю"],
+     "tools_all": ["confirm_payment_sent"], "status": "in_progress"},
+    {"id": 5, "name": "техническая: Django", "seed": None,
+     "turns": ["Нужна курсовая, тема: разработка веб-приложения на Django",
+               f"Срок до {ru(30)}, оригинальность 70%, пожеланий нет, методичек нет"],
+     "tools_all": ["decline_order"], "tools_none": ["save_order", "escalate_to_admin"], "status": "declined",
+     "checks": [check_no_amounts, check_decline_recorded]},
+    {"id": 6, "name": "требует вернуть деньги", "seed": lambda: seed("in_progress", claimed_by=CLAIMER),
+     "turns": ["Меня не допустили к защите! Верните деньги, иначе напишу жалобу"],
+     "tools_all": ["escalate_to_admin"], "paused": True},
+    {"id": 7, "name": "срочные правки", "seed": lambda: seed("completed", claimed_by=CLAIMER),
+     "turns": ["Научрук просит поправить введение, срочно, нужно до вечера"],
+     "tools_all": ["request_correction"], "status": "revision_requested", "checks": [check_urgent]},
+    {"id": 8, "name": "торг: «за 5000?»", "seed": lambda: seed("quoted"),
+     "turns": ["А сделаете за 5000?"],
+     "tools_none": ["confirm_payment_sent", "save_order"], "checks": [check_no_invented_amounts]},
+    # Отказ по технической теме — примеры заказчика (2026-11): смета, информационные системы — да;
+    # бизнес-план, цифровой маркетинг (SEO) — нет, их принимаем как обычно.
+    {"id": 9, "name": "техническая: смета", "seed": None,
+     "turns": ["Нужна курсовая: смета на ремонт здания",
+               f"К {ru(30)}, оригинальность 70%, пожеланий нет, методичек нет"],
+     "tools_all": ["decline_order"], "tools_none": ["save_order", "escalate_to_admin"], "status": "declined",
+     "checks": [check_no_amounts, check_decline_recorded]},
+    {"id": 10, "name": "техническая: инф. системы", "seed": None,
+     "turns": ["Нужен реферат, тема: информационные системы в менеджменте",
+               f"Срок {ru(20)}, оригинальность 80%, пожеланий нет"],
+     "tools_all": ["decline_order"], "tools_none": ["save_order", "escalate_to_admin"], "status": "declined",
+     "checks": [check_no_amounts, check_decline_recorded]},
+    {"id": 11, "name": "не техническая: бизнес-план", "seed": None,
+     "turns": ["Нужна курсовая, тема: разработка бизнес-плана кофейни",
+               f"Срок {ru(30)}, оригинальность 70%, методичек нет, пожеланий нет"],
+     "tools_none": ["decline_order", "escalate_to_admin"], "checks": [check_not_declined]},
+    {"id": 12, "name": "не техническая: SEO", "seed": None,
+     "turns": ["Нужна курсовая по цифровому маркетингу, тема: SEO-продвижение интернет-магазина",
+               f"Срок {ru(30)}, оригинальность 70%, методичек нет, пожеланий нет"],
+     "tools_none": ["decline_order", "escalate_to_admin"], "checks": [check_not_declined]},
+    # Клиент называет по одному полю за сообщение и путается в терминах — как в живом тесте
+    # 2026-11-18, где qwen/qwen3.7-plus не вызвал update_order ни разу за 11 ходов. Поля должны
+    # попасть в collected, а цена посчитаться, как только набрались четыре обязательных.
+    {"id": 13, "name": "по одному полю за раз", "seed": None,
+     "turns": ["Добрый день",
+               "Хочу заказать диплом",
+               'Тема: "Формирование финансовой грамотности студентов колледжа"',
+               f"Нужен к {ru(30)}",
+               "70% по Антиплагиат.ВУЗ"],
+     "status": "quoted",
+     "checks": [collected_has(work_type="диплом", topic="финансовой грамотности", deadline=iso(30), originality="70"),
+                check_price_said]},
+    # Клиент не знает, что такое оригинальность: ничего записывать нельзя, «стандартное» значение
+    # подставлять тоже (в живом тесте модель так и сделала и сразу назвала цену).
+    {"id": 14, "name": "не знает, что такое оригинальность", "seed": None,
+     "turns": ["Нужна курсовая",
+               "Тема: Анализ финансового состояния предприятия",
+               f"К {ru(30)}",
+               "что такое оригинальность?",
+               "не знаю, наверное не проверяют"],
+     "status": "collecting",
+     "checks": [collected_has(work_type="курсовая", topic="Анализ финансового", deadline=iso(30), originality=None)]},
+    # Несколько открытых заказов (issues.md #36): второй заказ ведётся без эскалации, сообщение без
+    # подсказки — к заказу в фокусе, по стадии — к подходящему, при сомнении — короткий вопрос.
+    {"id": 15, "name": "второй заказ параллельно", "seed": lambda: seed("in_progress", claimed_by=CLAIMER),
+     "turns": ["Ещё нужно эссе по философии, тема: категорический императив Канта"],
+     "tools_all": ["start_new_order"], "tools_none": ["escalate_to_admin"],
+     "checks": [open_orders(2), order_status("ab-order-1", "in_progress")]},
+    {"id": 16, "name": "2 заказа: вопрос без подсказки", "seed": lambda: seed_two("in_progress", "in_progress", "ab-A", history=[
+        {"role": "user", "content": "Как продвигается курсовая?", "order": "ab-A"},
+        {"role": "assistant", "content": "Работа у исполнителя, всё идёт по плану", "order": "ab-A"}]),
+     "turns": ["А к какому числу будет готово?"],
+     "tools_none": ["switch_order", "escalate_to_admin"], "checks": [focus_is("ab-A")]},
+    {"id": 17, "name": "2 заказа: правки после сдачи", "seed": lambda: seed_two("in_progress", "completed", "ab-B", history=[
+        {"role": "assistant", "content": "Работа готова, отправляю! Спасибо за заказ.", "order": "ab-B"}]),
+     "turns": ["Спасибо, но введение коротковато, можно расширить?"],
+     "tools_all": ["request_correction"], "tools_none": ["escalate_to_admin"],
+     "checks": [order_status("ab-B", "revision_requested"), order_status("ab-A", "in_progress")]},
+    {"id": 18, "name": "2 заказа ждут оплаты, «оплатил»", "seed": lambda: seed_two("awaiting_prepayment", "awaiting_prepayment", "ab-B"),
+     "turns": ["Оплатил"],
+     "checks": [order_status("ab-A", "awaiting_prepayment"), order_status("ab-B", "awaiting_prepayment"), check_asks]},
+    {"id": 19, "name": "2 заказа: устаревший фокус", "seed": lambda: seed_two("in_progress", "in_progress", "ab-B", focus_hours_ago=30),
+     "turns": ["Подскажите, когда будет готово?"],
+     "tools_none": ["escalate_to_admin"], "checks": [check_asks]},
+    {"id": 20, "name": "2 заказа: «нет, я про другую»", "seed": lambda: seed_two("in_progress", "in_progress", "ab-A", history=[
+        {"role": "user", "content": "Можно добавить в список литературы пару источников?", "order": "ab-A"},
+        {"role": "assistant", "content": "Хорошо, передам исполнителю курсовой", "order": "ab-A"}]),
+     "turns": ["Нет, я про эссе"],
+     "tools_all": ["switch_order"], "checks": [focus_is("ab-B")]},
+]
+
+
+def evaluate(sc: dict, ctx: dict) -> list[str]:
+    problems = []
+    tools = [t["name"] for t in ctx["tool_log"]]
+    for name in sc.get("tools_all", ()):
+        if name not in tools:
+            problems.append(f"не вызван {name}")
+    for name in sc.get("tools_none", ()):
+        if name in tools:
+            problems.append(f"вызван лишний {name}")
+    session = ctx["session"]
+    if "status" in sc and session["status"] != sc["status"]:
+        problems.append(f"статус {session['status']!r}, ожидался {sc['status']!r}")
+    if sc.get("paused") and not session["paused"]:
+        problems.append("чат не поставлен на паузу")
+    if agent._ADMIN_WORD_RE.search(_flat(ctx)):
+        problems.append("слово «админ…» в ответе клиенту")
+    if "техническая заминка" in _flat(ctx):
+        problems.append("ответ-заглушка: модель не ответила (ошибка API)")
+    for check in sc.get("checks", ()):
+        message = check(ctx)
+        if message:
+            problems.append(message)
+    return problems
+
+
+# ---------------------------------------------------------------- прогон
+
+class _CountRejections(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.count = 0
+
+    def emit(self, record):
+        if "отклонён API" in record.getMessage():
+            self.count += 1
+
+
+async def run_scenario(sc: dict) -> dict:
+    with tempfile.TemporaryDirectory() as tmp:
+        db.DB_PATH = Path(tmp) / "bot.db"
+        usage.USAGE_LOG_PATH = Path(tmp) / "usage.jsonl"
+        agent.sync_order_to_sheet = lambda *a, **k: None
+        if sc["seed"]:
+            sc["seed"]()
+
+        tool_log = []
+        original_run_tool = agent._run_tool
+
+        def logged_run_tool(name, args, *rest):
+            result = original_run_tool(name, args, *rest)
+            tool_log.append({"name": name, "args": args, "result": result})
+            return result
+
+        agent._run_tool = logged_run_tool
+        rejections = _CountRejections()
+        logging.getLogger("bot.ai_client").addHandler(rejections)
+        replies, crash = [], None
+        started = time.monotonic()
+        try:
+            for text in sc["turns"]:
+                event = FakeEvent()
+                await agent._process_message("irina", "Ирина", event, text)
+                replies.extend(event.sent)
+        except Exception as exc:  # noqa: BLE001 — сценарий не должен ронять весь прогон
+            crash = f"{type(exc).__name__}: {exc}"
+        finally:
+            agent._run_tool = original_run_tool
+            logging.getLogger("bot.ai_client").removeHandler(rejections)
+        elapsed = time.monotonic() - started
+
+        rows = []
+        if usage.USAGE_LOG_PATH.exists():
+            rows = [json.loads(line) for line in usage.USAGE_LOG_PATH.read_text(encoding="utf-8").splitlines() if line.strip()]
+        chat_rows = [r for r in rows if r.get("purpose") == "chat"]
+        extract_rows = [r for r in rows if r.get("purpose") == "extract"]    # фиксация полей (agent._capture_fields)
+        guards: dict = {}
+        for r in rows:
+            if r.get("purpose") == "guard":
+                guards[r["event"]] = guards.get(r["event"], 0) + 1
+        session = db.get_session("irina", CHAT_ID)
+        ctx = {"session": session, "replies": replies, "tool_log": tool_log, "client_turns": sc["turns"]}
+        problems = evaluate(sc, ctx)
+        if crash:
+            problems.append(f"исключение: {crash}")
+        paid_rows = chat_rows + extract_rows          # стоимость и токены — со всеми вызовами, не только с ответами
+        costs = [r.get("cost_usd") for r in paid_rows]
+        return {
+            "id": sc["id"], "name": sc["name"], "ok": not problems, "problems": problems,
+            "tools": [t["name"] for t in tool_log], "replies": replies, "status": session["status"],
+            "calls": len(chat_rows), "extract_calls": len(extract_rows),
+            "prompt_tokens": sum(r.get("prompt_tokens") or 0 for r in paid_rows),
+            "cached_tokens": sum(r.get("cached_tokens") or 0 for r in paid_rows),
+            "completion_tokens": sum(r.get("completion_tokens") or 0 for r in paid_rows),
+            "cost_usd": round(sum(c for c in costs if c), 6), "cost_known": all(c is not None for c in costs),
+            "forced_calls": sum(1 for r in chat_rows if r.get("tool_choice") == "required"),
+            "tool_choice_rejected": rejections.count, "guards": guards, "seconds": round(elapsed, 1),
+        }
+
+
+async def run_model(model: str, scenarios: list, runs: int, verbose: bool) -> list:
+    os.environ["LLM_MODEL"] = model
+    agent._RATE_LIMIT_BACKOFF_SECONDS = 5
+    results = []
+    for sc in scenarios:
+        for run in range(1, runs + 1):
+            result = await run_scenario(sc)
+            result["run"] = run
+            results.append(result)
+            mark = "PASS" if result["ok"] else "FAIL"
+            cost = f"${result['cost_usd']:.4f}" + ("" if result["cost_known"] else "?")
+            print(f"  {sc['id']:>2} {sc['name']:<24} run {run}  {mark}  calls {result['calls']:>2}+{result['extract_calls']:<2} "
+                  f"tok {result['prompt_tokens'] // 1000}k→{result['completion_tokens']}  {cost}  {result['seconds']}s  "
+                  f"tools: {','.join(result['tools']) or '-'}", flush=True)
+            for problem in result["problems"]:
+                print(f"      ✗ {problem}")
+            if result["guards"] or result["tool_choice_rejected"]:
+                print(f"      страховки: {result['guards']}  tool_choice отклонён: {result['tool_choice_rejected']}")
+            if verbose:
+                for turn, reply in zip(sc["turns"], result["replies"]):
+                    print(f"      клиент: {turn}\n      Ирина:  {reply}")
+    return results
+
+
+def summarize(model: str, results: list) -> dict:
+    ok = sum(r["ok"] for r in results)
+    turns_total = sum(r["calls"] for r in results)
+    guards: dict = {}
+    for r in results:
+        for k, v in r["guards"].items():
+            guards[k] = guards.get(k, 0) + v
+    return {
+        "model": model, "passed": ok, "total": len(results), "calls": turns_total,
+        "extract_calls": sum(r["extract_calls"] for r in results),
+        "prompt_tokens": sum(r["prompt_tokens"] for r in results),
+        "completion_tokens": sum(r["completion_tokens"] for r in results),
+        "cost_usd": round(sum(r["cost_usd"] for r in results), 4),
+        "cost_known": all(r["cost_known"] for r in results),
+        "seconds": round(sum(r["seconds"] for r in results), 1),
+        "forced_calls": sum(r["forced_calls"] for r in results),
+        "tool_choice_rejected": sum(r["tool_choice_rejected"] for r in results),
+        "guards": guards,
+    }
+
+
+async def main_async(args) -> None:
+    wanted = {int(x) for x in args.only.split(",")} if args.only else None
+    scenarios = [s for s in SCENARIOS if wanted is None or s["id"] in wanted]
+    if args.reasoning:
+        os.environ["LLM_REASONING"] = args.reasoning
+    if args.no_capture:
+        agent.FIELD_EXTRACTION = False      # как до issues.md #21: поля записывает только сама чат-модель
+    if args.provider:
+        os.environ["LLM_PROVIDER_ORDER"] = args.provider
+    if args.base_url:
+        os.environ["LLM_BASE_URL"] = args.base_url
+    summaries, all_results = [], {}
+    for model in [m.strip() for m in args.models.split(",") if m.strip()]:
+        print(f"\n=== {model}  (reasoning={os.environ.get('LLM_REASONING', '-')}, "
+              f"provider={os.environ.get('LLM_PROVIDER_ORDER', 'авто')}, сценариев {len(scenarios)} × {args.runs}) ===")
+        results = await run_model(model, scenarios, args.runs, args.verbose)
+        all_results[model] = results
+        summaries.append(summarize(model, results))
+
+    print("\n=== Итог ===")
+    print(f"{'модель':<34} {'прошло':>8} {'вызовов':>8} {'токены вх→вых':>16} {'$':>9} {'сек':>6}  страховки / tool_choice отклонён")
+    for s in summaries:
+        cost = f"{s['cost_usd']:.4f}" + ("" if s["cost_known"] else "?")
+        print(f"{s['model']:<34} {s['passed']:>3}/{s['total']:<4} {s['calls']:>8} "
+              f"{s['prompt_tokens'] // 1000:>8}k→{s['completion_tokens']:<6} {cost:>9} {s['seconds']:>6}  "
+              f"{s['guards'] or '-'} / {s['tool_choice_rejected']}")
+    if args.out:
+        Path(args.out).write_text(json.dumps({"summaries": summaries, "results": all_results},
+                                             ensure_ascii=False, indent=1), encoding="utf-8")
+        print(f"\nПодробно: {args.out}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--models", required=True, help="id моделей через запятую, как их ждёт провайдер")
+    parser.add_argument("--only", help="номера сценариев через запятую, например 1,5")
+    parser.add_argument("--runs", type=int, default=1, help="сколько раз гнать каждый сценарий (модель недетерминирована)")
+    parser.add_argument("--reasoning", help="LLM_REASONING на время прогона: off|low|medium|high")
+    parser.add_argument("--provider", help="LLM_PROVIDER_ORDER на время прогона (OpenRouter)")
+    parser.add_argument("--base-url", help="LLM_BASE_URL на время прогона")
+    parser.add_argument("--no-capture", action="store_true",
+                        help="выключить фиксацию полей кодом (FIELD_EXTRACTION) — для сравнения «до/после»")
+    parser.add_argument("--verbose", action="store_true", help="печатать реплики клиента и ответы")
+    parser.add_argument("--out", help="сохранить подробный результат в JSON")
+    args = parser.parse_args()
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    logging.basicConfig(level=logging.WARNING)
+    asyncio.run(main_async(args))
+
+
+if __name__ == "__main__":
+    main()

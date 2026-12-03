@@ -1,0 +1,59 @@
+{
+  "_comment": "Реальные тарифы. Чтобы поменять цены — просто отредактируйте числа ниже, код трогать не нужно. Логика расчёта — bot/pricing.py (правила 1-33, согласованные с заказчиком).",
+
+  "small_work_rate_per_page": 200,
+  "small_work_rate_per_slide": 200,
+  "small_work_min_price": 1000,
+  "small_work_standard_deadline_days": 3,
+
+  "referat": {
+    "standard_pages": 20,
+    "base_price_no_originality": 2500,
+    "base_price_originality_75": 4500,
+    "base_price_originality_80": 5000,
+    "surcharge_per_page": 150,
+    "standard_deadline_days": 3
+  },
+  "kursovaya": {
+    "standard_pages": 40,
+    "base_price_no_originality": 6000,
+    "base_price_with_originality": 7000,
+    "surcharge_per_page": 200,
+    "standard_deadline_days": 7
+  },
+  "diplom": {
+    "standard_pages": 65,
+    "base_price": 32000,
+    "surcharge_per_page": 300,
+    "standard_deadline_days": 14
+  },
+  "magistr": {
+    "standard_pages": 65,
+    "base_price": 38000,
+    "surcharge_per_page": 300,
+    "standard_deadline_days": 14
+  },
+  "kandidat": {
+    "standard_pages": 200,
+    "base_price": 80000,
+    "surcharge_per_page": 600,
+    "standard_deadline_days": 30
+  },
+
+  "volume_tolerance_pages": 5,
+  "rush_surcharge_percent": 30,
+
+  "_ranges_comment": "Только для типов, которых нет в детальных правилах выше (научная статья, отчёт по практике) — цена как раньше, среднее диапазона min/max.",
+  "ranges": {
+    "Научная статья":     {"min": 3000, "max": 7000},
+    "Отчёт по практике":  {"min": 5000, "max": 10000, "max_pages": 30}
+  },
+
+  "round_to": 500,
+
+  "prepayment_percent": 50,
+  "decline_discount_percent": 10,
+  "referral_discount_flat": 1000,
+  "guarantee_days": 30,
+  "writer_payout_percent": 50
+}

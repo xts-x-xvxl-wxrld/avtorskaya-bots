@@ -1,0 +1,34 @@
+# Шаблонный юнит: один файл на три процесса. Имя экземпляра = суффикс run_<имя>.py:
+#   bots@irina   -> run_irina.py
+#   bots@albert  -> run_albert.py
+#   bots@control -> run_control.py
+# Установка и порядок запуска — в deploy/DEPLOY.md.
+[Unit]
+Description=Avtorskaya Telegram bots (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bots
+Group=bots
+WorkingDirectory=/opt/avtorskaya-bots
+ExecStart=/opt/avtorskaya-bots/.venv/bin/python run_%i.py
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+# Telethon сам переподключается (connection_retries=None) — это страховка на случай, если
+# процесс всё же упал. Код 78 = сессия не залогинена (bot/userbot.py, EXIT_NOT_LOGGED_IN):
+# перезапуск тут не поможет, нужно войти вручную, поэтому не крутим цикл.
+Restart=always
+RestartSec=10
+RestartPreventExitStatus=78
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/avtorskaya-bots/data
+
+[Install]
+WantedBy=multi-user.target
