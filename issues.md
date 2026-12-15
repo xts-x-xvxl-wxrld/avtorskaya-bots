@@ -1185,7 +1185,7 @@ on the next scheduler tick unless an admin uses `/pause_payment`. A wrong amount
 by the vision model costs the client one extra round. Not checked against the live model
 or live Telegram.
 
-## 31. Irina answers Telegram's service account (777000) as a client — OPEN
+## 31. Irina answers Telegram's service account (777000) as a client — FIXED 2026-12-15 (offline tests, not deployed)
 
 `userbot.py:41` handles every incoming private message (`e.is_private`), so service
 notifications from Telegram (user id 777000) go through `agent.handle_message`. On
@@ -1201,6 +1201,16 @@ be security alerts. Delete the stray `irina/777000` session row on the server.
 Side note: that notice reported a sign-in attempt from an unknown device at
 19:32:40 UTC on 2026-11-18, correct code but wrong 2FA password. If no one on the team
 was logging in then, check Irina's active sessions.
+
+**Applied:** `agent.handle_message` now starts with `_is_non_client_sender`: a message from
+chat/user 777000 or from a sender with `bot=True` is dropped before any file download,
+buffering or model call; only the chat id is logged, never the text (it can be a login
+code). If `get_sender()` fails or returns nothing, the message is treated as a client's, so
+a real client is never silently lost. The check is in `agent.py`, not the `userbot.py`
+filter lambda, so it covers both personas and is testable
+(`tests/test_service_sender_ignored.py`). **Not done:** forwarding service notices to
+admins (would be a new notification flow — owner's call); deleting the stray
+`irina/777000` session row on the server (owner, after deploy).
 
 ## 32. The chat model says it chose a "standard" originality when the client doesn't know — OPEN
 

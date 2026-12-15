@@ -2005,11 +2005,39 @@ async def _extract_text_and_file(persona_key: str, chat_id: int, event: NewMessa
     return text, file_path
 
 
+# Служебный аккаунт Telegram: уведомления о входе, коды подтверждения (issues.md #31).
+TELEGRAM_SERVICE_USER_ID = 777000
+
+
+async def _is_non_client_sender(event: NewMessage.Event) -> bool:
+    """True для служебных уведомлений Telegram и для ботов — им персона не отвечает,
+    и их текст (в том числе коды входа) не должен уходить в модель (issues.md #31).
+    Если отправителя определить не удалось, считаем его клиентом: лучше лишний ответ,
+    чем молча потерянное сообщение живого клиента."""
+    if event.chat_id == TELEGRAM_SERVICE_USER_ID:
+        return True
+    try:
+        sender = await event.get_sender()
+    except Exception:
+        logger.warning("could not resolve sender for chat=%s, treating as a client", event.chat_id)
+        return False
+    if sender is None:
+        return False
+    if getattr(sender, "id", None) == TELEGRAM_SERVICE_USER_ID:
+        return True
+    return bool(getattr(sender, "bot", False))
+
+
 async def handle_message(persona_key: str, persona_name: str, event: NewMessage.Event) -> None:
     """Буферизует сообщение и откладывает обработку на DEBOUNCE_SECONDS —
     если клиент пришлёт что-то ещё за это время, оно склеится в один запрос
     к модели вместо нескольких отдельных ответов подряд. Если сообщений
     накопилось MAX_BATCH_MESSAGES — не ждём полную паузу, обрабатываем сразу."""
+    if await _is_non_client_sender(event):
+        # Текст не логируем: здесь бывают коды входа.
+        logger.info("persona=%s: ignored a message from a service account or bot (chat=%s)",
+                    persona_key, event.chat_id)
+        return
     key = (persona_key, event.chat_id)
 
     text, file_path = await _extract_text_and_file(persona_key, event.chat_id, event)
