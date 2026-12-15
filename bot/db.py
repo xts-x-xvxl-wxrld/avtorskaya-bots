@@ -177,6 +177,11 @@ _ORDER_COLUMNS = {
     "client_send_failures": ("INTEGER NOT NULL DEFAULT 0", "int", 0),
     "client_send_failure_info": ("TEXT", "text", None),
     "client_send_alerted": ("INTEGER NOT NULL DEFAULT 0", "bool", False),
+    # Исполнитель попросил снять с него заказ («🙅 Отказаться» в боте команды, issues.md #40,
+    # шаг 5): когда и почему. Решает админ (в свободные / передать / оставить) — до тех пор
+    # заказ остаётся за исполнителем. NULL — запроса нет; решение или отзыв обнуляют оба поля.
+    "release_requested_at": ("TEXT", "text", None),
+    "release_reason": ("TEXT", "text", None),
 }
 
 # Всё, что save_session принимает в **extra (плюс order_id). Имя осталось от прежней
@@ -1020,6 +1025,13 @@ def list_active_orders() -> list[dict]:
     return _orders_where(
         "status IN ('in_progress','revision_requested','revision_in_progress') AND claimed_by IS NOT NULL"
     )
+
+
+def list_release_requests() -> list[dict]:
+    """Заказы, от которых исполнитель попросил его освободить, — от старых запросов к новым
+    (очередь «📥 Ждут решения» в control_bot.py, issues.md #40)."""
+    return _orders_where("release_requested_at IS NOT NULL AND claimed_by IS NOT NULL",
+                         order_by="release_requested_at, order_id")
 
 
 def list_orders_with_price() -> list[dict]:

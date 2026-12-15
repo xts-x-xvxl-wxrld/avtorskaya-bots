@@ -1517,7 +1517,7 @@ current `escalated_at`, so a new escalation wakes everyone) and «🔕 Не на
 (the existing `keep_off_esc`, label «🔒 Оставить выключенным (всем)» on manual cards). If every
 admin mutes themselves, it counts as muted for all. Tests: `tests/test_escalation_reminder_mute.py`.
 
-## 40. Staff bot redesign: one card per screen, everything a button — OPEN (design agreed 2026-12-15; steps 1–4 FIXED 2026-12-15 (offline tests, not deployed))
+## 40. Staff bot redesign: one card per screen, everything a button — OPEN (design agreed 2026-12-15; steps 1–5 FIXED 2026-12-15 (offline tests, not deployed))
 
 **Problem.** The control bot is hard to use (owner, 2026-12-15). Lists are long text
 pages; order cards are a dense block of `Label: value` lines with ISO dates; seven admin
@@ -1719,6 +1719,46 @@ typed duplicates dropped, `/help` and a three-command list.
   replaces the old command list in the «/» menu, and `get_entity` for a real @username. Only
   offline tests (`tests/test_team_settings.py`; updated expectations in `test_home_queue.py`,
   `test_submit_button.py`, `test_reassign_writer.py`).
+
+**Step 5 done 2026-12-15 (offline tests 396/396, not deployed).** «🙅 Отказаться»: a writer asks
+to be taken off an order, an admin decides. Schema change approved by the owner 2026-12-15.
+- **Schema:** two new nullable TEXT columns on `active_orders`, `release_requested_at` and
+  `release_reason` (`db._ORDER_COLUMNS`), added on startup by `_ensure_columns` like the earlier
+  ones; existing orders get NULL and behave as before. Nothing goes to the Google Sheet. New
+  `db.list_release_requests()`. Writes use `db.save_order_state` (only these two fields), not a
+  whole-row rewrite.
+- Writer: «🙅 Отказаться» on their own order card (`_release_button`, in `_my_order_buttons`),
+  only for the `worker` role and only while the order can be handed over (`in_progress`,
+  `revision_requested`, `revision_in_progress` — also after hand-in, while it waits for review).
+  Tap → «Напишите коротко, почему отказываетесь…» with «✖ Отмена» (pending kind
+  `release_reason`; a submit draft in progress is discarded first) → the reason (≤ 1000 chars) is
+  stored, admins get the card, the writer gets «⏳ Запрос на отказ отправлен» and «↩️ Отозвать
+  запрос на отказ» (admins get a one-line «отозван» notice). The order stays with the writer
+  until an admin answers. An admin who took an order themself has no such button — they use
+  «👉 Передать» / «↩️ В свободные» directly.
+- Admin: the request is the last group in «📥 Ждут решения» (card id `rl-<order>`, oldest
+  first), and the same card goes out as an alert with «📖 Подробнее · 🏠 Меню» (`_release_card`):
+  who, reason (one line; full in «Подробнее»), stage («в работе, ещё не сдана» / «работа сдана,
+  ждёт проверки» / «правки у исполнителя» / «ответ на правки ждёт проверки»), when, and the
+  short order card. Buttons: «↩️ В свободные» (only when not handed in and not on revisions, the
+  same rule as `_apply_reassign`), «👉 Передать» (both are the existing `o:fr` / `o:pk` flows with
+  confirmation; new context letter `q` so «Отмена» / «◀️ К списку» return to the queue card), and
+  «✋ Оставить у <writer>» (`rl:keep` → comment as the next message, or «✅ Оставить без
+  комментария» `rl:kp`; pending kind `release_keep`, with «✖ Отмена»).
+- `_apply_reassign` (Передать / В свободные from anywhere, including «🗂 Заказы») clears the
+  request; the old writer then gets «✅ Ваш запрос на отказ принят: заказ … снят с вас» instead of
+  the plain «снят с вас администратором». «Оставить» sends the writer «✋ Админ оставил заказ за
+  вами» + comment + their card with buttons. Old buttons on a request that was withdrawn or
+  already decided answer «Запроса на отказ … уже нет».
+- A request on an order that has left those statuses (sent to the client, completed) is ignored
+  everywhere (`_release_pending`); the fields are simply left as they are.
+- Admin order cards and the writer's own card show «⏳ Запрос на отказ отправлен — ждёт решения
+  админа» (`_status_notes`, `_next_step_lines`); the queue card itself doesn't repeat it.
+- Not done: the other admins' copies of the alert are not edited when one admin decides (they
+  get «запроса уже нет» on tap, as with other alerts).
+- Not verified: anything in real Telegram — only offline tests (`tests/test_release_request.py`,
+  including the migration of a database without the new columns; updated expectation in
+  `test_submit_button.py`).
 
 ---
 

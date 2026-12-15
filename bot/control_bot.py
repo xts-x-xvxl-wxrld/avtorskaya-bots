@@ -220,7 +220,36 @@ def _status_notes(session: dict) -> list[str]:
             lines.append("➕ Клиент дописал правки после этого ответа — после отправки они вернутся исполнителю")
     if session.get("correction_urgent") and session["status"] in ("revision_requested", "revision_in_progress"):
         lines.append("🚨 Правки отмечены как срочные")
+    if _release_pending(session):
+        lines.append(RELEASE_PENDING_NOTE)
     return lines
+
+
+# ── «🙅 Отказаться»: исполнитель просит снять с него заказ (issues.md #40, шаг 5) ──────
+# Решает админ: «↩️ В свободные», «👉 Передать» или «✋ Оставить». До решения заказ остаётся
+# за исполнителем. Запрос живёт в release_requested_at / release_reason заказа.
+RELEASE_REASON_KIND = "release_reason"   # ждём от исполнителя причину отказа
+RELEASE_KEEP_KIND = "release_keep"       # ждём от админа комментарий к «Оставить»
+RELEASE_REASON_LIMIT = 1000
+RELEASE_PENDING_NOTE = "⏳ Запрос на отказ отправлен — ждёт решения админа"
+RELEASE_GONE_TEXT = "Запроса на отказ по этому заказу уже нет — его отозвали или по нему уже решили."
+
+
+def _release_pending(session: dict) -> bool:
+    """Есть ли живой запрос на отказ: поле заполнено, заказ всё ещё у исполнителя и в стадии,
+    где его можно передать. После отправки клиенту (доплата, завершён) запрос теряет смысл."""
+    return (bool(session.get("release_requested_at")) and bool(session.get("claimed_by"))
+            and session.get("status") in _REASSIGNABLE_STATUSES)
+
+
+def _release_stage(session: dict) -> str:
+    """Где сейчас заказ — чтобы админ понимал, что именно он забирает у исполнителя."""
+    status = session.get("status")
+    if status == "in_progress":
+        return "работа сдана, ждёт проверки" if session.get("delivered_at") else "в работе, ещё не сдана"
+    if status == "revision_in_progress" and session.get("worker_replied_at"):
+        return "ответ на правки ждёт проверки"
+    return "правки у исполнителя"
 
 
 def _uploaded_files(persona: str, chat_id: int, since: str | None = None,
@@ -377,7 +406,8 @@ def _help_text(role: str) -> str:
     lines = ["ℹ️ Всё делается кнопками в меню — команды набирать не нужно.", "",
              "/start или /menu — главное меню.", ""]
     if role == "admin":
-        lines += ["📥 Ждут решения — эскалации, сданные работы и ответы на правки.",
+        lines += ["📥 Ждут решения — эскалации, сданные работы, ответы на правки и просьбы "
+                  "исполнителей снять с них заказ.",
                   "📋 Мои заказы — заказы, которые вы взяли сами.",
                   "🗂 Заказы — все заказы по спискам; на карточке — передать, вернуть в свободные, "
                   "пауза бота, выплата исполнителю.",
@@ -385,7 +415,8 @@ def _help_text(role: str) -> str:
                   "⚙️ Настройки — оповещения о новых заказах."]
     else:
         lines += ["🆕 Свободные заказы — посмотреть и взять заказ.",
-                  "📋 Мои заказы — файлы клиента, сдать работу, ответить на правки.",
+                  "📋 Мои заказы — файлы клиента, сдать работу, ответить на правки; «🙅 Отказаться» — "
+                  "попросить админа снять с вас заказ.",
                   "⚙️ Настройки — оповещения о новых заказах."]
     lines += ["", "Если кнопка ответила «Карточка устарела» — откройте меню заново: /start."]
     return "\n".join(lines)
@@ -510,6 +541,9 @@ async def _apply_reassign(client: TelegramClient, order_id: str, new_id: int | N
     if old_id:
         await _submit_cancel(old_id, order_id)  # брошенный черновик сдачи прежнего исполнителя
 
+    release_granted = _release_pending(order)
+    order["release_requested_at"] = None  # запрос на отказ решён — заказ ушёл от исполнителя
+    order["release_reason"] = None
     order["claimed_by"] = new_id
     order["claimed_at"] = time.strftime("%Y-%m-%d %H:%M:%S") if new_id else None
     order["orphan_alerted"] = False
@@ -528,11 +562,11 @@ async def _apply_reassign(client: TelegramClient, order_id: str, new_id: int | N
     new_name = await _display_name(client, new_id) if new_id else "свободные заказы"
 
     if old_id and old_id != actor_id and _is_authorized(old_id):
+        text = (f"✅ Ваш запрос на отказ принят: заказ {order_id} снят с вас — сдавать по нему больше "
+                "ничего не нужно." if release_granted else
+                f"Заказ {order_id} снят с вас администратором — сдавать по нему больше ничего не нужно.")
         try:
-            await client.send_message(
-                old_id,
-                f"Заказ {order_id} снят с вас администратором — сдавать по нему больше ничего не нужно.",
-            )
+            await client.send_message(old_id, text)
         except Exception:
             logger.exception("Failed to notify previous claimant=%s about reassign order_id=%s", old_id, order_id)
 
@@ -695,6 +729,83 @@ def _apply_paid_writer(order_id: str) -> tuple[dict | None, str | None]:
         return None, "Уже отмечено как выплачено."
     order["writer_paid"] = True
     _save(order)
+    return order, None
+
+
+def _release_request_error(order: dict | None, sender_id: int) -> str | None:
+    """Может ли исполнитель сейчас попросить снять с него этот заказ."""
+    if order is None:
+        return "Заказ закрыт или в архиве."
+    if order.get("claimed_by") != sender_id:
+        return "Этот заказ закреплён не за вами."
+    if order.get("status") not in _REASSIGNABLE_STATUSES:
+        return "По этому заказу работа уже закончена — отказываться не от чего."
+    if _release_pending(order):
+        return "Запрос на отказ уже отправлен — ждите ответа админа."
+    return None
+
+
+async def _apply_release_request(client: TelegramClient, order_id: str, sender_id: int,
+                                 reason: str) -> tuple[dict | None, str | None]:
+    """Исполнитель прислал причину отказа: запрос записывается в заказ (точечно, без
+    перезаписи всей строки) и уходит админам карточкой очереди «📥 Ждут решения»."""
+    order = db.get_order(order_id)
+    error = _release_request_error(order, sender_id)
+    if error:
+        return None, error
+    db.save_order_state(order_id, release_requested_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+                        release_reason=_clip(reason, RELEASE_REASON_LIMIT))
+    order = db.get_order(order_id)
+    names = await _claimant_names(client, order)
+    text, buttons = _release_card(order, names, ctx=None)
+    buttons = buttons + [_alert_nav_row(_queue_card_id(order, "rl"))]
+    for admin_id in _admin_ids():
+        try:
+            await client.send_message(admin_id, text, buttons=buttons)
+        except Exception:
+            logger.exception("Failed to send release request to admin=%s order_id=%s", admin_id, order_id)
+    return order, None
+
+
+async def _apply_release_withdraw(client: TelegramClient, order_id: str, sender_id: int) -> str | None:
+    """«↩️ Отозвать запрос на отказ»: заказ и так остаётся за исполнителем, админам — короткое
+    «отозван», чтобы не решали по уже неактуальной карточке. None — успех, иначе текст ошибки."""
+    order = db.get_order(order_id)
+    if order is None:
+        return "Заказ закрыт или в архиве."
+    if order.get("claimed_by") != sender_id or not _release_pending(order):
+        return RELEASE_GONE_TEXT
+    db.save_order_state(order_id, release_requested_at=None, release_reason=None)
+    name = await _display_name(client, sender_id)
+    for admin_id in _admin_ids():
+        try:
+            await client.send_message(admin_id, f"↩️ {name} отозвал(а) запрос на отказ от заказа {order_id} — "
+                                                "заказ остаётся за ним(ней), решать ничего не нужно.")
+        except Exception:
+            logger.exception("Failed to notify admin=%s about release withdraw order_id=%s", admin_id, order_id)
+    return None
+
+
+async def _apply_release_keep(client: TelegramClient, order_id: str, actor_id: int,
+                              comment: str | None) -> tuple[dict | None, str | None]:
+    """«✋ Оставить у исполнителя»: запрос снимается, заказ остаётся за ним; исполнителю —
+    ответ (с комментарием админа, если он есть) и его карточка заказа с кнопками."""
+    order = db.get_order(order_id)
+    if order is None:
+        return None, "Заказ закрыт или в архиве."
+    if not _release_pending(order):
+        return None, RELEASE_GONE_TEXT
+    db.save_order_state(order_id, release_requested_at=None, release_reason=None)
+    order = db.get_order(order_id)
+    writer = order["claimed_by"]
+    if _claimant(order) is not None:
+        text = f"✋ Админ оставил заказ за вами — продолжайте работу.\n\n{_short_card(order, 'worker')}"
+        if comment:
+            text += f"\n\n💬 Комментарий админа:\n{_clip(comment, FULL_FIELD_CHARS)}"
+        try:
+            await _send_card(client, writer, text, _my_order_buttons(order, writer))
+        except Exception:
+            logger.exception("Failed to notify writer=%s about release keep order_id=%s", writer, order_id)
     return order, None
 
 
@@ -1014,7 +1125,22 @@ def _my_order_buttons(session: dict, sender_id: int) -> list[list] | None:
     submit = _submit_button(session, sender_id)
     if submit is not None:
         rows.append([submit])
+    release = _release_button(session, sender_id)
+    if release is not None:
+        rows.append([release])
     return rows or None
+
+
+def _release_button(session: dict, sender_id: int):
+    """«🙅 Отказаться» / «↩️ Отозвать запрос» на своём заказе — только у исполнителя: админ,
+    взявший заказ сам, передаёт его кнопками «👉 Передать» / «↩️ В свободные» без запроса."""
+    order_id = session.get("order_id")
+    if (not order_id or session.get("claimed_by") != sender_id or _role_for(sender_id) != "worker"
+            or session.get("status") not in _REASSIGNABLE_STATUSES):
+        return None
+    if _release_pending(session):
+        return Button.inline("↩️ Отозвать запрос на отказ", f"rl:undo:{order_id}")
+    return Button.inline("🙅 Отказаться", f"rl:ask:{order_id}")
 
 
 def _submit_draft_view(order_id: str, letter: str, payload: dict, intro: bool = False) -> tuple[str, list]:
@@ -2286,7 +2412,7 @@ def _writer_line(session: dict, names: dict) -> str | None:
 
 def _next_step_lines(session: dict) -> list[str]:
     """Что дальше по заказу — одна-две строки короткой карточки."""
-    notes = [n for n in _status_notes(session) if not n.startswith("🚨")]
+    notes = [n for n in _status_notes(session) if not n.startswith("🚨") and n != RELEASE_PENDING_NOTE]
     lines = notes[:1]
     if not lines and session.get("claimed_by"):
         step = {"in_progress": "➡️ Ждёт сдачи",
@@ -2296,6 +2422,8 @@ def _next_step_lines(session: dict) -> list[str]:
             lines.append(step)
     if session.get("correction_urgent") and session["status"] in ("revision_requested", "revision_in_progress"):
         lines.append("🚨 Правки срочные")
+    if _release_pending(session):
+        lines.append(RELEASE_PENDING_NOTE)
     return lines
 
 
@@ -2462,17 +2590,46 @@ def _cat_queue_fetch(sender_id: int) -> list[dict]:
                + [("r", s.get("worker_replied_at") or "", s) for s in db.list_open_reply_reviews()])
     reviews.sort(key=lambda t: t[1])
     items = []
-    for kind, session in [("esc", s) for s in escalations] + [(k, s) for k, _, s in reviews]:
+    releases = [s for s in db.list_release_requests() if _release_pending(s)]
+    for kind, session in ([("esc", s) for s in escalations] + [(k, s) for k, _, s in reviews]
+                          + [("rl", s) for s in releases]):
         session["_q"] = kind
         session["_card_id"] = _queue_card_id(session, kind)
         items.append(session)
     return items
 
 
+def _release_card(session: dict, names: dict | None = None, full: bool = False,
+                  ctx: str | None = None) -> tuple[str, list]:
+    """Карточка запроса исполнителя на отказ — для очереди «📥 Ждут решения» и для разового
+    уведомления админам. Кнопки — только те решения, что сейчас возможны: «↩️ В свободные»
+    лишь пока работа не сдана и заказ не на правках (как и на карточке заказа)."""
+    names = names or {}
+    order_id = session["order_id"]
+    writer = names.get(session.get("claimed_by")) or "Исполнитель"
+    reason = session.get("release_reason") or "причина не указана"
+    reason = _clip(reason, FULL_FIELD_CHARS) if full else _one_line(reason, 2 * SHORT_LINE_CHARS)
+    body = "\n".join(line for line in _decision_body(session, names, full).split("\n")
+                     if line != RELEASE_PENDING_NOTE)
+    text = (f"🙅 {writer} хочет отказаться от заказа\n"
+            f"💬 {reason}\n"
+            f"🔧 Сейчас: {_release_stage(session)}\n"
+            f"🕒 Запрос: {_human_time(session.get('release_requested_at'))}\n\n"
+            f"{body}")
+    first = []
+    if session.get("status") == "in_progress" and not session.get("delivered_at"):
+        first += _inline("↩️ В свободные", _odata("fr", ctx, order_id))
+    first += _inline("👉 Передать", _odata("pk", ctx, order_id))
+    keep = [Button.inline(f"✋ Оставить у {_one_line(writer, 24)}", f"rl:keep:{order_id}")]
+    return _clip(text, CARD_TEXT_LIMIT), [row for row in (first, keep) if row]
+
+
 def _queue_card(session: dict, role: str, names: dict, full: bool = False) -> tuple[str, list | None]:
     kind = session.get("_q")
     if kind == "esc":
         return _escalation_card(session, names, full)
+    if kind == "rl":
+        return _release_card(session, names, full, session.get("_ctx"))
     builder = _deliverable_review_card if kind == "d" else _reply_review_card
     text, buttons, _files = builder(session, names, full)
     return text, buttons
@@ -2535,7 +2692,8 @@ def _cat_payout_card(session: dict, role: str, names: dict) -> tuple[str, list |
 # Разделы, на карточках которых у админа есть кнопки действий с заказом. Буква — короткий
 # код раздела в callback_data (o:<действие>:<буква><номер карточки>:<заказ>…), чтобы после
 # действия вернуться на ту же карточку того же списка и уложиться в 64 байта.
-ORDER_CTX_LETTERS = {"active": "a", "orders": "f", "stalled": "s", "problem": "p", "payout": "w"}
+# «queue» — карточки запросов на отказ в «📥 Ждут решения» (их «В свободные» / «Передать»).
+ORDER_CTX_LETTERS = {"active": "a", "orders": "f", "stalled": "s", "problem": "p", "payout": "w", "queue": "q"}
 _ORDER_CTX_KEYS = {letter: key for key, letter in ORDER_CTX_LETTERS.items()}
 
 
@@ -2861,7 +3019,8 @@ _NAV_CALLBACK = re.compile(rb"^m:(cat:\w+:\d+|staff(:\d+(:-?\d+)?)?|noop|home|or
 
 # Ожидания текста от админа, которые снимает «✖ Отмена» (issues.md #40). У черновиков
 # сдачи и замены файла своя отмена (sub:no / rpl:no) — они удаляют скачанные файлы.
-CANCELLABLE_KINDS = ("reject_delivery", "reject_reply", CLIENT_TEXT_KIND, "add_writer", "remove_writer")
+CANCELLABLE_KINDS = ("reject_delivery", "reject_reply", CLIENT_TEXT_KIND, "add_writer", "remove_writer",
+                     RELEASE_REASON_KIND, RELEASE_KEEP_KIND)
 
 
 def _cancel_row(kind: str) -> list:
@@ -3082,6 +3241,46 @@ def run_control_bot() -> None:
                 return
             await event.respond(f"Готово — текст клиенту по заказу {order_id} сохранён. Карточка с ним "
                                 "разослана админам заново — проверьте и одобрите.")
+            return
+
+        if kind == RELEASE_REASON_KIND:
+            # Причина «🙅 Отказаться» от исполнителя (issues.md #40, шаг 5).
+            if text.startswith("/"):
+                db.clear_pending_admin_input(sender_id)
+                return
+            if not text:
+                await event.respond("Нужна причина обычным текстом — или нажмите «✖ Отмена».",
+                                    buttons=[_cancel_row(RELEASE_REASON_KIND)])
+                return
+            db.clear_pending_admin_input(sender_id)
+            order, error = await _apply_release_request(client, order_id, sender_id, text)
+            if error:
+                await event.respond(error, buttons=[[Button.inline("🏠 Меню", "m:home")]])
+                return
+            await event.respond(
+                "⏳ Запрос на отказ отправлен админам. Пока они не ответят, заказ остаётся за вами — "
+                f"продолжайте работу по нему.\n\n{_short_card(order, 'worker')}",
+                buttons=(_my_order_buttons(order, sender_id) or []) + [[Button.inline("🏠 Меню", "m:home")]],
+            )
+            return
+
+        if kind == RELEASE_KEEP_KIND:
+            # Комментарий админа исполнителю к «✋ Оставить» (issues.md #40, шаг 5).
+            if text.startswith("/") or _role_for(sender_id) != "admin":
+                db.clear_pending_admin_input(sender_id)
+                return
+            if not text:
+                await event.respond("Нужен текст обычным сообщением — или нажмите «✅ Оставить без "
+                                    "комментария» / «✖ Отмена» выше.")
+                return
+            db.clear_pending_admin_input(sender_id)
+            _, error = await _apply_release_keep(client, order_id, sender_id, text)
+            if error:
+                await event.respond(error, buttons=[[Button.inline("🏠 Меню", "m:home")]])
+                return
+            line = await _stamp_line(client, sender_id, "✋ Заказ оставлен у исполнителя, комментарий отправлен")
+            await event.respond(line, buttons=[[Button.inline("📥 Ждут решения", "m:cat:queue:0"),
+                                                Button.inline("🏠 Меню", "m:home")]])
             return
 
         if kind in REPLACE_LETTER_BY_KIND:
@@ -3422,6 +3621,79 @@ def run_control_bot() -> None:
             return
 
         await event.answer(STALE_CARD_TEXT, alert=True)
+
+    @client.on(events.CallbackQuery(pattern=rb"^rl:(ask|undo|keep|kp):(.+)$"))
+    async def _cb_release(event: events.CallbackQuery.Event) -> None:
+        """«🙅 Отказаться» (issues.md #40, шаг 5). Исполнитель: rl:ask — причина следующим
+        сообщением, rl:undo — отозвать запрос. Админ: rl:keep — оставить заказ у исполнителя
+        (комментарий следующим сообщением), rl:kp — оставить без комментария. «В свободные» и
+        «Передать» на карточке запроса — обычные кнопки заказа (o:fr / o:pk)."""
+        sender_id = event.sender_id
+        role = _role_for(sender_id)
+        action = event.pattern_match.group(1).decode()
+        order_id = event.pattern_match.group(2).decode()
+        if role is None or (action in ("keep", "kp") and role != "admin"):
+            await event.answer("Нет доступа.", alert=True)
+            return
+        order = db.get_order(order_id)
+
+        if action == "ask":
+            error = _release_request_error(order, sender_id)
+            if error:
+                await event.answer(error, alert=True)
+                return
+            await _submit_cancel(sender_id)  # незаконченный черновик сдачи иначе остался бы на диске
+            db.set_pending_admin_input(sender_id, RELEASE_REASON_KIND, order_id)
+            await event.answer()
+            await event.edit(
+                f"🙅 Отказ от заказа\n\n{_short_card(order, 'worker')}\n\n"
+                "Напишите коротко, почему отказываетесь. Это увидят только админы.\n\n"
+                "Пока админ не ответит, заказ остаётся за вами — продолжайте работу по нему.",
+                buttons=[_cancel_row(RELEASE_REASON_KIND)],
+            )
+            return
+
+        if action == "undo":
+            error = await _apply_release_withdraw(client, order_id, sender_id)
+            if error:
+                await event.answer(error, alert=True)
+                return
+            await event.answer()
+            await _stamp_card(client, event, "↩️ Запрос на отказ отозван")
+            return
+
+        if order is None:
+            await event.answer("Заказ закрыт или в архиве.", alert=True)
+            return
+        if not _release_pending(order):
+            await event.answer(RELEASE_GONE_TEXT, alert=True)
+            return
+
+        if action == "keep":
+            names = await _claimant_names(client, order)
+            writer = names.get(order["claimed_by"]) or "исполнителя"
+            db.set_pending_admin_input(sender_id, RELEASE_KEEP_KIND, order_id)
+            await event.answer()
+            await event.edit(
+                f"{_short_card(order, 'admin', names)}\n\n✋ Оставить заказ у {writer}?\n\n"
+                "Можно написать исполнителю комментарий следующим сообщением — его увидит только он. "
+                "Или нажмите «✅ Оставить без комментария».",
+                buttons=[[Button.inline("✅ Оставить без комментария", f"rl:kp:{order_id}")],
+                         _cancel_row(RELEASE_KEEP_KIND)],
+            )
+            return
+
+        # kp — оставить без комментария
+        pending = db.get_pending_admin_input(sender_id)
+        if pending and pending["kind"] == RELEASE_KEEP_KIND and pending["order_id"] == order_id:
+            db.clear_pending_admin_input(sender_id)
+        _, error = await _apply_release_keep(client, order_id, sender_id, None)
+        if error:
+            await event.answer(error, alert=True)
+            return
+        await event.answer()
+        await _stamp_card(client, event, "✋ Заказ оставлен у исполнителя",
+                          [[Button.inline("📥 Ждут решения", "m:cat:queue:0")]])
 
     @client.on(events.CallbackQuery(pattern=rb"^files:(.+)$"))
     async def _cb_files(event: events.CallbackQuery.Event) -> None:

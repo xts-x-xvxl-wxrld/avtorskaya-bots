@@ -125,9 +125,11 @@ class ButtonVisibility(SubmitButtonBase):
     def test_my_order_buttons_combines_files_and_submit(self):
         self.seed()
         rows = control_bot._my_order_buttons(self.order(), WRITER)
-        self.assertEqual(_button_data(rows), [f"sub:w:{ORDER}".encode()])  # файлов клиента нет
+        # файлов клиента нет; «🙅 Отказаться» — шаг 5 #40
+        self.assertEqual(_button_data(rows), [f"sub:w:{ORDER}".encode(), f"rl:ask:{ORDER}".encode()])
         self.seed(delivered_at="2026-11-18 10:00:00")
-        self.assertIsNone(control_bot._my_order_buttons(self.order(), WRITER))
+        self.assertEqual(_button_data(control_bot._my_order_buttons(self.order(), WRITER)),
+                         [f"rl:ask:{ORDER}".encode()], "сдачи нет — отказаться всё ещё можно")
 
     def test_card_explains_why_there_is_no_button(self):
         self.seed(delivered_at="2026-11-18 10:00:00")
