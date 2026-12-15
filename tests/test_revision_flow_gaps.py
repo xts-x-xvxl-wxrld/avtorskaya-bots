@@ -108,7 +108,9 @@ class UnansweredCorrectionReminders(Base):
         await control_bot._notify_unanswered_corrections(client)
         self.assertEqual(len(self.to(client, WRITER)), 2)
         self.assertEqual(len(self.to(client, ADMIN)), 1)
-        self.assertIn(f"/reassign {ORDER}", self.to(client, ADMIN)[0])
+        self.assertNotIn("/reassign", self.to(client, ADMIN)[0])
+        admin_buttons = [b for to, b in client.buttons if to == ADMIN][0]
+        self.assertIn(f"o:pk:-:{ORDER}".encode(), _button_data(admin_buttons), "кнопка «👉 Передать заказ»")
 
     async def test_long_downtime_sends_only_top_stage(self):
         self.seed_round(72)

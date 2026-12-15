@@ -107,7 +107,8 @@ class HomeScreens(Base):
         self.seed(order_id="irina-2-a", chat_id=2)
         event = await self.tap("m:orders")
         text, rows = event.edits[0]
-        self.assertEqual(_data(rows), ["m:cat:active:0", "m:cat:orders:0", "m:cat:stalled:0", "m:home"])
+        self.assertEqual(_data(rows), ["m:cat:active:0", "m:cat:orders:0", "m:cat:stalled:0",
+                                       "m:cat:problem:0", "m:cat:payout:0", "m:home"])
         self.assertEqual(_texts(rows)[:2], ["🛠 В работе (1)", "🆕 Свободные заказы (1)"])
         event = await self.tap("m:cat:active:0")
         _, rows = event.edits[0]

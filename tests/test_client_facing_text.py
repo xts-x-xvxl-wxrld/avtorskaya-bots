@@ -21,12 +21,14 @@ class RecordingClient:
     def __init__(self):
         self.files = []      # (chat_id, paths, caption)
         self.messages = []   # (chat_id, text)
+        self.buttons = []    # (chat_id, buttons) — кнопки под каждым send_message, в том же порядке
 
     async def send_file(self, to, paths, caption=None, **kwargs):
         self.files.append((to, paths, caption))
 
     async def send_message(self, to, text, **kwargs):
         self.messages.append((to, text))
+        self.buttons.append((to, kwargs.get("buttons")))
 
 
 class ClientNeverSeesWriterNote(SubmitButtonBase):
