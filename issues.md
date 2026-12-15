@@ -1440,6 +1440,69 @@ current `escalated_at`, so a new escalation wakes everyone) and «🔕 Не на
 (the existing `keep_off_esc`, label «🔒 Оставить выключенным (всем)» on manual cards). If every
 admin mutes themselves, it counts as muted for all. Tests: `tests/test_escalation_reminder_mute.py`.
 
+## 40. Staff bot redesign: one card per screen, everything a button — OPEN (design agreed 2026-12-15)
+
+**Problem.** The control bot is hard to use (owner, 2026-12-15). Lists are long text
+pages; order cards are a dense block of `Label: value` lines with ISO dates; seven admin
+actions exist only as typed commands (`/reassign`, `/unclaim`, `/pause`, `/resume`,
+`/paid_writer`, `/add_writer`, `/remove_writer`); alert texts tell admins to type commands
+even where a button exists; several screens are dead ends («Все в работе», «Ждём
+клиента», «Команда»); the text-input mode has no Cancel button; there is no `/help` and no
+command list; raw `chat_id`s are shown to admins; an admin has to check three sections
+(escalations, payments, reviews) to see what needs them.
+
+**Design.** Full design, mockup descriptions and decisions: `docs/staff-bot-redesign.md`.
+In short:
+- Every list is a **card pager**: one item per screen, `◀️ n/N ▶️`, `⬅️ Назад` / `🏠 Меню`
+  always in the same place. Every card has a short version (4–5 lines, fits a phone
+  screen) and a full one behind «Подробнее».
+- **Everything is a button.** Typing only for free text (reasons, text to the client,
+  @username, files), always with «✖ Отмена». Duplicate typed commands are dropped.
+- **Roles.** Writer home: Свободные заказы · Мои заказы · Настройки. Admin home:
+  📥 Ждут решения (one queue: escalations, payments, reviews, give-up requests) ·
+  📋 Мои заказы · 🗂 Заказы (filters + order actions) · 👥 Команда · ⚙️ Настройки.
+- Owner decisions 2026-12-15: admins also take and write orders; an admin may approve
+  their own work (unchanged); writers may ask to give up an order («Отказаться»), but only
+  an admin approves it; «Ждём клиента» cards get «Напомнить клиенту» (one manual reminder
+  per order, only after the automatic one, fixed wording).
+- Unchanged: writers never see client identity, price or payment screenshots (#2, #11);
+  card text stays plain (client text is untrusted); pending inputs stay in
+  `db.pending_admin_input` (#6).
+
+**Build plan.** Separate branches and PRs, in this order; each one deployable alone.
+1. **Cards and pager.** Shared pager renderer; short and full card formatters for writer
+   and admin; human dates («20 дек (через 5 дн.)»); empty fields hidden; «Подробнее» /
+   «Свернуть». Existing sections switch to one card per page. Tests: short card ≤ 15 lines,
+   writer cards contain no client name / price, all callback data ≤ 64 bytes, pager edges.
+2. **Home screens and «Ждут решения».** Role homes with counters instead of
+   `_dashboard_lines`; one admin queue, ordered escalations → payments → reviews →
+   give-up requests, oldest first within each; alerts reuse the same cards; a card is
+   edited in place after an action («✅ … · who, when»); «✖ Отмена» on every text-input
+   step; alert texts stop telling admins to type commands; no `chat_id`s on screen.
+3. **«Заказы» and the missing admin actions.** Filters (В работе / Свободные / Ждём
+   клиента / Проблемные); order card buttons: Передать (person picker), В свободные,
+   Пауза / Включить бота, Исполнителю оплачено; confirmations for the irreversible ones.
+   Reuses `_apply_reassign`, the pause/resume code and the «Касса» logic.
+4. **«Команда» and «Настройки».** Member cards, «➕ Добавить» (typing step),
+   «Убрать» (confirmation, existing removed-writer flow); alert on/off toggle replaces
+   `/subscribe` / `/unsubscribe`. Drop the duplicate typed commands; register a short
+   command list (`/start`, `/menu`, `/help`).
+5. **«Отказаться».** Writer request with a reason → admin queue → В свободные / Передать /
+   Оставить. **Schema change** (two fields on the order, e.g. `release_requested_at`,
+   `release_reason`): additive migration, needs the owner's yes before coding (AGENTS.md
+   rule 6).
+6. **«Напомнить клиенту».** Sends a message to a client from a persona account, so it
+   needs the owner's explicit go-ahead at build time (AGENTS.md rule 5, ban risk).
+   Limits: once per order, only ≥ 24 h after the automatic `check_silence` reminder, same
+   fixed text, not when paused / busy / client replied. Sending goes through the persona
+   process (scheduler picks up a request flag), not the control bot. **Schema change**
+   (e.g. `manual_nudge_at`), same rule as step 5.
+
+**Risks for live use.** Steps 1–5 change only the team bot; clients see nothing. Step 6
+messages clients. Old cards already sitting in team chats after a deploy must still work
+or answer «Карточка устарела — откройте меню» instead of failing silently. `README.md`
+(control bot section) is updated in each step that changes what the team sees.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -1461,3 +1524,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #36 implemented 2026-12-01 (offline tests pass, not deployed): several parallel orders per client — needs a migration on a copy of the droplet DB, scripts/model_ab.py --only 15-20 on the real model and a live two-order chat before deploy.
 #36 deployed 2026-12-02 ~01:50 MSK (server tests 297/297, migration moved 1 live order; backup in /root/predeploy-36-20261202-0148). #37 open: real-model gaps in two-order attribution.
 #38 fixed 2026-12-02 (offline tests 304/304, not deployed): «Не напоминать мне» / «…всем админам» on escalation cards.
+#40 open (design agreed 2026-12-15): staff bot redesign — card pager, everything a button; build plan in six steps, design in `docs/staff-bot-redesign.md`.
