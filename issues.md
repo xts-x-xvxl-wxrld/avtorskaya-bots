@@ -677,7 +677,7 @@ actual plan/quota before relying on this bot for real traffic, since even
 with the retry/backoff above, a single normal order-collection turn can
 still take 20-60+ seconds longer than expected if it collides with the cap.
 
-## 20. Possible cross-process lost update on the session row — OPEN, instrumented, verify after deployment
+## 20. Possible cross-process lost update on the session row — OPEN, instrumented; first check 2026-12-15 inconclusive (too little traffic)
 
 Found in the pre-deploy design review by reading the code; **not reproduced on
 real traffic**. `db.save_session` rewrites the whole `sessions` row from a snapshot
@@ -722,6 +722,53 @@ Checking commands are in `deploy/DEPLOY.md`, "After deployment".
 **If real clobbers show up:** switch the writers from whole-row to field-level
 updates (only the columns the turn actually changed, via the snapshot diff), or
 retry the turn on version mismatch. Not worth building before there's evidence.
+
+**Since #36 (multi-order):** the check runs on two rows per save — the order row in
+`active_orders` and the chat row in `sessions` — and each log line carries
+`"row": "order"|"chat"`. Two different orders of the same client are separate rows and can
+no longer overwrite each other; the same order, and the chat row (`messages`, `paused`,
+escalation, focus), still can.
+
+**First production check (2026-12-15, read-only on the server):**
+- 0 `LOST_UPDATE_SUSPECTED` lines in the `bots@*` journal since 2026-11-27; no
+  `data/lost_updates.jsonl` (it is only created on the first detection). The deployed
+  `bot/db.py` contains the check.
+- But traffic was tiny: 2 chat rows and 1 order in the DB, about 45 chat-row and 43
+  order-row writes in total, no new orders since 2026-12-02. With that few writes an
+  overlap was very unlikely, so this is "no evidence yet", not "no bug". Stays OPEN.
+
+**Who writes whole rows (code review, 2026-12-15):** in production only three places, all
+through `db.persist_session` with a full dict read by `get_session`: the persona turn
+(`agent.py`, `_persist`), the control bot (`control_bot._save`) and the scheduler
+(`scheduler._persist`). Single-field writes already exist as `db.save_order_state` (release
+buttons, payment-proof moves, `nudged_at`) and are not affected. The "field not passed →
+reset to default" rule of `save_session` is used only by tests and old-style calls.
+
+**What an overwrite would cost:** a writer's claim disappears (order offered again, two
+writers may take it); an approval of the deliverable is undone (delivery stalls); an admin
+pause is cleared (the persona answers a chat the team took over); a payment confirmation is
+undone. None loses money by itself and an admin can redo each, but nothing crashes, so it
+would be noticed late and be hard to trace. The chance grows with traffic and with the
+number of staff pressing buttons (#40 adds more control-bot writes).
+
+**Planned fix (agreed design, not built):**
+- `persist_session` writes only the fields that differ from what was read (keep a hidden
+  copy of the loaded values in the dict). With no concurrent change the DB already equals
+  the loaded copy, so the result is identical to today; with a concurrent change the other
+  process's fields survive.
+- `messages`: if both sides changed it, merge (keep new messages from both) instead of one
+  list replacing the other.
+- If both sides changed the same important field (`claimed_*`, `deliverable_approved`,
+  `paused`, `payment_*`, `status`): the save still goes through, but it is logged as an
+  error with both values. An admin alert only if real cases appear.
+- Unchanged: focus logic, new-order creation, `saved`, defaults for old-style
+  `save_session` callers, `save_order_state`. No schema change. Tests reproduce each
+  overwrite above (fail before, pass after); the full suite must pass.
+
+**Decision (2026-12-15):** worth doing, not urgent. Lower priority than the client-visible
+#31–#35 and #37. Build it on its own branch before the team or traffic grows noticeably, or
+immediately if the log records a real overwrite. Re-check the log after a few dozen real
+orders.
 
 ## 21. Chat model skips `update_order` on single-field turns — order data never saved — FIXED (code-side capture), not yet deployed
 
