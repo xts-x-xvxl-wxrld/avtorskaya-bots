@@ -189,7 +189,7 @@ def _format_order(session: dict, role: str) -> str:
     if session.get("claimed_at"):
         lines.append(f"🕒 Взято в работу: {session['claimed_at']}")
     if role == "admin" and session.get("claimed_by") and _claimant(session) is None:
-        lines.append(f"⚠️ Исполнитель больше не в команде — передайте заказ: /reassign {session['order_id']} @username")
+        lines.append("⚠️ Исполнитель больше не в команде — передайте заказ: 🗂 Заказы → ⚠️ Проблемные")
 
     if role == "admin" and (session.get("price") is not None or session.get("prepaid_amount") is not None):
         lines.append("")
@@ -401,12 +401,12 @@ async def _apply_reassign(client: TelegramClient, order_id: str, new_id: int | N
         if order["status"] != "in_progress":
             return None, (
                 "Заказ на правках — в свободные его не вернуть (кнопки «Взять» для правок нет). "
-                f"Передайте конкретному исполнителю: /reassign {order_id} @username или /reassign {order_id} me."
+                "Передайте его конкретному человеку — кнопкой «👉 Передать»."
             )
         if order.get("delivered_at"):
             return None, (
                 "Работа по заказу уже сдана и ждёт проверки — сначала одобрите или верните её, "
-                f"либо передайте конкретному исполнителю: /reassign {order_id} @username."
+                "либо передайте заказ конкретному человеку — кнопкой «👉 Передать»."
             )
     elif new_id == old_id:
         return None, "Заказ и так закреплён за этим исполнителем."
@@ -474,11 +474,12 @@ def _removed_writer_orders_view(telegram_id: int) -> tuple[str, list | None]:
     rows = []
     for o in orders:
         status_label = STATUS_LABELS.get(o["status"], ("", o["status"]))[1]
-        lines.append(f"• {o['order_id']} — {_order_line(o)} ({status_label})")
-        if o["status"] == "in_progress" and not o.get("delivered_at"):
-            rows.append([Button.inline(f"↩️ {o['order_id']} → в свободные", f"unclaim:{o['order_id']}")])
-    lines.append("\nПередать: /reassign <заказ> @username (или me — себе). "
-                 "Вернуть в свободные: /unclaim <заказ> или кнопкой ниже.")
+        lines.append(f"• {_order_line(o)} ({status_label})")
+        data = _odata("cd", None, o["order_id"])
+        if data:
+            rows.append([Button.inline(f"📂 {_one_line(_order_line(o), 40)}", data)])
+    lines.append("\nНажмите на заказ — откроется карточка с кнопками «👉 Передать» и «↩️ В свободные». "
+                 "Они же — в 🗂 Заказы → ⚠️ Проблемные.")
     return "\n".join(lines), rows or None
 
 
@@ -565,6 +566,40 @@ async def _apply_resume_generic(client: TelegramClient, persona: str, chat_id: i
             logger.exception("Failed to notify claimant=%s about escalation resume chat=%s", claimed_by, chat_id)
 
     return True
+
+
+MANUAL_PAUSE_REASON = "остановлено администратором вручную"
+
+
+def _apply_pause_chat(persona: str, chat_id: int, reason: str = MANUAL_PAUSE_REASON) -> bool:
+    """Общая логика для /pause и кнопки «⏸ Пауза бота» на карточке заказа (issues.md #40):
+    бот перестаёт отвечать во всём чате (не в одном заказе — issues.md #36). Повторно
+    админов не будим — паузу поставил сам админ. False, если чат уже на паузе."""
+    session = db.get_session(persona, chat_id) | {"persona": persona, "chat_id": chat_id}
+    if session["paused"]:
+        return False
+    session["paused"] = True
+    session["escalation_reason"] = reason
+    session["escalated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    session["escalation_notified"] = True  # вы сами это инициировали, повторно уведомлять не нужно
+    _save(session)
+    return True
+
+
+def _apply_paid_writer(order_id: str) -> tuple[dict | None, str | None]:
+    """Общая логика для /paid_writer и кнопки «💸 Исполнителю оплачено»: только флаг
+    writer_paid — сам перевод идёт вне бота, строка уходит из «Кассы» на следующем тике
+    _sync_cash_register. Возвращает (order, None) или (None, текст ошибки)."""
+    order = db.get_order(order_id)
+    if order is None:
+        return None, "Заказ не найден."
+    if not order.get("claimed_by"):
+        return None, "У этого заказа нет исполнителя."
+    if order.get("writer_paid"):
+        return None, "Уже отмечено как выплачено."
+    order["writer_paid"] = True
+    _save(order)
+    return order, None
 
 
 async def _apply_approve_deliverable(order_id: str, actor_id: int) -> tuple[dict | None, str | None]:
@@ -1336,8 +1371,9 @@ async def _notify_corrections(client: TelegramClient) -> None:
                 await _alert_admins(
                     client,
                     f"⚠️ По заказу {session['order_id']} пришли правки, но исполнитель {name} больше "
-                    f"не в команде — правки ему не отправлены.\nПередайте заказ: "
-                    f"/reassign {session['order_id']} @username (или себе: /reassign {session['order_id']} me).",
+                    "не в команде — правки ему не отправлены. Передайте заказ — правки уйдут новому "
+                    "исполнителю.",
+                    _hand_over_buttons(session["order_id"]),
                 )
                 session["orphan_alerted"] = True
                 _save(session)
@@ -1374,7 +1410,8 @@ async def _notify_corrections(client: TelegramClient) -> None:
                     client,
                     f"⚠️ Не удаётся отправить исполнителю {name} правки по заказу {session['order_id']} "
                     f"({CORRECTION_NOTIFY_ALERT_AFTER} попытки подряд). Возможно, он заблокировал бота. "
-                    f"Попытки продолжаются; передать заказ: /reassign {session['order_id']} @username.",
+                    "Попытки продолжаются; заказ можно передать другому.",
+                    _hand_over_buttons(session["order_id"]),
                 )
             _save(session)
             continue
@@ -1385,10 +1422,10 @@ async def _notify_corrections(client: TelegramClient) -> None:
         _save(session)
 
 
-async def _alert_admins(client: TelegramClient, text: str) -> None:
+async def _alert_admins(client: TelegramClient, text: str, buttons=None) -> None:
     for admin_id in _admin_ids():
         try:
-            await client.send_message(admin_id, text)
+            await client.send_message(admin_id, text, buttons=buttons)
         except Exception:
             logger.exception("Failed to send alert to admin=%s", admin_id)
 
@@ -1780,7 +1817,10 @@ async def _notify_client_send_failures(client: TelegramClient) -> None:
     админам не пишет, поэтому алерт шлёт бот команды — один раз на серию неудач;
     попытки при этом продолжаются (issues.md #26)."""
     for session in db.list_unalerted_client_send_failures(CLIENT_SEND_ALERT_AFTER):
-        who = session.get("client_username") or f"chat_id {session['chat_id']}"
+        who = session.get("client_username") or "без username"
+        open_data = _odata("cd", None, session["order_id"]) if session.get("order_id") else None
+        buttons = [([Button.inline("📂 Открыть заказ", open_data)] if open_data else [])
+                   + [Button.inline("🏠 Меню", "m:home")]]
         delivered = 0
         for admin_id in _admin_ids():
             try:
@@ -1792,6 +1832,7 @@ async def _notify_client_send_failures(client: TelegramClient) -> None:
                     f"{session.get('client_send_failure_info') or ''}\n\n"
                     "Статус заказа не менялся, попытки продолжаются раз в минуту. Возможно, клиент "
                     f"заблокировал аккаунт или удалил чат — проверьте переписку в аккаунте {session['persona']}.",
+                    buttons=buttons,
                 )
                 delivered += 1
             except Exception:
@@ -1970,9 +2011,13 @@ async def _notify_deadline_reminders(client: TelegramClient) -> None:
             # никем не взятый заказ или уже просроченный — обязательно подключаем админов
             recipients |= _admin_ids()
 
+        admin_ids = _admin_ids()
         for telegram_id in recipients:
+            # Админу — кнопка «Передать» (просрочено или никто не взял); исполнителю — нет.
+            buttons = (_hand_over_buttons(session["order_id"])
+                       if telegram_id in admin_ids and telegram_id != claimed_by and session.get("order_id") else None)
             try:
-                await client.send_message(telegram_id, text)
+                await client.send_message(telegram_id, text, buttons=buttons)
             except Exception:
                 logger.exception("Failed to send deadline reminder order_id=%s to=%s", order_id, telegram_id)
 
@@ -2030,8 +2075,8 @@ async def _notify_unanswered_corrections(client: TelegramClient) -> None:
             who = await _display_name(client, claimed_by) if claimed_by else "исполнитель больше не в команде"
             await _alert_admins(
                 client,
-                f"⏰ {prefix}Правки по заказу {order_id} без ответа уже {waiting} ({who}).\n"
-                f"Передать заказ: /reassign {order_id} @username.",
+                f"⏰ {prefix}Правки по заказу {order_id} без ответа уже {waiting} ({who}).",
+                _hand_over_buttons(order_id),
             )
 
         session["correction_reminder_stage"] = target_stage
@@ -2245,12 +2290,15 @@ def _full_card(session: dict, role: str, names: dict | None = None) -> str:
     icon, label = STATUS_LABELS.get(session["status"], ("🔘", session["status"]))
     lines += ["", f"{icon} Статус: {label}", *_status_notes(session)]
     if role == "admin" and session.get("claimed_by") and _claimant(session) is None:
-        lines.append(f"⚠️ Исполнитель больше не в команде — передайте заказ: /reassign {session['order_id']} @username")
+        lines.append("⚠️ Исполнитель больше не в команде — передайте заказ кнопкой «👉 Передать»")
     return _clip("\n".join(lines), CARD_TEXT_LIMIT)
 
 
 def _cat_orders_card(session: dict, role: str, names: dict) -> tuple[str, list | None]:
-    return _short_card(session, role, names), [[Button.inline("✅ Взять заказ", f"claim:{session['order_id']}")]]
+    rows = [[Button.inline("✅ Взять заказ", f"claim:{session['order_id']}")]]
+    if role == "admin":
+        rows += _order_actions(session, session.get("_ctx"))
+    return _short_card(session, role, names), rows
 
 
 def _cat_my_card(session: dict, role: str, names: dict) -> tuple[str, list | None]:
@@ -2260,7 +2308,7 @@ def _cat_my_card(session: dict, role: str, names: dict) -> tuple[str, list | Non
 
 
 def _cat_active_card(session: dict, role: str, names: dict) -> tuple[str, list | None]:
-    return _short_card(session, "admin", names), None
+    return _short_card(session, "admin", names), _order_actions(session, session.get("_ctx"))
 
 
 def _cat_admin_full(session: dict, role: str, names: dict) -> str:
@@ -2281,7 +2329,7 @@ def _cat_stalled_card(session: dict, role: str, names: dict) -> tuple[str, list 
     minutes = _minutes_since(session.get("last_activity_at"))
     if minutes != float("inf"):
         text += f"\n🤐 Клиент молчит {minutes / 60:.0f} ч"
-    return text, None
+    return text, _order_actions(session, session.get("_ctx"))
 
 
 def _cat_rev_fetch(sender_id: int) -> list[dict]:
@@ -2338,6 +2386,209 @@ def _queue_full(session: dict, role: str, names: dict) -> str:
     return _queue_card(session, role, names, full=True)[0]
 
 
+# ── «🗂 Заказы»: фильтры и действия с заказом (issues.md #40, шаг 3) ─────────────
+
+def _problem_reasons(session: dict, today: date | None = None) -> list[str]:
+    """Почему заказ в «⚠️ Проблемные»: срок сдачи прошёл, исполнитель снят с команды,
+    аккаунт персоны не может ничего отправить клиенту. Пусто — заказ не проблемный."""
+    today = today or date.today()
+    reasons = []
+    if session.get("status") in _REASSIGNABLE_STATUSES and session.get("claimed_by") and _claimant(session) is None:
+        reasons.append("⚠️ Исполнитель больше не в команде")
+    if session.get("status") == "in_progress" and not session.get("delivered_at"):
+        deadline = _parse_deadline(session["collected"].get("deadline"))
+        if deadline is not None and deadline < today:
+            reasons.append("⚠️ Срок сдачи прошёл, работа не сдана")
+    failures = session.get("client_send_failures") or 0
+    if failures >= CLIENT_SEND_ALERT_AFTER:
+        reasons.append(f"⚠️ Не удаётся отправить клиенту ({failures} раз подряд)")
+    return reasons
+
+
+def _cat_problem_fetch(sender_id: int) -> list[dict]:
+    """Все открытые заказы (оформленные с ценой — сюда входят и свободные, и взятые, и
+    ждущие доплаты), у которых есть хоть одна проблема из _problem_reasons."""
+    seen, items = set(), []
+    for s in db.list_orders_with_price() + db.list_active_orders():
+        if s["order_id"] in seen or (s.get("status") == "completed" and not s.get("client_send_failures")):
+            continue
+        seen.add(s["order_id"])
+        if _problem_reasons(s):
+            items.append(s)
+    return items
+
+
+def _cat_problem_card(session: dict, role: str, names: dict) -> tuple[str, list | None]:
+    text = _short_card(session, "admin", names)
+    reasons = [r for r in _problem_reasons(session) if r not in text and "больше не в команде" not in r]
+    return "\n".join([text, *reasons]), _order_actions(session, session.get("_ctx"))
+
+
+def _cat_payout_fetch(sender_id: int) -> list[dict]:
+    """Работа одобрена, а исполнителю ещё не отмечена выплата — те же строки, что в
+    «Кассе» (_writer_due). После одобрения заказ уходит из «В работе», и без этого
+    списка кнопку «Исполнителю оплачено» было бы негде нажать."""
+    return [s for s in db.list_orders_with_price() if _writer_due(s) > 0]
+
+
+def _cat_payout_card(session: dict, role: str, names: dict) -> tuple[str, list | None]:
+    text = _short_card(session, "admin", names) + f"\n💸 Исполнителю к выплате: {_writer_due(session)} ₽"
+    return text, _order_actions(session, session.get("_ctx"))
+
+
+# Разделы, на карточках которых у админа есть кнопки действий с заказом. Буква — короткий
+# код раздела в callback_data (o:<действие>:<буква><номер карточки>:<заказ>…), чтобы после
+# действия вернуться на ту же карточку того же списка и уложиться в 64 байта.
+ORDER_CTX_LETTERS = {"active": "a", "orders": "f", "stalled": "s", "problem": "p", "payout": "w"}
+_ORDER_CTX_KEYS = {letter: key for key, letter in ORDER_CTX_LETTERS.items()}
+
+
+def _order_ctx(key: str, index: int) -> str | None:
+    letter = ORDER_CTX_LETTERS.get(key)
+    return f"{letter}{index}" if letter else None
+
+
+def _parse_ctx(ctx: str | None) -> tuple[str | None, int]:
+    """(раздел, номер карточки) из кода контекста; (None, 0) — карточка открыта не из
+    списка (из уведомления), «назад» тогда ведёт в меню."""
+    if ctx and ctx[0] in _ORDER_CTX_KEYS and ctx[1:].isdigit():
+        return _ORDER_CTX_KEYS[ctx[0]], int(ctx[1:])
+    return None, 0
+
+
+def _odata(action: str, ctx: str | None, order_id: str, extra: str | None = None) -> str | None:
+    """callback_data кнопки действия с заказом. Если с контекстом не влезает в 64 байта —
+    без него (после действия вернёмся в меню, а не к списку); не влезает и так — None,
+    кнопку не показываем, иначе Telegram отклонит всё сообщение."""
+    tail = f"{order_id}:{extra}" if extra is not None else order_id
+    for prefix in ([ctx] if ctx else []) + ["-"]:
+        data = f"o:{action}:{prefix}:{tail}"
+        if len(data.encode()) <= CALLBACK_DATA_LIMIT:
+            return data
+    return None
+
+
+def _inline(label: str, data: str | None) -> list:
+    return [Button.inline(label, data)] if data else []
+
+
+def _order_actions(session: dict, ctx: str | None) -> list[list]:
+    """Кнопки админа на карточке заказа — только те, что сейчас имеют смысл:
+    «👉 Передать» (есть работа для исполнителя), «↩️ В свободные» (взят, не сдан, не на
+    правках — правки в свободные не вернуть), «⏸ Пауза бота» / «▶️ Включить бота» (весь чат
+    клиента), «💸 Исполнителю оплачено» (работа одобрена, выплата не отмечена)."""
+    order_id = session.get("order_id")
+    if not order_id:
+        return []
+    status = session.get("status")
+    first, second = [], []
+    if status in _REASSIGNABLE_STATUSES:
+        first += _inline("👉 Передать", _odata("pk", ctx, order_id))
+        if session.get("claimed_by") and status == "in_progress" and not session.get("delivered_at"):
+            first += _inline("↩️ В свободные", _odata("fr", ctx, order_id))
+    if session.get("paused"):
+        second += _inline("▶️ Включить бота", _odata("rs", ctx, order_id))
+    else:
+        second += _inline("⏸ Пауза бота", _odata("pz", ctx, order_id))
+    if _writer_due(session) > 0:
+        second += _inline("💸 Исполнителю оплачено", _odata("pw", ctx, order_id))
+    return [row for row in (first, second) if row]
+
+
+def _hand_over_buttons(order_id: str) -> list[list]:
+    """Кнопки под уведомлением админам «заказ надо передать» (просрочен, исполнитель снят,
+    не отвечает на правки): «👉 Передать заказ» — сразу выбор человека — и «🏠 Меню»."""
+    return [_inline("👉 Передать заказ", _odata("pk", None, order_id)) + [Button.inline("🏠 Меню", "m:home")]]
+
+
+def _back_data(ctx: str | None, order_id: str) -> str:
+    """Куда ведёт «✖ Отмена» на экранах выбора и подтверждения: на ту же карточку
+    списка, а если карточка открыта из уведомления — на отдельную карточку заказа."""
+    key, index = _parse_ctx(ctx)
+    if key:
+        return _fit_callback(f"m:cat:{key}:{index}:{order_id}", f"m:cat:{key}:{index}")
+    return _odata("cd", None, order_id) or "m:home"
+
+
+def _back_rows(ctx: str | None) -> list[list]:
+    """Навигация под карточкой после действия: «◀️ К списку» (если пришли из списка) и «🏠 Меню»."""
+    key, index = _parse_ctx(ctx)
+    row = [Button.inline("◀️ К списку", f"m:cat:{key}:{index}")] if key else []
+    return [row + [Button.inline("🏠 Меню", "m:home")]]
+
+
+def _order_card_view(order: dict, ctx: str | None, names: dict | None = None) -> tuple[str, list]:
+    """Отдельная карточка заказа (не из списка) — из уведомлений и из ответа на удаление
+    исполнителя: короткая админская карточка, причины «проблемности» и кнопки действий."""
+    text = _short_card(order, "admin", names)
+    reasons = [r for r in _problem_reasons(order) if r not in text and "больше не в команде" not in r]
+    return "\n".join([text, *reasons]), _order_actions(order, ctx) + _back_rows(ctx)
+
+
+def _team_choices(exclude: int | None, sender_id: int) -> list[int]:
+    """Кому можно передать заказ: все из команды (админы и исполнители), кроме нынешнего
+    исполнителя; сам нажавший — первым («🙋 Себе»), остальные по id для стабильного порядка."""
+    ids = sorted((_admin_ids() | _worker_ids()) - {exclude})
+    if sender_id in ids:
+        ids.remove(sender_id)
+        ids.insert(0, sender_id)
+    return ids
+
+
+def _open_orders_count(telegram_id: int) -> int:
+    return sum(1 for o in db.list_claimed_orders(telegram_id) if o["status"] in _REASSIGNABLE_STATUSES)
+
+
+async def _picker_view(client: TelegramClient, order: dict, ctx: str | None, sender_id: int) -> tuple[str, list]:
+    """«👉 Передать»: список людей кнопками (в скобках — сколько у человека открытых заказов),
+    «🙋 Себе» первым и «✖ Отмена». Тут список кнопок лучше пейджера — это выбор, а не чтение."""
+    names = await _claimant_names(client, order)
+    rows = []
+    for telegram_id in _team_choices(order.get("claimed_by"), sender_id):
+        count = _open_orders_count(telegram_id)
+        label = "🙋 Себе" if telegram_id == sender_id else await _display_name(client, telegram_id)
+        data = _odata("to", ctx, order["order_id"], str(telegram_id))
+        if data:
+            rows.append([Button.inline(f"{label} ({count})", data)])
+    rows.append([Button.inline("✖ Отмена", _back_data(ctx, order["order_id"]))])
+    text = _short_card(order, "admin", names) + "\n\n👉 Кому передать заказ? В скобках — сколько заказов у человека сейчас."
+    if len(rows) == 1:
+        text += "\n\nВ команде больше никого нет."
+    return _clip(text, CARD_TEXT_LIMIT), rows
+
+
+def _confirm_view(order: dict, ctx: str | None, question: str, yes_label: str, yes_data: str | None,
+                  names: dict | None = None) -> tuple[str, list]:
+    """Экран подтверждения: карточка, вопрос, [✅ Да, …] [✖ Отмена]."""
+    text = _clip(f"{_short_card(order, 'admin', names)}\n\n{question}", CARD_TEXT_LIMIT)
+    return text, [_inline(yes_label, yes_data) + [Button.inline("✖ Отмена", _back_data(ctx, order["order_id"]))]]
+
+
+async def _stamp_line(client: TelegramClient, actor_id: int, stamp: str) -> str:
+    who = await _display_name(client, actor_id)
+    return f"{stamp} · {who}, {_human_time(time.strftime('%Y-%m-%d %H:%M:%S'))}"
+
+
+async def _order_done_view(client: TelegramClient, order_id: str, ctx: str | None, stamp: str,
+                           actor_id: int) -> tuple[str, list]:
+    """Экран после действия с заказом. Если заказ всё ещё в том же списке — та же карточка
+    с обновлёнными кнопками и пейджером; если ушёл из него (передан, вернулся в свободные)
+    или открыт из уведомления — свежая карточка заказа. Внизу — штамп «что · кто, когда»."""
+    line = await _stamp_line(client, actor_id, stamp)
+    key, index = _parse_ctx(ctx)
+    role = "admin"
+    if key and any(s.get("order_id") == order_id for s in _MENU_CATEGORIES[key]["fetch"](actor_id)):
+        names = await _card_names(client, key, index, role, actor_id, order_id)
+        text, rows = _card_view(key, index, role, actor_id, order_id=order_id, names=names)
+    else:
+        order = db.get_order(order_id)
+        if order is None:
+            return _clip(f"Заказ закрыт или в архиве.\n\n{line}", CARD_TEXT_LIMIT), _back_rows(ctx)
+        text = _short_card(order, "admin", await _claimant_names(client, order))
+        rows = _back_rows(ctx)
+    return _clip(text, CARD_TEXT_LIMIT - len(line) - 2) + f"\n\n{line}", rows
+
+
 # Реестр разделов /start-меню: fetch(sender_id) — список сессий (порядок
 # детерминированный, см. db._orders_where), card(session, role, names) — (текст,
 # кнопки) короткой карточки, full(session, role, names) — текст полной карточки.
@@ -2365,12 +2616,16 @@ _MENU_CATEGORIES = {
     "stalled": {"label": "⏳ Ждём клиента", "admin_only": True,
                 "fetch": lambda sid: db.list_stalled_quotes_and_invoices(),
                 "card": _cat_stalled_card, "full": _cat_admin_full},
+    "problem": {"label": "⚠️ Проблемные", "admin_only": True,
+                "fetch": _cat_problem_fetch, "card": _cat_problem_card, "full": _cat_admin_full},
+    "payout": {"label": "💸 Выплаты исполнителям", "admin_only": True,
+               "fetch": _cat_payout_fetch, "card": _cat_payout_card, "full": _cat_admin_full},
 }
 
 
 # Списки под кнопкой «🗂 Заказы» у админа (issues.md #40) — экраны этих разделов
 # получают ряд «◀️ Назад» к этому подменю.
-ORDERS_MENU_KEYS = ("active", "orders", "stalled")
+ORDERS_MENU_KEYS = ("active", "orders", "stalled", "problem", "payout")
 
 
 def _deadline_soon_count(sessions: list[dict], today: date) -> int:
@@ -2420,7 +2675,8 @@ def _menu_home_view(role: str, sender_id: int) -> tuple[str, list]:
 
 
 def _orders_menu_view(sender_id: int) -> tuple[str, list]:
-    """Админское подменю «🗂 Заказы»: все в работе, свободные, ждём клиента."""
+    """Админское подменю «🗂 Заказы» (issues.md #40): фильтры-списки, в карточках которых
+    есть кнопки действий с заказом (_order_actions)."""
     rows = [[Button.inline(_counted(_MENU_CATEGORIES[key]["label"], len(_MENU_CATEGORIES[key]["fetch"](sender_id))),
                            f"m:cat:{key}:0")] for key in ORDERS_MENU_KEYS]
     rows.append([Button.inline("🏠 Меню", "m:home")])
@@ -2464,6 +2720,7 @@ def _card_view(key: str, index: int, role: str, sender_id: int, full: bool = Fal
     total = len(items)
     index = _locate_card(items, index, order_id)
     session = items[index]
+    session["_ctx"] = _order_ctx(key, index)  # для кнопок действий с заказом (_order_actions)
     names = names or {}
     text, actions = cat["card"](session, role, names)
     rows = [list(r) for r in actions] if actions else []
@@ -2982,6 +3239,129 @@ def run_control_bot() -> None:
 
         await event.answer(STALE_CARD_TEXT, alert=True)
 
+    @client.on(events.CallbackQuery(pattern=rb"^o:(.+)$"))
+    async def _cb_order(event: events.CallbackQuery.Event) -> None:
+        """Действия админа с заказом из «🗂 Заказы» и уведомлений (issues.md #40, шаг 3):
+        o:<действие>:<контекст>:<заказ>[:<кому>]. Контекст — раздел и номер карточки
+        (см. _order_ctx) или «-». Необратимое (передать, в свободные, выплата) — через экран
+        «✅ Да, … / ✖ Отмена»; пауза и включение бота — сразу."""
+        if _role_for(event.sender_id) != "admin":
+            await event.answer("Нет доступа.", alert=True)
+            return
+        parts = event.pattern_match.group(1).decode().split(":")
+        if len(parts) < 3:
+            await event.answer(STALE_CARD_TEXT, alert=True)
+            return
+        action, ctx, order_id = parts[0], (parts[1] if parts[1] != "-" else None), parts[2]
+        extra = parts[3] if len(parts) > 3 else None
+        order = db.get_order(order_id)
+        if order is None:
+            await event.answer("Заказ закрыт или в архиве.", alert=True)
+            return
+        sender_id = event.sender_id
+
+        if action == "cd":
+            await event.answer()
+            text, rows = _order_card_view(order, ctx, await _claimant_names(client, order))
+            await event.edit(text, buttons=rows)
+            return
+
+        if action == "pk":
+            if order["status"] not in _REASSIGNABLE_STATUSES:
+                await event.answer("По этому заказу сейчас нечего передавать.", alert=True)
+                return
+            await event.answer()
+            text, rows = await _picker_view(client, order, ctx, sender_id)
+            await event.edit(text, buttons=rows)
+            return
+
+        if action in ("to", "yto"):
+            try:
+                target = int(extra or "")
+            except ValueError:
+                await event.answer(STALE_CARD_TEXT, alert=True)
+                return
+            if not _is_authorized(target):
+                await event.answer("Этого человека уже нет в команде.", alert=True)
+                return
+            name = "вам" if target == sender_id else await _display_name(client, target)
+            if action == "to":
+                await event.answer()
+                text, rows = _confirm_view(
+                    order, ctx, f"👉 Передать заказ {name}? Прежнему исполнителю (если был) придёт "
+                    "уведомление, что заказ с него снят, новому — карточка заказа.",
+                    "✅ Да, передать", _odata("yto", ctx, order_id, str(target)),
+                    await _claimant_names(client, order))
+                await event.edit(text, buttons=rows)
+                return
+            _, error = await _apply_reassign(client, order_id, target, sender_id)
+            if error:
+                await event.answer(error[:200], alert=True)
+                return
+            await event.answer()
+            text, rows = await _order_done_view(client, order_id, ctx, f"👉 Передан: {name}", sender_id)
+            await event.edit(text, buttons=rows)
+            return
+
+        if action in ("fr", "yfr"):
+            if action == "fr":
+                await event.answer()
+                text, rows = _confirm_view(
+                    order, ctx, "↩️ Вернуть заказ в свободные? Он снимется с исполнителя, и всей "
+                    "команде снова придёт оповещение с кнопкой «Взять».",
+                    "✅ Да, в свободные", _odata("yfr", ctx, order_id), await _claimant_names(client, order))
+                await event.edit(text, buttons=rows)
+                return
+            _, error = await _apply_reassign(client, order_id, None, sender_id)
+            if error:
+                await event.answer(error[:200], alert=True)
+                return
+            await event.answer()
+            text, rows = await _order_done_view(client, order_id, ctx, "↩️ Возвращён в свободные", sender_id)
+            await event.edit(text, buttons=rows)
+            return
+
+        if action in ("pw", "ypw"):
+            due = _writer_due(order)
+            if due <= 0:
+                await event.answer("Выплачивать по этому заказу нечего — или уже отмечено.", alert=True)
+                return
+            if action == "pw":
+                await event.answer()
+                writer = await _display_name(client, order["claimed_by"])
+                text, rows = _confirm_view(
+                    order, ctx, f"💸 Отметить, что исполнителю {writer} перевели {due} ₽? Сам перевод бот "
+                    "не делает — только убирает строку из вкладки «Касса».",
+                    "✅ Да, выплачено", _odata("ypw", ctx, order_id), await _claimant_names(client, order))
+                await event.edit(text, buttons=rows)
+                return
+            _, error = _apply_paid_writer(order_id)
+            if error:
+                await event.answer(error[:200], alert=True)
+                return
+            await event.answer()
+            text, rows = await _order_done_view(client, order_id, ctx, "💸 Выплата исполнителю отмечена", sender_id)
+            await event.edit(text, buttons=rows)
+            return
+
+        if action in ("pz", "rs"):
+            if action == "pz":
+                if not _apply_pause_chat(order["persona"], order["chat_id"]):
+                    await event.answer("Бот в этом чате уже на паузе.", alert=True)
+                    return
+                stamp = "⏸ Бот на паузе в чате с клиентом (по всем его заказам)"
+            else:
+                if not await _apply_resume_generic(client, order["persona"], order["chat_id"]):
+                    await event.answer("Бот в этом чате и так включён.", alert=True)
+                    return
+                stamp = "▶️ Бот снова отвечает в чате"
+            await event.answer()
+            text, rows = await _order_done_view(client, order_id, ctx, stamp, sender_id)
+            await event.edit(text, buttons=rows)
+            return
+
+        await event.answer(STALE_CARD_TEXT, alert=True)
+
     @client.on(events.CallbackQuery(pattern=rb"^files:(.+)$"))
     async def _cb_files(event: events.CallbackQuery.Event) -> None:
         role = _role_for(event.sender_id)
@@ -3377,18 +3757,10 @@ def run_control_bot() -> None:
         if _role_for(event.sender_id) != "admin":
             return
         order_id = event.pattern_match.group(1)
-        order = db.get_order(order_id)
-        if order is None:
-            await event.respond("Заказ не найден.")
+        order, error = _apply_paid_writer(order_id)
+        if error:
+            await event.respond(error)
             return
-        if not order.get("claimed_by"):
-            await event.respond("У этого заказа нет исполнителя.")
-            return
-        if order.get("writer_paid"):
-            await event.respond("Уже отмечено как выплачено.")
-            return
-        order["writer_paid"] = True
-        _save(order)
         writer_name = await _display_name(client, order["claimed_by"])
         await event.respond(f"Выплата исполнителю ({writer_name}) по заказу {order_id} отмечена как выполненная.")
 
@@ -3404,14 +3776,11 @@ def run_control_bot() -> None:
             return
 
         parts = (event.raw_text or "").split(maxsplit=3)
-        reason = parts[3].strip() if len(parts) > 3 else "остановлено администратором вручную"
+        reason = parts[3].strip() if len(parts) > 3 else MANUAL_PAUSE_REASON
 
-        session = db.get_session(persona, chat_id) | {"persona": persona, "chat_id": chat_id}
-        session["paused"] = True
-        session["escalation_reason"] = reason
-        session["escalated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        session["escalation_notified"] = True  # вы сами это инициировали, повторно уведомлять не нужно
-        _save(session)
+        if not _apply_pause_chat(persona, chat_id, reason):
+            await event.respond("Этот чат уже на паузе.")
+            return
         await event.respond(f"Бот поставлен на паузу для {persona}/{chat_id}. Вернуть: /resume {persona} {chat_id}")
 
     @client.on(events.NewMessage(pattern=r"^/resume (\S+) (\S+)$"))

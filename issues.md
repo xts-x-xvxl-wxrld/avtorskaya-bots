@@ -1517,7 +1517,7 @@ current `escalated_at`, so a new escalation wakes everyone) and «🔕 Не на
 (the existing `keep_off_esc`, label «🔒 Оставить выключенным (всем)» on manual cards). If every
 admin mutes themselves, it counts as muted for all. Tests: `tests/test_escalation_reminder_mute.py`.
 
-## 40. Staff bot redesign: one card per screen, everything a button — OPEN (design agreed 2026-12-15; steps 1–2 FIXED 2026-12-15 (offline tests, not deployed))
+## 40. Staff bot redesign: one card per screen, everything a button — OPEN (design agreed 2026-12-15; steps 1–3 FIXED 2026-12-15 (offline tests, not deployed))
 
 **Problem.** The control bot is hard to use (owner, 2026-12-15). Lists are long text
 pages; order cards are a dense block of `Label: value` lines with ISO dates; seven admin
@@ -1644,6 +1644,45 @@ admin queue, alerts as cards, cards updated in place, «✖ Отмена».
   (`tests/test_home_queue.py`, updated expectations in `test_card_buttons.py`,
   `test_client_delivery_text.py`, `test_menu_cards.py`, `test_revision_flow_gaps.py`).
 
+**Step 3 done 2026-12-15 (offline tests 356/356, not deployed).** «🗂 Заказы» filters and the
+missing admin actions as buttons.
+- Filters (submenu `m:orders`): 🛠 В работе · 🆕 Свободные · ⏳ Ждём клиента · **⚠️ Проблемные**
+  (`_cat_problem_fetch` / `_problem_reasons`: deadline passed and work not handed in; writer no
+  longer in the team; `client_send_failures` ≥ `CLIENT_SEND_ALERT_AFTER`; the reason is shown on
+  the card) · **💸 Выплаты исполнителям** (`_cat_payout_fetch`: `_writer_due` > 0, the same rows as
+  «Касса»). The last one is not in the design: once work is approved the order leaves «В работе»,
+  so without it «Исполнителю оплачено» would have no card to sit on.
+- Order card buttons, admin only, only the ones valid now (`_order_actions`): «👉 Передать»
+  (statuses with work for a writer), «↩️ В свободные» (claimed, `in_progress`, not handed in),
+  «⏸ Пауза бота» / «▶️ Включить бота», «💸 Исполнителю оплачено» (`_writer_due` > 0). Free
+  orders get the same for admins next to «✅ Взять заказ»; writers' cards are unchanged.
+- One handler `_cb_order`, data `o:<action>:<ctx>:<order>[:<person>]`. `ctx` is the list letter
+  plus card number (`a3`, `w0`; `_order_ctx`) so the screen after an action returns to the same
+  card; «-» for a card opened from an alert. If the data would pass 64 bytes the context is
+  dropped, and if it still does the button is not shown (real ids: ≤ 58 bytes).
+- «Передать»: person picker (`_picker_view`: whole team minus the current writer, «🙋 Себе»
+  first, open-order count in brackets) → confirmation → `_apply_reassign`. «В свободные» and
+  «Исполнителю оплачено» (shows the amount) go through a confirmation screen; pause / resume act
+  at once (`_apply_pause_chat`, now shared with `/pause`; `_apply_resume_generic`). «✖ Отмена» goes
+  back to the same card. Money logic is unchanged: «Исполнителю оплачено» sets the same
+  `writer_paid` flag as `/paid_writer` (`_apply_paid_writer`, shared).
+- After an action (`_order_done_view`): if the order is still in that list, the same card with
+  its new buttons and the pager; otherwise a fresh short card with «◀️ К списку» · «🏠 Меню». Both
+  get the «что · кто, когда» stamp.
+- `/reassign` / `/unclaim` hints are gone from cards and alerts: «правки пришли, а исполнитель
+  снят», «не удаётся отправить исполнителю правки», «правки без ответа», and the admins' copy of
+  deadline reminders carry «👉 Передать заказ» (`_hand_over_buttons`); «не удаётся отправить
+  клиенту» carries «📂 Открыть заказ» and no longer shows a chat_id. The reply to
+  `/remove_writer` lists the writer's orders as buttons that open their cards (old `unclaim:`
+  buttons still work).
+- Small change in a typed command: `/pause` on a chat that is already paused now answers «уже на
+  паузе» instead of overwriting the reason and pause time.
+- Typed commands (`/reassign`, `/unclaim`, `/pause`, `/resume`, `/paid_writer`) still work; they
+  are dropped in step 4.
+- Not verified: anything on a real phone or in real Telegram — only offline tests
+  (`tests/test_orders_actions.py`; updated expectations in `test_home_queue.py`,
+  `test_menu_cards.py`, `test_reassign_writer.py`, `test_revision_flow_gaps.py`).
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -1665,4 +1704,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #36 implemented 2026-12-01 (offline tests pass, not deployed): several parallel orders per client — needs a migration on a copy of the droplet DB, scripts/model_ab.py --only 15-20 on the real model and a live two-order chat before deploy.
 #36 deployed 2026-12-02 ~01:50 MSK (server tests 297/297, migration moved 1 live order; backup in /root/predeploy-36-20261202-0148). #37 open: real-model gaps in two-order attribution.
 #38 fixed 2026-12-02 (offline tests 304/304, not deployed): «Не напоминать мне» / «…всем админам» on escalation cards.
-#40 open (design agreed 2026-12-15): staff bot redesign — card pager, everything a button; build plan in six steps, design in `docs/staff-bot-redesign.md`. Step 1 (cards and pager) fixed 2026-12-15 (offline tests 324/324, not deployed). Step 2 (home screens, «Ждут решения» queue, in-place card updates, «✖ Отмена») fixed 2026-12-15 (offline tests 340/340, not deployed); payments in the queue need a schema change (owner's yes).
+#40 open (design agreed 2026-12-15): staff bot redesign — card pager, everything a button; build plan in six steps, design in `docs/staff-bot-redesign.md`. Step 1 (cards and pager) fixed 2026-12-15 (offline tests 324/324, not deployed). Step 2 (home screens, «Ждут решения» queue, in-place card updates, «✖ Отмена») fixed 2026-12-15 (offline tests 340/340, not deployed); payments in the queue need a schema change (owner's yes). Step 3 («🗂 Заказы» filters incl. «⚠️ Проблемные» and «💸 Выплаты исполнителям»; Передать / В свободные / Пауза / Исполнителю оплачено as buttons) fixed 2026-12-15 (offline tests 356/356, not deployed).

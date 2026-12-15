@@ -131,7 +131,9 @@ class ShortAndFullCards(CardsBase):
     def test_removed_writer_is_flagged_on_admin_cards(self):
         order = self.seed(claimed_by=12345)  # не в команде
         self.assertIn("⚠️ Исполнитель больше не в команде", control_bot._short_card(order, "admin"))
-        self.assertIn("/reassign irina-1-a", control_bot._full_card(order, "admin"))
+        full = control_bot._full_card(order, "admin")
+        self.assertIn("передайте заказ кнопкой «👉 Передать»", full)
+        self.assertNotIn("/reassign", full, "typed-команд в карточках больше нет (issues.md #40)")
 
     def test_human_dates(self):
         now = datetime.now()
@@ -258,7 +260,8 @@ class MenuHandler(CardsBase):
         text, rows = event.edits[0]
         self.assertIn("✍️ @writer", text)
         self.assertIn(f"👤 {CLIENT_NAME} · Ирина", text)
-        self.assertEqual(_texts(rows), ["🔼 Свернуть", "◀️ Назад", "🏠 Меню"])
+        self.assertEqual(_texts(rows), ["🔼 Свернуть", "👉 Передать", "↩️ В свободные", "⏸ Пауза бота",
+                                        "◀️ Назад", "🏠 Меню"])
 
 
 if __name__ == "__main__":
