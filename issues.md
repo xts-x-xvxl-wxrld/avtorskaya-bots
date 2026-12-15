@@ -1281,6 +1281,22 @@ writer's card.
   but not run (paid API).
 - Tests: `tests/test_draft_request_and_dates.py`.
 
+**Narrowed after review (PR #4, 2026-12-15).** A false match pauses a live chat until an
+admin resumes it, and the first version matched too much: any «черновик» / «фрагмент» /
+«наработк» (including «черновик не нужен»), «могу отправить главу из прошлой работы» (the
+client offering their own material), and «посмотреть, какая часть оплачена». Now
+`_is_draft_request` checks each sentence separately:
+- a sentence with a negation («не нужен», «не надо», «не обязательно», «без черновика») or
+  the client offering their own material («могу/можем прислать», «скину», «пришлю»,
+  «прикладываю», «у меня есть наработки», «мой черновик») never counts;
+- «прислать / скинуть / отправить» in the infinitive count only after «можно / можете /
+  могли бы»; imperatives and «пришлёте / скинете / отправите» count as before;
+- «часть» counts only as «часть работы / текста / диплома / курсовой»;
+- the reverse order counts too: «А первую главу можете прислать?».
+Tests: 9 false-positive phrases, 3 new request phrases, and a flow test where «Черновик не
+нужен, просто к сроку» in `in_progress` gets no hint and no pause. The full suite passes
+(317 tests).
+
 ## 36. Feature: several open orders per client at once — DEPLOYED 2026-12-02 (live two-order chat pending; see #37)
 
 **Today.** One `sessions` row per `(persona, chat_id)` is both the conversation and the
