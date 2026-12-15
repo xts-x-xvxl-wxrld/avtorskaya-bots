@@ -89,6 +89,7 @@ class CardsWithFiles(CardButtonsBase):
         self.assert_card(client, ADMIN, [
             f"approve_delivery:{ORDER}".encode(), f"reject_delivery:{ORDER}".encode(),
             f"replace_delivery:{ORDER}".encode(), f"cdt:set:{ORDER}".encode(), f"m:file:d:{ORDER}".encode(),
+            f"m:full:queue:0:d-{ORDER}".encode(), b"m:home",
         ], paths)
 
     async def test_single_file_deliverable_also_split(self):
@@ -108,6 +109,7 @@ class CardsWithFiles(CardButtonsBase):
         self.assert_card(client, ADMIN, [
             f"approve_reply:{ORDER}".encode(), f"reject_reply:{ORDER}".encode(),
             f"replace_reply:{ORDER}".encode(), f"m:file:r:{ORDER}".encode(),
+            f"m:full:queue:0:r-{ORDER}".encode(), b"m:home",
         ], paths)
 
     async def test_new_order_broadcast_keeps_claim_button(self):
@@ -134,7 +136,7 @@ class CardsWithFiles(CardButtonsBase):
         with mock.patch.object(db, "list_pending_payment_reviews", return_value=[order]):
             await control_bot._notify_payment_reviews(client)
         self.assert_card(client, ADMIN, [
-            f"pause_payment:{ORDER}".encode(), f"m:proof:{ORDER}".encode(),
+            f"pause_payment:{ORDER}".encode(), f"m:proof:{ORDER}".encode(), b"m:home",
         ], proof)
 
     async def test_card_still_sent_when_files_fail(self):

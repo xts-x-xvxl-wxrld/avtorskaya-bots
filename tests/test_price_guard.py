@@ -136,7 +136,9 @@ class PriceGuardFlow(GuardHarness):
     async def test_normal_quote_flow_is_not_flagged(self):
         base, _ = self.real_prices()
         self.seed("collecting", price=None, prepaid_amount=None)
-        text = f"Стоимость — {base} ₽, предоплата 50% — {round(base * 0.5)} ₽. Подходит?"
+        # объём не назван — нормальный ответ называет подставленный объём (issues.md #33)
+        pages = agent._assumed_pages(calculate_price(discount_type="none", **agent._price_kwargs(FULL)))
+        text = f"Стоимость — {base} ₽ из расчёта {pages} страниц, предоплата 50% — {round(base * 0.5)} ₽. Подходит?"
         event, session = await self.run_turn(
             "Пожеланий нет", tool_resp("calculate_price"), tool_resp("save_order"), text_resp(text))
         self.assertEqual(event.sent, [text])
