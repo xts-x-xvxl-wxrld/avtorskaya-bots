@@ -177,6 +177,18 @@ _ORDER_COLUMNS = {
     "client_send_failures": ("INTEGER NOT NULL DEFAULT 0", "int", 0),
     "client_send_failure_info": ("TEXT", "text", None),
     "client_send_alerted": ("INTEGER NOT NULL DEFAULT 0", "bool", False),
+    # Исполнитель попросил снять с него заказ («🙅 Отказаться» в боте команды, issues.md #40,
+    # шаг 5): когда и почему. Решает админ (в свободные / передать / оставить) — до тех пор
+    # заказ остаётся за исполнителем. NULL — запроса нет; решение или отзыв обнуляют оба поля.
+    "release_requested_at": ("TEXT", "text", None),
+    "release_reason": ("TEXT", "text", None),
+    # «📨 Напомнить клиенту» в боте команды (issues.md #40, шаг 6): админ попросил одно ручное
+    # напоминание клиенту (когда и кто), а отправляет его планировщик персоны — писать клиенту
+    # может только её аккаунт. manual_nudge_at — когда оно ушло; не сбрасывается никогда:
+    # ручное напоминание одно на заказ.
+    "manual_nudge_requested_at": ("TEXT", "text", None),
+    "manual_nudge_by": ("INTEGER", "int", None),
+    "manual_nudge_at": ("TEXT", "text", None),
 }
 
 # Всё, что save_session принимает в **extra (плюс order_id). Имя осталось от прежней
@@ -1022,6 +1034,13 @@ def list_active_orders() -> list[dict]:
     )
 
 
+def list_release_requests() -> list[dict]:
+    """Заказы, от которых исполнитель попросил его освободить, — от старых запросов к новым
+    (очередь «📥 Ждут решения» в control_bot.py, issues.md #40)."""
+    return _orders_where("release_requested_at IS NOT NULL AND claimed_by IS NOT NULL",
+                         order_by="release_requested_at, order_id")
+
+
 def list_orders_with_price() -> list[dict]:
     """Все оформленные (save_order) заказы с уже назначенной ценой — основа для кассы
     (control_bot._sync_cash_register). Фильтрация «есть непогашенный остаток» делается в
@@ -1104,6 +1123,31 @@ def list_pending_payment_resume_notices(persona: str) -> list[dict]:
     return _orders_where("persona=? AND payment_resume_client_pending=1", (persona,))
 
 
+def list_pending_manual_nudges(persona: str) -> list[dict]:
+    """Админ нажал «📨 Напомнить клиенту» — этот персональный аккаунт ещё не отправил
+    напоминание (issues.md #40, шаг 6)."""
+    return _orders_where("persona=? AND manual_nudge_requested_at IS NOT NULL", (persona,))
+
+
+def request_manual_nudge(order_id: str, telegram_id: int) -> bool:
+    """Поставить ручное напоминание клиенту в очередь планировщика персоны. Атомарно: если
+    два админа подтвердили одновременно, в очередь попадёт одно. False — запрос уже стоит
+    или напоминание уже было."""
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            "UPDATE active_orders SET manual_nudge_requested_at=?, manual_nudge_by=?, "
+            "row_version=row_version+1, row_written_by=?, row_written_at=? "
+            "WHERE order_id=? AND manual_nudge_requested_at IS NULL AND manual_nudge_at IS NULL",
+            (now, telegram_id, _writer_name(), now, order_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
 def list_pending_worker_replies(persona: str) -> list[dict]:
     """Worker replies to a correction, approved by an admin and not yet relayed
     to the client by this persona's scheduler."""
@@ -1134,6 +1178,17 @@ def list_subscribers() -> list[int]:
     try:
         rows = conn.execute("SELECT telegram_id FROM subscribers WHERE subscribed=1").fetchall()
         return [telegram_id for (telegram_id,) in rows]
+    finally:
+        conn.close()
+
+
+def get_subscribed(telegram_id: int) -> bool | None:
+    """Подписан ли человек на оповещения о новых заказах; None — записи ещё нет
+    (ни разу не нажимал /start и не переключал в «⚙️ Настройки»)."""
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT subscribed FROM subscribers WHERE telegram_id=?", (telegram_id,)).fetchone()
+        return None if row is None else bool(row[0])
     finally:
         conn.close()
 

@@ -73,8 +73,9 @@ class ActiveIncludesRevisions(Base):
     def test_company_deadlines_skip_revisions(self):
         db.save_session("irina", 20, messages=[], collected={"deadline": "2020-01-01"}, greeted=True,
                         done=False, order_id="old-rev", status="revision_in_progress", claimed_by=WRITER)
-        lines = control_bot._dashboard_lines("admin", ADMIN)
-        self.assertFalse([l for l in lines if "old-rev" in l], "срок сдачи у заказа на правках не показываем")
+        text, _ = control_bot._menu_home_view("worker", WRITER)
+        self.assertNotIn("⏰", text, "срок сдачи у заказа на правках не считаем")
+        self.assertIn("Правки ждут вашего ответа: 1", text)
 
 
 class UnansweredCorrectionReminders(Base):
@@ -107,7 +108,9 @@ class UnansweredCorrectionReminders(Base):
         await control_bot._notify_unanswered_corrections(client)
         self.assertEqual(len(self.to(client, WRITER)), 2)
         self.assertEqual(len(self.to(client, ADMIN)), 1)
-        self.assertIn(f"/reassign {ORDER}", self.to(client, ADMIN)[0])
+        self.assertNotIn("/reassign", self.to(client, ADMIN)[0])
+        admin_buttons = [b for to, b in client.buttons if to == ADMIN][0]
+        self.assertIn(f"o:pk:-:{ORDER}".encode(), _button_data(admin_buttons), "кнопка «👉 Передать заказ»")
 
     async def test_long_downtime_sends_only_top_stage(self):
         self.seed_round(72)

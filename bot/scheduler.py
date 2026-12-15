@@ -53,6 +53,42 @@ def completion_text(session: dict) -> str:
     return f"{custom}\n\n{DEFAULT_COMPLETION_TEXT}" if custom else DEFAULT_COMPLETION_TEXT
 
 
+# «📨 Напомнить клиенту» в боте команды (issues.md #40, шаг 6): одно ручное напоминание на
+# заказ, не раньше чем через столько часов после автонапоминания check_silence, и тем же
+# текстом — ничего, написанного моделью или админом.
+MANUAL_NUDGE_AFTER_HOURS = 24
+
+
+def manual_nudge_text(persona_key: str, session: dict) -> str | None:
+    """Текст ручного напоминания — тот же, что у автонапоминания для этого статуса."""
+    base = _SILENCE_NUDGE_TEXT_BY_STATUS.get(session.get("status"))
+    return _named(base, _work_label(persona_key, session)) if base else None
+
+
+def manual_nudge_blocker(session: dict, sending: bool = False) -> str | None:
+    """Почему ручное напоминание сейчас нельзя (текст для админа), или None — можно.
+    sending=True — проверка планировщика прямо перед отправкой уже поставленного запроса."""
+    if session.get("status") not in _SILENCE_NUDGE_TEXT_BY_STATUS:
+        return "Заказ уже не ждёт клиента."
+    if session.get("manual_nudge_at"):
+        return "Вручную по этому заказу уже напоминали — это можно только один раз."
+    if session.get("manual_nudge_requested_at") and not sending:
+        return "Напоминание уже поставлено в очередь на отправку."
+    if session.get("paused"):
+        return "Бот в этом чате на паузе — клиенту сейчас ничего не уходит."
+    if not session.get("nudged_at"):
+        return "Автонапоминания клиенту после его последнего сообщения ещё не было."
+    if _hours_since(session["nudged_at"]) < MANUAL_NUDGE_AFTER_HOURS:
+        return f"После автонапоминания ещё не прошло {MANUAL_NUDGE_AFTER_HOURS} ч."
+    for other in db.list_chat_orders(session["persona"], session["chat_id"]):
+        if other["order_id"] == session["order_id"]:
+            continue
+        if other.get("manual_nudge_requested_at") or (
+                other.get("manual_nudge_at") and _hours_since(other["manual_nudge_at"]) < MANUAL_NUDGE_AFTER_HOURS):
+            return "Этому клиенту только что напоминали вручную по другому заказу."
+    return None
+
+
 PAYMENT_PAUSE_NUDGE_TEXT = (
     "Добрый день! Пока не вижу ваш перевод в банке — пришлите, пожалуйста, чек или "
     "уточните детали оплаты, как только будет возможность."
@@ -356,6 +392,39 @@ async def check_payment_pause_notices(client: TelegramClient, persona_key: str, 
             _persist(persona_key, session)
 
 
+async def check_manual_nudges(client: TelegramClient, persona_key: str, persona_name: str) -> None:
+    """Админ нажал «📨 Напомнить клиенту» (issues.md #40, шаг 6) — бот команды только ставит
+    запрос, а написать клиенту может лишь аккаунт персоны. Перед отправкой всё проверяется
+    заново: если клиент тем временем написал, чат поставили на паузу или заказ ушёл из
+    «Ждём клиента», запрос молча снимается — напоминать уже незачем."""
+    for session in db.list_pending_manual_nudges(persona_key):
+        if agent.chat_is_busy(persona_key, session["chat_id"]):
+            continue
+        session = _fresh(session)
+        if session is None or not session["manual_nudge_requested_at"]:
+            continue
+        chat_id = session["chat_id"]
+        blocker = manual_nudge_blocker(session, sending=True)
+        if blocker:
+            logger.info("Manual nudge dropped persona=%s chat=%s order=%s: %s",
+                        persona_key, chat_id, session["order_id"], blocker)
+            db.save_order_state(session["order_id"], manual_nudge_requested_at=None)
+            continue
+        text = manual_nudge_text(persona_key, session)
+        agent.mark_bot_send(persona_key, chat_id)
+        try:
+            sent = await client.send_message(chat_id, text)
+        except Exception as exc:
+            logger.exception("Failed to send manual nudge persona=%s chat=%s", persona_key, chat_id)
+            _send_failed(persona_key, session, "ручное напоминание клиенту", exc)
+            continue
+        _send_succeeded(session)
+        _record_outbound(session, text, sent)
+        session["manual_nudge_at"] = _now()
+        session["manual_nudge_requested_at"] = None
+        _persist(persona_key, session)
+
+
 async def run_loop(client: TelegramClient, persona_key: str, persona_name: str) -> None:
     logger.info("Scheduler started for persona=%s", persona_key)
     while True:
@@ -365,6 +434,7 @@ async def run_loop(client: TelegramClient, persona_key: str, persona_name: str) 
             await check_final_release(client, persona_key, persona_name)
             await check_correction_replies(client, persona_key, persona_name)
             await check_payment_pause_notices(client, persona_key, persona_name)
+            await check_manual_nudges(client, persona_key, persona_name)
         except Exception:
             logger.exception("Scheduler tick failed for persona=%s", persona_key)
         await asyncio.sleep(SCHEDULER_INTERVAL_SECONDS)

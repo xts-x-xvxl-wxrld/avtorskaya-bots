@@ -677,7 +677,7 @@ actual plan/quota before relying on this bot for real traffic, since even
 with the retry/backoff above, a single normal order-collection turn can
 still take 20-60+ seconds longer than expected if it collides with the cap.
 
-## 20. Possible cross-process lost update on the session row — OPEN, instrumented, verify after deployment
+## 20. Possible cross-process lost update on the session row — OPEN, instrumented; first check 2026-12-15 inconclusive (too little traffic)
 
 Found in the pre-deploy design review by reading the code; **not reproduced on
 real traffic**. `db.save_session` rewrites the whole `sessions` row from a snapshot
@@ -722,6 +722,53 @@ Checking commands are in `deploy/DEPLOY.md`, "After deployment".
 **If real clobbers show up:** switch the writers from whole-row to field-level
 updates (only the columns the turn actually changed, via the snapshot diff), or
 retry the turn on version mismatch. Not worth building before there's evidence.
+
+**Since #36 (multi-order):** the check runs on two rows per save — the order row in
+`active_orders` and the chat row in `sessions` — and each log line carries
+`"row": "order"|"chat"`. Two different orders of the same client are separate rows and can
+no longer overwrite each other; the same order, and the chat row (`messages`, `paused`,
+escalation, focus), still can.
+
+**First production check (2026-12-15, read-only on the server):**
+- 0 `LOST_UPDATE_SUSPECTED` lines in the `bots@*` journal since 2026-11-27; no
+  `data/lost_updates.jsonl` (it is only created on the first detection). The deployed
+  `bot/db.py` contains the check.
+- But traffic was tiny: 2 chat rows and 1 order in the DB, about 45 chat-row and 43
+  order-row writes in total, no new orders since 2026-12-02. With that few writes an
+  overlap was very unlikely, so this is "no evidence yet", not "no bug". Stays OPEN.
+
+**Who writes whole rows (code review, 2026-12-15):** in production only three places, all
+through `db.persist_session` with a full dict read by `get_session`: the persona turn
+(`agent.py`, `_persist`), the control bot (`control_bot._save`) and the scheduler
+(`scheduler._persist`). Single-field writes already exist as `db.save_order_state` (release
+buttons, payment-proof moves, `nudged_at`) and are not affected. The "field not passed →
+reset to default" rule of `save_session` is used only by tests and old-style calls.
+
+**What an overwrite would cost:** a writer's claim disappears (order offered again, two
+writers may take it); an approval of the deliverable is undone (delivery stalls); an admin
+pause is cleared (the persona answers a chat the team took over); a payment confirmation is
+undone. None loses money by itself and an admin can redo each, but nothing crashes, so it
+would be noticed late and be hard to trace. The chance grows with traffic and with the
+number of staff pressing buttons (#40 adds more control-bot writes).
+
+**Planned fix (agreed design, not built):**
+- `persist_session` writes only the fields that differ from what was read (keep a hidden
+  copy of the loaded values in the dict). With no concurrent change the DB already equals
+  the loaded copy, so the result is identical to today; with a concurrent change the other
+  process's fields survive.
+- `messages`: if both sides changed it, merge (keep new messages from both) instead of one
+  list replacing the other.
+- If both sides changed the same important field (`claimed_*`, `deliverable_approved`,
+  `paused`, `payment_*`, `status`): the save still goes through, but it is logged as an
+  error with both values. An admin alert only if real cases appear.
+- Unchanged: focus logic, new-order creation, `saved`, defaults for old-style
+  `save_session` callers, `save_order_state`. No schema change. Tests reproduce each
+  overwrite above (fail before, pass after); the full suite must pass.
+
+**Decision (2026-12-15):** worth doing, not urgent. Lower priority than the client-visible
+#31–#35 and #37. Build it on its own branch before the team or traffic grows noticeably, or
+immediately if the log records a real overwrite. Re-check the log after a few dozen real
+orders.
 
 ## 21. Chat model skips `update_order` on single-field turns — order data never saved — FIXED (code-side capture), not yet deployed
 
@@ -1185,7 +1232,7 @@ on the next scheduler tick unless an admin uses `/pause_payment`. A wrong amount
 by the vision model costs the client one extra round. Not checked against the live model
 or live Telegram.
 
-## 31. Irina answers Telegram's service account (777000) as a client — OPEN
+## 31. Irina answers Telegram's service account (777000) as a client — FIXED 2026-12-15 (offline tests, not deployed)
 
 `userbot.py:41` handles every incoming private message (`e.is_private`), so service
 notifications from Telegram (user id 777000) go through `agent.handle_message`. On
@@ -1201,6 +1248,16 @@ be security alerts. Delete the stray `irina/777000` session row on the server.
 Side note: that notice reported a sign-in attempt from an unknown device at
 19:32:40 UTC on 2026-11-18, correct code but wrong 2FA password. If no one on the team
 was logging in then, check Irina's active sessions.
+
+**Applied:** `agent.handle_message` now starts with `_is_non_client_sender`: a message from
+chat/user 777000 or from a sender with `bot=True` is dropped before any file download,
+buffering or model call; only the chat id is logged, never the text (it can be a login
+code). If `get_sender()` fails or returns nothing, the message is treated as a client's, so
+a real client is never silently lost. The check is in `agent.py`, not the `userbot.py`
+filter lambda, so it covers both personas and is testable
+(`tests/test_service_sender_ignored.py`). **Not done:** forwarding service notices to
+admins (would be a new notification flow — owner's call); deleting the stray
+`irina/777000` session row on the server (owner, after deploy).
 
 ## 32. The chat model says it chose a "standard" originality when the client doesn't know — FIXED 2026-12-15 (offline tests, not deployed)
 
@@ -1235,7 +1292,7 @@ supervisor or methodics; propose a value only as a question and wait for a yes. 
   (Numbered 22 because the #35 branch adds scenario 21.)
 - Event labels in `scripts/usage_report.py`. Tests: `tests/test_default_originality.py`.
 
-## 33. Volume is never asked; the price silently assumes the standard page count — OPEN
+## 33. Volume is never asked; the price silently assumes the standard page count — FIXED 2026-12-15 (offline tests, not deployed)
 
 `calculate_price` returned `assumed: ['объём не указан — принят стандартный объём
 Диплом/ВКР (65 стр.)']` and the methodics comment «сверьте их требования … с расчётом
@@ -1246,6 +1303,26 @@ after the client accepted it.
 **Fix:** either ask the volume as part of collecting (when the methodics don't state it), or
 when `assumed` is non-empty, have the quote say what it assumes («из расчёта 65 страниц»).
 Consider surfacing `assumed` / `comments` on the admin new-order card.
+
+**Done (second option: the quote says what it assumes).** Asking the volume up front for
+every diploma/course work would add a question to most chats; the standard volume is still
+the default, but the client now sees it next to the price. All in `bot/agent.py`; pricing
+(`config/pricing.json`, `bot/pricing.py`) is unchanged.
+- `_assumed_pages` reads the standard page count from `calculate_price`'s `assumed` list
+  («… (65 стр.)»). When it is there, the `calculate_price` tool result gets a `volume_note`
+  telling the model to quote «из расчёта N страниц» and ask whether it matches the methodics;
+  if the client names another volume — `update_order` with `page_count`, then
+  `calculate_price` again. The prompt's `assumed` rule says the same.
+- Code check in `_process_message`: if this turn's `calculate_price` assumed the volume and
+  the reply names that price but not «N стр/страниц/листов», one retry with a hint
+  (`volume_nudge` event). If the retry still leaves it out, code appends
+  «Стоимость указана из расчёта N страниц. Если по методичке объём другой, напишите —
+  пересчитаю.» (`volume_note_appended` event). A reply that asks the volume instead of
+  quoting is left alone.
+- Limits: only checks the turn in which `calculate_price` ran (a price repeated in a later
+  turn isn't checked); the admin new-order card still doesn't show `assumed`.
+- Tests: `tests/test_assumed_volume_quote.py`; `tests/test_price_guard.py`'s normal-quote
+  reply now names the volume. Real-model behaviour not tested (no `model_ab.py` run).
 
 ## 34. Every client file is filed as `methodics`, including unrelated ones — OPEN
 
@@ -1459,6 +1536,284 @@ current `escalated_at`, so a new escalation wakes everyone) and «🔕 Не на
 (the existing `keep_off_esc`, label «🔒 Оставить выключенным (всем)» on manual cards). If every
 admin mutes themselves, it counts as muted for all. Tests: `tests/test_escalation_reminder_mute.py`.
 
+## 40. Staff bot redesign: one card per screen, everything a button — OPEN (design agreed 2026-12-15; steps 1–6 FIXED 2026-12-15 (offline tests, not deployed))
+
+**Problem.** The control bot is hard to use (owner, 2026-12-15). Lists are long text
+pages; order cards are a dense block of `Label: value` lines with ISO dates; seven admin
+actions exist only as typed commands (`/reassign`, `/unclaim`, `/pause`, `/resume`,
+`/paid_writer`, `/add_writer`, `/remove_writer`); alert texts tell admins to type commands
+even where a button exists; several screens are dead ends («Все в работе», «Ждём
+клиента», «Команда»); the text-input mode has no Cancel button; there is no `/help` and no
+command list; raw `chat_id`s are shown to admins; an admin has to check three sections
+(escalations, payments, reviews) to see what needs them.
+
+**Design.** Full design, mockup descriptions and decisions: `docs/staff-bot-redesign.md`.
+In short:
+- Every list is a **card pager**: one item per screen, `◀️ n/N ▶️`, `⬅️ Назад` / `🏠 Меню`
+  always in the same place. Every card has a short version (4–5 lines, fits a phone
+  screen) and a full one behind «Подробнее».
+- **Everything is a button.** Typing only for free text (reasons, text to the client,
+  @username, files), always with «✖ Отмена». Duplicate typed commands are dropped.
+- **Roles.** Writer home: Свободные заказы · Мои заказы · Настройки. Admin home:
+  📥 Ждут решения (one queue: escalations, payments, reviews, give-up requests) ·
+  📋 Мои заказы · 🗂 Заказы (filters + order actions) · 👥 Команда · ⚙️ Настройки.
+- Owner decisions 2026-12-15: admins also take and write orders; an admin may approve
+  their own work (unchanged); writers may ask to give up an order («Отказаться»), but only
+  an admin approves it; «Ждём клиента» cards get «Напомнить клиенту» (one manual reminder
+  per order, only after the automatic one, fixed wording).
+- Unchanged: writers never see client identity, price or payment screenshots (#2, #11);
+  card text stays plain (client text is untrusted); pending inputs stay in
+  `db.pending_admin_input` (#6).
+
+**Build plan.** Separate branches and PRs, in this order; each one deployable alone.
+1. **Cards and pager.** Shared pager renderer; short and full card formatters for writer
+   and admin; human dates («20 дек (через 5 дн.)»); empty fields hidden; «Подробнее» /
+   «Свернуть». Existing sections switch to one card per page. Tests: short card ≤ 15 lines,
+   writer cards contain no client name / price, all callback data ≤ 64 bytes, pager edges.
+2. **Home screens and «Ждут решения».** Role homes with counters instead of
+   `_dashboard_lines`; one admin queue, ordered escalations → payments → reviews →
+   give-up requests, oldest first within each; alerts reuse the same cards; a card is
+   edited in place after an action («✅ … · who, when»); «✖ Отмена» on every text-input
+   step; alert texts stop telling admins to type commands; no `chat_id`s on screen.
+3. **«Заказы» and the missing admin actions.** Filters (В работе / Свободные / Ждём
+   клиента / Проблемные); order card buttons: Передать (person picker), В свободные,
+   Пауза / Включить бота, Исполнителю оплачено; confirmations for the irreversible ones.
+   Reuses `_apply_reassign`, the pause/resume code and the «Касса» logic.
+4. **«Команда» and «Настройки».** Member cards, «➕ Добавить» (typing step),
+   «Убрать» (confirmation, existing removed-writer flow); alert on/off toggle replaces
+   `/subscribe` / `/unsubscribe`. Drop the duplicate typed commands; register a short
+   command list (`/start`, `/menu`, `/help`).
+5. **«Отказаться».** Writer request with a reason → admin queue → В свободные / Передать /
+   Оставить. **Schema change** (two fields on the order, e.g. `release_requested_at`,
+   `release_reason`): additive migration, needs the owner's yes before coding (AGENTS.md
+   rule 6).
+6. **«Напомнить клиенту».** Sends a message to a client from a persona account, so it
+   needs the owner's explicit go-ahead at build time (AGENTS.md rule 5, ban risk).
+   Limits: once per order, only ≥ 24 h after the automatic `check_silence` reminder, same
+   fixed text, not when paused / busy / client replied. Sending goes through the persona
+   process (scheduler picks up a request flag), not the control bot. **Schema change**
+   (e.g. `manual_nudge_at`), same rule as step 5.
+
+**Risks for live use.** Steps 1–5 change only the team bot; clients see nothing. Step 6
+messages clients. Old cards already sitting in team chats after a deploy must still work
+or answer «Карточка устарела — откройте меню» instead of failing silently. `README.md`
+(control bot section) is updated in each step that changes what the team sees.
+
+**Step 1 done 2026-12-15 (offline tests 324/324, not deployed).** Every `/start` menu section
+is now a pager over one card (`_card_view` in `bot/control_bot.py`), replacing the list of
+6 buttons per page and the separate drill-in (`_render_category_page`, `_render_item`).
+- Short card (`_short_card`): type and volume, status («🆓 Свободен» if nobody took it),
+  human deadline, topic on one line, next step; writer also sees originality and the
+  client's file count; admin also sees client · persona, price · paid, and the writer
+  (resolved to @username in the handler, `_card_names`). Empty fields are not shown.
+- Full card (`_full_card`) behind «📖 Подробнее»: order id (typed commands still need it),
+  topic / requirements / wishes in blocks, taken-at time, referral, money (admin), status
+  notes (`_status_notes`, now shared with `_format_order`). Clipped to 4000 characters.
+- «Подробнее» / «Свернуть» carry the order id, so the same order opens even if the list
+  shifted meanwhile; if the data would pass 64 bytes the id is dropped. Pager wraps around
+  and is hidden for a single card; «🏠 Меню» always last.
+- Old buttons: `m:it:<section>:<page>:<n>` opens card `page*6+n`; old `m:cat:<section>:<page>`
+  opens that card number; malformed or unknown `m:` buttons answer «Карточка устарела —
+  откройте меню: /start» instead of doing nothing.
+- Not changed in step 1: home screen and dashboard, «Команда», `/orders` / `/myorders` and
+  the push alerts (still `_format_order`); escalation / payment / review sections show their
+  existing cards (reworked in step 2).
+- Not verified: how the cards look on a real phone in Telegram. The order id is long and
+  contains the client's chat_id (`db.new_order_id`); the short «Заказ 1042» number in the
+  design doc would need a schema change and the owner's yes. Tests: `tests/test_menu_cards.py`.
+
+**Step 2 done 2026-12-15 (offline tests 340/340, not deployed).** Role home screens, one
+admin queue, alerts as cards, cards updated in place, «✖ Отмена».
+- Home (`_menu_home_view`) replaces `_dashboard_lines` / `_nearest_deadlines` /
+  `_deadline_lines`: a few lines (my orders in work, deadline today / tomorrow / passed —
+  revision orders not counted, revisions waiting for my answer) and one button per section
+  with a count. Writer: 🆕 Свободные заказы · 📋 Мои заказы. Admin: 📥 Ждут решения ·
+  📋 Мои заказы · 🗂 Заказы (submenu `m:orders`: 🛠 В работе · 🆕 Свободные заказы ·
+  ⏳ Ждём клиента, each with «◀️ Назад» back to it) · 👥 Команда. ⚙️ Настройки is step 4.
+- «📥 Ждут решения» (`_cat_queue_fetch`, section `queue`): paused chats
+  (`list_active_escalations`) by `escalated_at`, then deliverable and reply reviews together
+  by `delivered_at` / `worker_replied_at`. Each item carries a card id (`e-<persona>-<chat>`,
+  `d-<order>`, `r-<order>`) so «Подробнее» / «Свернуть» find the same card even when an
+  escalation and a review are open on one order. Old sections `esc` / `pay` / `rev` still
+  answer old buttons.
+- **Payments are not in the queue.** A payment review has no "decided" state:
+  `list_pending_payment_reviews` is `payment_claim_notified=0`, and the notifier sets that flag
+  on the first send, so the old «💳 Платежи» section was always empty. Putting payments in the
+  queue (and an «✅ Оплата есть» button) needs a new column such as `payment_checked_at` —
+  a schema change, so it waits for the owner's yes (AGENTS.md rule 6).
+- Alerts reuse the queue cards (`_escalation_card`, `_deliverable_review_card`,
+  `_reply_review_card`, `_payment_review_card` now take writer names and short / full) with
+  a last row «📖 Подробнее» (opens that card in the queue) · «🏠 Меню»; payment alerts get
+  «🏠 Меню» only. Escalation text no longer shows the chat_id or says «пришлите /resume»;
+  the button is «▶️ Включить бота». Decision cards keep the «client added remarks after this
+  reply» and «urgent» warnings even in the short form.
+- After an action (`_stamp_card`) the card stays where it is with «✅ … · @who, сегодня в
+  14:02» added; action buttons are removed, pager / «◀️ Назад» / «🏠 Меню» stay; success
+  shows no popup, errors and "already handled" still do. Used by approve delivery / reply,
+  pause / resume payment, resume escalation, keep off, reset client text.
+- «✖ Отмена» (`m:cancel:<kind>`) under every "write it in the next message" prompt: reject
+  delivery / reply, client text, `/add_writer`, `/remove_writer`. The button names the kind it
+  cancels, so an old button cannot cancel a newer, different question; a second tap answers
+  «Уже нечего отменять.». Typed commands still cancel as before.
+- Not done in step 2: the copies of the same alert at the other admins are not updated
+  (they get "already handled" when they tap); the reject flow does not stamp the original
+  card; `/reassign …` hints in cards stay until step 3; the decline-order card still shows
+  the chat_id; give-up requests are step 5 (schema).
+- Not verified: anything on a real phone or in real Telegram — only offline tests
+  (`tests/test_home_queue.py`, updated expectations in `test_card_buttons.py`,
+  `test_client_delivery_text.py`, `test_menu_cards.py`, `test_revision_flow_gaps.py`).
+
+**Step 3 done 2026-12-15 (offline tests 356/356, not deployed).** «🗂 Заказы» filters and the
+missing admin actions as buttons.
+- Filters (submenu `m:orders`): 🛠 В работе · 🆕 Свободные · ⏳ Ждём клиента · **⚠️ Проблемные**
+  (`_cat_problem_fetch` / `_problem_reasons`: deadline passed and work not handed in; writer no
+  longer in the team; `client_send_failures` ≥ `CLIENT_SEND_ALERT_AFTER`; the reason is shown on
+  the card) · **💸 Выплаты исполнителям** (`_cat_payout_fetch`: `_writer_due` > 0, the same rows as
+  «Касса»). The last one is not in the design: once work is approved the order leaves «В работе»,
+  so without it «Исполнителю оплачено» would have no card to sit on.
+- Order card buttons, admin only, only the ones valid now (`_order_actions`): «👉 Передать»
+  (statuses with work for a writer), «↩️ В свободные» (claimed, `in_progress`, not handed in),
+  «⏸ Пауза бота» / «▶️ Включить бота», «💸 Исполнителю оплачено» (`_writer_due` > 0). Free
+  orders get the same for admins next to «✅ Взять заказ»; writers' cards are unchanged.
+- One handler `_cb_order`, data `o:<action>:<ctx>:<order>[:<person>]`. `ctx` is the list letter
+  plus card number (`a3`, `w0`; `_order_ctx`) so the screen after an action returns to the same
+  card; «-» for a card opened from an alert. If the data would pass 64 bytes the context is
+  dropped, and if it still does the button is not shown (real ids: ≤ 58 bytes).
+- «Передать»: person picker (`_picker_view`: whole team minus the current writer, «🙋 Себе»
+  first, open-order count in brackets) → confirmation → `_apply_reassign`. «В свободные» and
+  «Исполнителю оплачено» (shows the amount) go through a confirmation screen; pause / resume act
+  at once (`_apply_pause_chat`, now shared with `/pause`; `_apply_resume_generic`). «✖ Отмена» goes
+  back to the same card. Money logic is unchanged: «Исполнителю оплачено» sets the same
+  `writer_paid` flag as `/paid_writer` (`_apply_paid_writer`, shared).
+- After an action (`_order_done_view`): if the order is still in that list, the same card with
+  its new buttons and the pager; otherwise a fresh short card with «◀️ К списку» · «🏠 Меню». Both
+  get the «что · кто, когда» stamp.
+- `/reassign` / `/unclaim` hints are gone from cards and alerts: «правки пришли, а исполнитель
+  снят», «не удаётся отправить исполнителю правки», «правки без ответа», and the admins' copy of
+  deadline reminders carry «👉 Передать заказ» (`_hand_over_buttons`); «не удаётся отправить
+  клиенту» carries «📂 Открыть заказ» and no longer shows a chat_id. The reply to
+  `/remove_writer` lists the writer's orders as buttons that open their cards (old `unclaim:`
+  buttons still work).
+- Small change in a typed command: `/pause` on a chat that is already paused now answers «уже на
+  паузе» instead of overwriting the reason and pause time.
+- Typed commands (`/reassign`, `/unclaim`, `/pause`, `/resume`, `/paid_writer`) still work; they
+  are dropped in step 4.
+- Not verified: anything on a real phone or in real Telegram — only offline tests
+  (`tests/test_orders_actions.py`; updated expectations in `test_home_queue.py`,
+  `test_menu_cards.py`, `test_reassign_writer.py`, `test_revision_flow_gaps.py`).
+
+**Step 4 done 2026-12-15 (offline tests 379/379, not deployed).** «👥 Команда», «⚙️ Настройки»,
+typed duplicates dropped, `/help` and a three-command list.
+- «👥 Команда» (`_team_view`, admin only, `m:staff[:<n>[:<telegram_id>]]`): one person per screen —
+  name, admin / writer, orders in work, «🔕» if new-order alerts are off; no telegram_id on screen
+  (an unresolved name shows «Без имени» with the "send /start to the bot" hint). Admins first, then
+  writers, by id. The id in the button keeps the same person open if the list shifted. Buttons:
+  «📂 Заказы (N)» (`t:ord`, the person's orders as buttons that open the order card with
+  Передать / В свободные), «➖ Убрать» (`t:rm` → confirmation → `t:yrm`; then the stamp and the
+  person's leftover orders as buttons, `_removed_writer_orders_view`), «➕ Добавить исполнителя»
+  (`t:add`, the existing `add_writer` typing step with «✖ Отмена»).
+- «➖ Убрать» only for people added through the bot (`db.staff`) and never for yourself; people
+  from `.env` get a note that only the owner can remove them. Adding someone already in the team
+  answers «уже в команде» — before, re-adding a bot-added admin through `/add_writer` silently
+  demoted them to writer (`db.add_staff` upserts the role). A wrong @username keeps the question
+  open with «✖ Отмена».
+- «⚙️ Настройки» (`_settings_view`, both roles, `m:set`, toggle `m:sub:0|1`): new-order alerts
+  on / off, replaces `/subscribe` / `/unsubscribe`. **Behaviour change:** `/start` used to set
+  `subscribed=1` every time, which would silently undo «off»; now it subscribes only when there is
+  no row yet (`db.get_subscribed`, read-only — no schema change).
+- Typed commands that now have a full button equivalent are gone: `/orders`, `/myorders`, `/claim`,
+  `/active`, `/escalations`, `/payments`, `/reviews`, `/subscribe`, `/unsubscribe`, `/list_staff`,
+  `/add_writer`, `/remove_writer`, `/reassign`, `/unclaim`, `/paid_writer`. Typing one answers
+  «Эта команда больше не нужна — всё теперь кнопками в меню» (`_retired_command`) instead of
+  silence. A `remove_writer` question left open from the old version now points to the button
+  instead of removing by typed name. `_resolve_staff` (only used by `/reassign`) and its test are
+  removed; the picker already offers only current team members.
+- Kept as hidden backups (not in the command list or any bot text), because the buttons don't do
+  the same: `/deliver` and `/reply` (file with a command caption), `/pause` / `/resume` (a chat with
+  no order yet), `/pause_payment <id> <comment>` / `/resume_payment` (comment on "payment not
+  found").
+- `/help` (`_help_text`, per role) and the Telegram command list `start` / `menu` / `help`
+  (`_register_bot_commands`, `SetBotCommandsRequest` once at startup; a failure is only logged).
+- Not verified: anything in real Telegram — how the cards look, that `SetBotCommandsRequest`
+  replaces the old command list in the «/» menu, and `get_entity` for a real @username. Only
+  offline tests (`tests/test_team_settings.py`; updated expectations in `test_home_queue.py`,
+  `test_submit_button.py`, `test_reassign_writer.py`).
+
+**Step 5 done 2026-12-15 (offline tests 396/396, not deployed).** «🙅 Отказаться»: a writer asks
+to be taken off an order, an admin decides. Schema change approved by the owner 2026-12-15.
+- **Schema:** two new nullable TEXT columns on `active_orders`, `release_requested_at` and
+  `release_reason` (`db._ORDER_COLUMNS`), added on startup by `_ensure_columns` like the earlier
+  ones; existing orders get NULL and behave as before. Nothing goes to the Google Sheet. New
+  `db.list_release_requests()`. Writes use `db.save_order_state` (only these two fields), not a
+  whole-row rewrite.
+- Writer: «🙅 Отказаться» on their own order card (`_release_button`, in `_my_order_buttons`),
+  only for the `worker` role and only while the order can be handed over (`in_progress`,
+  `revision_requested`, `revision_in_progress` — also after hand-in, while it waits for review).
+  Tap → «Напишите коротко, почему отказываетесь…» with «✖ Отмена» (pending kind
+  `release_reason`; a submit draft in progress is discarded first) → the reason (≤ 1000 chars) is
+  stored, admins get the card, the writer gets «⏳ Запрос на отказ отправлен» and «↩️ Отозвать
+  запрос на отказ» (admins get a one-line «отозван» notice). The order stays with the writer
+  until an admin answers. An admin who took an order themself has no such button — they use
+  «👉 Передать» / «↩️ В свободные» directly.
+- Admin: the request is the last group in «📥 Ждут решения» (card id `rl-<order>`, oldest
+  first), and the same card goes out as an alert with «📖 Подробнее · 🏠 Меню» (`_release_card`):
+  who, reason (one line; full in «Подробнее»), stage («в работе, ещё не сдана» / «работа сдана,
+  ждёт проверки» / «правки у исполнителя» / «ответ на правки ждёт проверки»), when, and the
+  short order card. Buttons: «↩️ В свободные» (only when not handed in and not on revisions, the
+  same rule as `_apply_reassign`), «👉 Передать» (both are the existing `o:fr` / `o:pk` flows with
+  confirmation; new context letter `q` so «Отмена» / «◀️ К списку» return to the queue card), and
+  «✋ Оставить у <writer>» (`rl:keep` → comment as the next message, or «✅ Оставить без
+  комментария» `rl:kp`; pending kind `release_keep`, with «✖ Отмена»).
+- `_apply_reassign` (Передать / В свободные from anywhere, including «🗂 Заказы») clears the
+  request; the old writer then gets «✅ Ваш запрос на отказ принят: заказ … снят с вас» instead of
+  the plain «снят с вас администратором». «Оставить» sends the writer «✋ Админ оставил заказ за
+  вами» + comment + their card with buttons. Old buttons on a request that was withdrawn or
+  already decided answer «Запроса на отказ … уже нет».
+- A request on an order that has left those statuses (sent to the client, completed) is ignored
+  everywhere (`_release_pending`); the fields are simply left as they are.
+- Admin order cards and the writer's own card show «⏳ Запрос на отказ отправлен — ждёт решения
+  админа» (`_status_notes`, `_next_step_lines`); the queue card itself doesn't repeat it.
+- Not done: the other admins' copies of the alert are not edited when one admin decides (they
+  get «запроса уже нет» on tap, as with other alerts).
+- Not verified: anything in real Telegram — only offline tests (`tests/test_release_request.py`,
+  including the migration of a database without the new columns; updated expectation in
+  `test_submit_button.py`).
+
+**Step 6 done 2026-12-15 (offline tests 415/415, not deployed).** «📨 Напомнить клиенту» on
+«⏳ Ждём клиента» cards. This is a message to the client that is not a reply (AGENTS.md rule 5):
+the owner approved it and the schema change on 2026-12-15, with the limits below.
+- **Schema:** three new nullable columns on `active_orders`: `manual_nudge_requested_at` (TEXT),
+  `manual_nudge_by` (INTEGER) and `manual_nudge_at` (TEXT) (`db._ORDER_COLUMNS`), added on startup
+  by `_ensure_columns`; existing orders get NULL. Nothing goes to the Google Sheet. New
+  `db.list_pending_manual_nudges(persona)` and `db.request_manual_nudge(order_id, by)` (atomic: two
+  admins confirming at once queue one reminder).
+- **When the button shows** (`scheduler.manual_nudge_blocker`, used by the card, the confirm tap and
+  the scheduler): the order is in a waiting status (`quoted`, `discount_offered`,
+  `awaiting_prepayment`, `awaiting_final_payment`); the automatic reminder (`check_silence`) went
+  out and the client hasn't written since (`nudged_at` set; it is cleared when the client writes);
+  at least `MANUAL_NUDGE_AFTER_HOURS` = 24 h since it; the chat isn't paused; no manual reminder on
+  this order ever (`manual_nudge_at` is never cleared); none queued; and no manual reminder to the
+  same client on another order in the last 24 h.
+- **Card** (`_cat_stalled_card`, `_nudge_lines`): «🔔 Автонапоминание: отправлено <when>» or «…ещё
+  не отправлялось», «📨 Напомнить вручную можно будет через N ч», «📨 Ручное напоминание
+  отправляется · <admin>», «📨 Напомнено вручную · <admin>, <when>».
+- **Flow:** `o:nd` → confirm screen with the persona's name and the exact text, «✅ Да, напомнить»
+  `o:ynd` → the request is queued, and the card is stamped «📨 Напоминание клиенту поставлено в
+  очередь». The control bot sends nothing to the client itself.
+- **Sending** (`scheduler.check_manual_nudges`, last in `run_loop`): the persona's own scheduler,
+  within a minute. It checks everything again first. If the client wrote, the chat was paused or
+  the order left the waiting statuses, the request is dropped silently and only logged. A busy chat
+  (`agent.chat_is_busy`) waits for the next tick. The text is the automatic reminder's text for
+  the status (`manual_nudge_text`): `NUDGE_TEXT` or `PAYMENT_SILENCE_NUDGE_TEXT`, with «По заказу
+  «…»:» when the client has several open orders. Neither the model nor the admin writes any text.
+  It is recorded in the dialogue (`_record_outbound`, `mark_bot_send`). A send failure keeps the
+  request and counts in `client_send_failures`, so admins get the usual alert after repeated
+  failures.
+- Not done: when a request is dropped, the admin who queued it gets no notice. The card just stops
+  showing «отправляется».
+- Not verified: anything in real Telegram, including that the persona account really sends it. Only
+  offline tests (`tests/test_manual_nudge.py`, including the migration).
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -1480,3 +1835,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #36 implemented 2026-12-01 (offline tests pass, not deployed): several parallel orders per client — needs a migration on a copy of the droplet DB, scripts/model_ab.py --only 15-20 on the real model and a live two-order chat before deploy.
 #36 deployed 2026-12-02 ~01:50 MSK (server tests 297/297, migration moved 1 live order; backup in /root/predeploy-36-20261202-0148). #37 open: real-model gaps in two-order attribution.
 #38 fixed 2026-12-02 (offline tests 304/304, not deployed): «Не напоминать мне» / «…всем админам» on escalation cards.
+#40 open (design agreed 2026-12-15): staff bot redesign — card pager, everything a button; build plan in six steps, design in `docs/staff-bot-redesign.md`. Step 1 (cards and pager) fixed 2026-12-15 (offline tests 324/324, not deployed). Step 2 (home screens, «Ждут решения» queue, in-place card updates, «✖ Отмена») fixed 2026-12-15 (offline tests 340/340, not deployed); payments in the queue need a schema change (owner's yes). Step 3 («🗂 Заказы» filters incl. «⚠️ Проблемные» and «💸 Выплаты исполнителям»; Передать / В свободные / Пауза / Исполнителю оплачено as buttons) fixed 2026-12-15 (offline tests 356/356, not deployed). Step 4 («👥 Команда» with add / remove / orders, «⚙️ Настройки» alerts toggle, typed duplicates dropped, `/help`) fixed 2026-12-15 (offline tests 379/379, not deployed).
