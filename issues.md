@@ -1440,7 +1440,7 @@ current `escalated_at`, so a new escalation wakes everyone) and «🔕 Не на
 (the existing `keep_off_esc`, label «🔒 Оставить выключенным (всем)» on manual cards). If every
 admin mutes themselves, it counts as muted for all. Tests: `tests/test_escalation_reminder_mute.py`.
 
-## 40. Staff bot redesign: one card per screen, everything a button — OPEN (design agreed 2026-12-15; steps 1–3 FIXED 2026-12-15 (offline tests, not deployed))
+## 40. Staff bot redesign: one card per screen, everything a button — OPEN (design agreed 2026-12-15; steps 1–4 FIXED 2026-12-15 (offline tests, not deployed))
 
 **Problem.** The control bot is hard to use (owner, 2026-12-15). Lists are long text
 pages; order cards are a dense block of `Label: value` lines with ISO dates; seven admin
@@ -1606,6 +1606,43 @@ missing admin actions as buttons.
   (`tests/test_orders_actions.py`; updated expectations in `test_home_queue.py`,
   `test_menu_cards.py`, `test_reassign_writer.py`, `test_revision_flow_gaps.py`).
 
+**Step 4 done 2026-12-15 (offline tests 379/379, not deployed).** «👥 Команда», «⚙️ Настройки»,
+typed duplicates dropped, `/help` and a three-command list.
+- «👥 Команда» (`_team_view`, admin only, `m:staff[:<n>[:<telegram_id>]]`): one person per screen —
+  name, admin / writer, orders in work, «🔕» if new-order alerts are off; no telegram_id on screen
+  (an unresolved name shows «Без имени» with the "send /start to the bot" hint). Admins first, then
+  writers, by id. The id in the button keeps the same person open if the list shifted. Buttons:
+  «📂 Заказы (N)» (`t:ord`, the person's orders as buttons that open the order card with
+  Передать / В свободные), «➖ Убрать» (`t:rm` → confirmation → `t:yrm`; then the stamp and the
+  person's leftover orders as buttons, `_removed_writer_orders_view`), «➕ Добавить исполнителя»
+  (`t:add`, the existing `add_writer` typing step with «✖ Отмена»).
+- «➖ Убрать» only for people added through the bot (`db.staff`) and never for yourself; people
+  from `.env` get a note that only the owner can remove them. Adding someone already in the team
+  answers «уже в команде» — before, re-adding a bot-added admin through `/add_writer` silently
+  demoted them to writer (`db.add_staff` upserts the role). A wrong @username keeps the question
+  open with «✖ Отмена».
+- «⚙️ Настройки» (`_settings_view`, both roles, `m:set`, toggle `m:sub:0|1`): new-order alerts
+  on / off, replaces `/subscribe` / `/unsubscribe`. **Behaviour change:** `/start` used to set
+  `subscribed=1` every time, which would silently undo «off»; now it subscribes only when there is
+  no row yet (`db.get_subscribed`, read-only — no schema change).
+- Typed commands that now have a full button equivalent are gone: `/orders`, `/myorders`, `/claim`,
+  `/active`, `/escalations`, `/payments`, `/reviews`, `/subscribe`, `/unsubscribe`, `/list_staff`,
+  `/add_writer`, `/remove_writer`, `/reassign`, `/unclaim`, `/paid_writer`. Typing one answers
+  «Эта команда больше не нужна — всё теперь кнопками в меню» (`_retired_command`) instead of
+  silence. A `remove_writer` question left open from the old version now points to the button
+  instead of removing by typed name. `_resolve_staff` (only used by `/reassign`) and its test are
+  removed; the picker already offers only current team members.
+- Kept as hidden backups (not in the command list or any bot text), because the buttons don't do
+  the same: `/deliver` and `/reply` (file with a command caption), `/pause` / `/resume` (a chat with
+  no order yet), `/pause_payment <id> <comment>` / `/resume_payment` (comment on "payment not
+  found").
+- `/help` (`_help_text`, per role) and the Telegram command list `start` / `menu` / `help`
+  (`_register_bot_commands`, `SetBotCommandsRequest` once at startup; a failure is only logged).
+- Not verified: anything in real Telegram — how the cards look, that `SetBotCommandsRequest`
+  replaces the old command list in the «/» menu, and `get_entity` for a real @username. Only
+  offline tests (`tests/test_team_settings.py`; updated expectations in `test_home_queue.py`,
+  `test_submit_button.py`, `test_reassign_writer.py`).
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -1627,4 +1664,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #36 implemented 2026-12-01 (offline tests pass, not deployed): several parallel orders per client — needs a migration on a copy of the droplet DB, scripts/model_ab.py --only 15-20 on the real model and a live two-order chat before deploy.
 #36 deployed 2026-12-02 ~01:50 MSK (server tests 297/297, migration moved 1 live order; backup in /root/predeploy-36-20261202-0148). #37 open: real-model gaps in two-order attribution.
 #38 fixed 2026-12-02 (offline tests 304/304, not deployed): «Не напоминать мне» / «…всем админам» on escalation cards.
-#40 open (design agreed 2026-12-15): staff bot redesign — card pager, everything a button; build plan in six steps, design in `docs/staff-bot-redesign.md`. Step 1 (cards and pager) fixed 2026-12-15 (offline tests 324/324, not deployed). Step 2 (home screens, «Ждут решения» queue, in-place card updates, «✖ Отмена») fixed 2026-12-15 (offline tests 340/340, not deployed); payments in the queue need a schema change (owner's yes). Step 3 («🗂 Заказы» filters incl. «⚠️ Проблемные» and «💸 Выплаты исполнителям»; Передать / В свободные / Пауза / Исполнителю оплачено as buttons) fixed 2026-12-15 (offline tests 356/356, not deployed).
+#40 open (design agreed 2026-12-15): staff bot redesign — card pager, everything a button; build plan in six steps, design in `docs/staff-bot-redesign.md`. Step 1 (cards and pager) fixed 2026-12-15 (offline tests 324/324, not deployed). Step 2 (home screens, «Ждут решения» queue, in-place card updates, «✖ Отмена») fixed 2026-12-15 (offline tests 340/340, not deployed); payments in the queue need a schema change (owner's yes). Step 3 («🗂 Заказы» filters incl. «⚠️ Проблемные» and «💸 Выплаты исполнителям»; Передать / В свободные / Пауза / Исполнителю оплачено as buttons) fixed 2026-12-15 (offline tests 356/356, not deployed). Step 4 («👥 Команда» with add / remove / orders, «⚙️ Настройки» alerts toggle, typed duplicates dropped, `/help`) fixed 2026-12-15 (offline tests 379/379, not deployed).

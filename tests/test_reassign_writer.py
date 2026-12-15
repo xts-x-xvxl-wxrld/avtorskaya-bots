@@ -169,15 +169,6 @@ class Reassign(ReassignBase):
         self.assertIsNotNone((await control_bot._apply_reassign(client, ORDER, None, ADMIN))[1], "свободен")
         self.assertEqual(self.order()["claimed_by"], None)
 
-    async def test_resolve_staff(self):
-        client = RecordingClient()
-        self.assertEqual(await control_bot._resolve_staff(client, "me", ADMIN), ADMIN)
-        self.assertEqual(await control_bot._resolve_staff(client, str(WRITER), ADMIN), WRITER)
-        self.assertEqual(await control_bot._resolve_staff(client, "@Ex_Writer", ADMIN), REMOVED)
-        self.remove()
-        self.assertIsNone(await control_bot._resolve_staff(client, str(REMOVED), ADMIN), "снятому не передать")
-        self.assertIsNone(await control_bot._resolve_staff(client, "@nobody", ADMIN))
-
 
 if __name__ == "__main__":
     unittest.main()

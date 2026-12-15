@@ -1138,6 +1138,17 @@ def list_subscribers() -> list[int]:
         conn.close()
 
 
+def get_subscribed(telegram_id: int) -> bool | None:
+    """Подписан ли человек на оповещения о новых заказах; None — записи ещё нет
+    (ни разу не нажимал /start и не переключал в «⚙️ Настройки»)."""
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT subscribed FROM subscribers WHERE telegram_id=?", (telegram_id,)).fetchone()
+        return None if row is None else bool(row[0])
+    finally:
+        conn.close()
+
+
 def set_subscribed(telegram_id: int, subscribed: bool) -> None:
     conn = _connect()
     try:
