@@ -11,7 +11,7 @@ from telethon import Button, TelegramClient, events
 
 from . import agent, db, sheets
 from .scheduler import (CLIENT_DELIVERY_TEXT_LIMIT, DEFAULT_COMPLETION_TEXT, DEFAULT_REVISION_REPLY_TEXT,
-                        completion_text)
+                        MANUAL_NUDGE_AFTER_HOURS, completion_text, manual_nudge_blocker, manual_nudge_text)
 from .pricing import writer_payout
 from .tg_limits import send_long_message
 
@@ -2553,7 +2553,35 @@ def _cat_stalled_card(session: dict, role: str, names: dict) -> tuple[str, list 
     minutes = _minutes_since(session.get("last_activity_at"))
     if minutes != float("inf"):
         text += f"\n🤐 Клиент молчит {minutes / 60:.0f} ч"
-    return text, _order_actions(session, session.get("_ctx"))
+    lines = _nudge_lines(session, names)
+    if lines:
+        text += "\n" + "\n".join(lines)
+    ctx = session.get("_ctx")
+    rows = _order_actions(session, ctx)
+    if manual_nudge_blocker(session) is None:
+        rows = [_inline("📨 Напомнить клиенту", _odata("nd", ctx, session["order_id"]))] + rows
+    return text, [row for row in rows if row]
+
+
+def _nudge_lines(session: dict, names: dict | None) -> list[str]:
+    """Строки карточки «Ждём клиента» про напоминания (issues.md #40, шаг 6): ушло ли
+    автонапоминание и когда, и было ли ручное — кем и когда."""
+    lines = []
+    if session.get("nudged_at"):
+        lines.append(f"🔔 Автонапоминание: отправлено {_human_time(session['nudged_at'])}")
+    else:
+        lines.append("🔔 Автонапоминание после последнего сообщения клиента ещё не отправлялось")
+    by = session.get("manual_nudge_by")
+    who = (names or {}).get(by) or f"id {by}"
+    if session.get("manual_nudge_at"):
+        lines.append(f"📨 Напомнено вручную · {who}, {_human_time(session['manual_nudge_at'])}")
+    elif session.get("manual_nudge_requested_at"):
+        lines.append(f"📨 Ручное напоминание отправляется · {who}")
+    elif session.get("nudged_at"):
+        left = MANUAL_NUDGE_AFTER_HOURS - _minutes_since(session["nudged_at"]) / 60
+        if left > 0:
+            lines.append(f"📨 Напомнить вручную можно будет через {max(int(left + 0.999), 1)} ч")
+    return lines
 
 
 def _cat_rev_fetch(sender_id: int) -> list[dict]:
@@ -3009,8 +3037,10 @@ async def _card_names(client: TelegramClient, key: str, index: int, role: str, s
     items = _MENU_CATEGORIES[key]["fetch"](sender_id)
     if not items:
         return {}
-    claimant = _claimant(items[_locate_card(items, index, order_id)])
-    return {claimant: await _display_name(client, claimant)} if claimant else {}
+    item = items[_locate_card(items, index, order_id)]
+    # Кто нажал «📨 Напомнить клиенту» — строка на карточке «Ждём клиента» (шаг 6).
+    ids = [i for i in (_claimant(item), item.get("manual_nudge_by")) if i]
+    return {i: await _display_name(client, i) for i in ids}
 
 
 # Кнопки навигации, которые остаются на карточке после действия: пейджер, «◀️ Назад»,
@@ -3602,6 +3632,33 @@ def run_control_bot() -> None:
             await event.answer()
             text, rows = await _order_done_view(client, order_id, ctx, "💸 Выплата исполнителю отмечена", sender_id)
             await event.edit(text, buttons=rows)
+            return
+
+        if action in ("nd", "ynd"):
+            # «📨 Напомнить клиенту» (issues.md #40, шаг 6): сообщение клиенту не в ответ на
+            # его — поэтому только по правилам manual_nudge_blocker и фиксированным текстом.
+            blocker = manual_nudge_blocker(order)
+            text = manual_nudge_text(order["persona"], order)
+            if blocker or not text:
+                await event.answer((blocker or "Напоминать по этому заказу нечего.")[:200], alert=True)
+                return
+            if action == "nd":
+                await event.answer()
+                persona = PERSONA_LABELS.get(order["persona"], order["persona"])
+                question = (f"📨 Отправить клиенту от имени «{persona}» это напоминание?\n\n«{text}»\n\n"
+                            "Вручную напомнить можно только один раз по заказу. Уйдёт в течение минуты; "
+                            "если клиент за это время напишет сам — не уйдёт.")
+                view_text, rows = _confirm_view(order, ctx, question, "✅ Да, напомнить", _odata("ynd", ctx, order_id),
+                                                await _claimant_names(client, order))
+                await event.edit(view_text, buttons=rows)
+                return
+            if not db.request_manual_nudge(order_id, sender_id):
+                await event.answer("Напоминание уже поставлено в очередь или уже было.", alert=True)
+                return
+            await event.answer()
+            view_text, rows = await _order_done_view(client, order_id, ctx,
+                                                     "📨 Напоминание клиенту поставлено в очередь", sender_id)
+            await event.edit(view_text, buttons=rows)
             return
 
         if action in ("pz", "rs"):

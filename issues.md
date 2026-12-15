@@ -1517,7 +1517,7 @@ current `escalated_at`, so a new escalation wakes everyone) and «🔕 Не на
 (the existing `keep_off_esc`, label «🔒 Оставить выключенным (всем)» on manual cards). If every
 admin mutes themselves, it counts as muted for all. Tests: `tests/test_escalation_reminder_mute.py`.
 
-## 40. Staff bot redesign: one card per screen, everything a button — OPEN (design agreed 2026-12-15; steps 1–5 FIXED 2026-12-15 (offline tests, not deployed))
+## 40. Staff bot redesign: one card per screen, everything a button — OPEN (design agreed 2026-12-15; steps 1–6 FIXED 2026-12-15 (offline tests, not deployed))
 
 **Problem.** The control bot is hard to use (owner, 2026-12-15). Lists are long text
 pages; order cards are a dense block of `Label: value` lines with ISO dates; seven admin
@@ -1759,6 +1759,41 @@ to be taken off an order, an admin decides. Schema change approved by the owner 
 - Not verified: anything in real Telegram — only offline tests (`tests/test_release_request.py`,
   including the migration of a database without the new columns; updated expectation in
   `test_submit_button.py`).
+
+**Step 6 done 2026-12-15 (offline tests 415/415, not deployed).** «📨 Напомнить клиенту» on
+«⏳ Ждём клиента» cards. This is a message to the client that is not a reply (AGENTS.md rule 5):
+the owner approved it and the schema change on 2026-12-15, with the limits below.
+- **Schema:** three new nullable columns on `active_orders`: `manual_nudge_requested_at` (TEXT),
+  `manual_nudge_by` (INTEGER) and `manual_nudge_at` (TEXT) (`db._ORDER_COLUMNS`), added on startup
+  by `_ensure_columns`; existing orders get NULL. Nothing goes to the Google Sheet. New
+  `db.list_pending_manual_nudges(persona)` and `db.request_manual_nudge(order_id, by)` (atomic: two
+  admins confirming at once queue one reminder).
+- **When the button shows** (`scheduler.manual_nudge_blocker`, used by the card, the confirm tap and
+  the scheduler): the order is in a waiting status (`quoted`, `discount_offered`,
+  `awaiting_prepayment`, `awaiting_final_payment`); the automatic reminder (`check_silence`) went
+  out and the client hasn't written since (`nudged_at` set; it is cleared when the client writes);
+  at least `MANUAL_NUDGE_AFTER_HOURS` = 24 h since it; the chat isn't paused; no manual reminder on
+  this order ever (`manual_nudge_at` is never cleared); none queued; and no manual reminder to the
+  same client on another order in the last 24 h.
+- **Card** (`_cat_stalled_card`, `_nudge_lines`): «🔔 Автонапоминание: отправлено <when>» or «…ещё
+  не отправлялось», «📨 Напомнить вручную можно будет через N ч», «📨 Ручное напоминание
+  отправляется · <admin>», «📨 Напомнено вручную · <admin>, <when>».
+- **Flow:** `o:nd` → confirm screen with the persona's name and the exact text, «✅ Да, напомнить»
+  `o:ynd` → the request is queued, and the card is stamped «📨 Напоминание клиенту поставлено в
+  очередь». The control bot sends nothing to the client itself.
+- **Sending** (`scheduler.check_manual_nudges`, last in `run_loop`): the persona's own scheduler,
+  within a minute. It checks everything again first. If the client wrote, the chat was paused or
+  the order left the waiting statuses, the request is dropped silently and only logged. A busy chat
+  (`agent.chat_is_busy`) waits for the next tick. The text is the automatic reminder's text for
+  the status (`manual_nudge_text`): `NUDGE_TEXT` or `PAYMENT_SILENCE_NUDGE_TEXT`, with «По заказу
+  «…»:» when the client has several open orders. Neither the model nor the admin writes any text.
+  It is recorded in the dialogue (`_record_outbound`, `mark_bot_send`). A send failure keeps the
+  request and counts in `client_send_failures`, so admins get the usual alert after repeated
+  failures.
+- Not done: when a request is dropped, the admin who queued it gets no notice. The card just stops
+  showing «отправляется».
+- Not verified: anything in real Telegram, including that the persona account really sends it. Only
+  offline tests (`tests/test_manual_nudge.py`, including the migration).
 
 ---
 
