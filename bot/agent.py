@@ -1100,7 +1100,9 @@ def _static_system_prompt() -> str:
   бесплатно, или что оригинальность зафиксирована для исполнителя). Список assumed — это
   предположения, которые сделал расчёт из-за недостатка данных (например, стандартный
   объём вместо названного клиентом) — при возможности уточни у клиента, чтобы цена не
-  требовала пересчёта позже.
+  требовала пересчёта позже. Если calculate_price вернула volume_note (объём подставлен
+  стандартный), вместе с ценой обязательно скажи, из расчёта скольких страниц она посчитана,
+  и спроси, совпадает ли это с методичкой.
 - Никогда не пиши клиенту фразы вроде «сейчас посчитаю», «секунду, вычислю», «дайте
   минуту» и т.п. вместо вызова инструмента или перед ним. Как только у тебя есть всё
   нужное для calculate_price/update_order/save_order — вызывай инструмент немедленно,
@@ -1271,11 +1273,46 @@ def _price_kwargs(collected: dict) -> dict:
     }
 
 
+_ASSUMED_PAGES_RE = re.compile(r"объём не указан.*\((\d+) стр\.\)")
+
+
+def _assumed_pages(price_result: dict) -> int | None:
+    """Стандартный объём (страниц), который calculate_price подставил, потому что клиент его
+    не назвал: «объём не указан — принят стандартный объём Диплом/ВКР (65 стр.)» из
+    bot/pricing.py. None, если объём известен или для этого вида работ не подставлялся
+    (issues.md #33)."""
+    for note in price_result.get("assumed") or []:
+        m = _ASSUMED_PAGES_RE.search(str(note))
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _mentions_pages(text: str, pages: int) -> bool:
+    """Назван ли в ответе этот объём: «из расчёта 65 страниц», «65 стр.», «на 65 листов»."""
+    return bool(re.search(rf"(?<!\d){pages}\s*(?:стр|лист)", text, re.IGNORECASE))
+
+
+def _volume_note_reply(pages: int) -> str:
+    """Фраза, которую код дописывает к цене, если модель и после подсказки не назвала объём."""
+    return f"Стоимость указана из расчёта {pages} страниц. Если по методичке объём другой, напишите — пересчитаю."
+
+
 def _tool_calculate_price(collected: dict, args: dict) -> dict:
     result = calculate_price(discount_type=args.get("discount_type", "none"), **_price_kwargs(collected))
     if result.get("technical"):
         result = {**result, "next_step": "Тема техническая: такие работы не принимаются. Цену не называй, "
                                          "save_order не вызывай — вызови decline_order."}
+    pages = _assumed_pages(result)
+    if pages and result.get("price") is not None:
+        # Клиент объём не называл, а цена посчитана по стандартному. Если по методичке страниц
+        # больше, цену пришлось бы менять после того, как клиент её принял (issues.md #33).
+        result = {**result, "volume_note": (
+            f"Объём клиент не называл — цена посчитана из расчёта {pages} страниц. Называя цену, "
+            f"обязательно скажи это («из расчёта {pages} страниц») и спроси, совпадает ли объём с "
+            "требованиями методички. Если клиент назовёт другой объём — зафиксируй page_count через "
+            "update_order и вызови calculate_price ещё раз."
+        )}
     return result
 
 
@@ -2011,11 +2048,39 @@ async def _extract_text_and_file(persona_key: str, chat_id: int, event: NewMessa
     return text, file_path
 
 
+# Служебный аккаунт Telegram: уведомления о входе, коды подтверждения (issues.md #31).
+TELEGRAM_SERVICE_USER_ID = 777000
+
+
+async def _is_non_client_sender(event: NewMessage.Event) -> bool:
+    """True для служебных уведомлений Telegram и для ботов — им персона не отвечает,
+    и их текст (в том числе коды входа) не должен уходить в модель (issues.md #31).
+    Если отправителя определить не удалось, считаем его клиентом: лучше лишний ответ,
+    чем молча потерянное сообщение живого клиента."""
+    if event.chat_id == TELEGRAM_SERVICE_USER_ID:
+        return True
+    try:
+        sender = await event.get_sender()
+    except Exception:
+        logger.warning("could not resolve sender for chat=%s, treating as a client", event.chat_id)
+        return False
+    if sender is None:
+        return False
+    if getattr(sender, "id", None) == TELEGRAM_SERVICE_USER_ID:
+        return True
+    return bool(getattr(sender, "bot", False))
+
+
 async def handle_message(persona_key: str, persona_name: str, event: NewMessage.Event) -> None:
     """Буферизует сообщение и откладывает обработку на DEBOUNCE_SECONDS —
     если клиент пришлёт что-то ещё за это время, оно склеится в один запрос
     к модели вместо нескольких отдельных ответов подряд. Если сообщений
     накопилось MAX_BATCH_MESSAGES — не ждём полную паузу, обрабатываем сразу."""
+    if await _is_non_client_sender(event):
+        # Текст не логируем: здесь бывают коды входа.
+        logger.info("persona=%s: ignored a message from a service account or bot (chat=%s)",
+                    persona_key, event.chat_id)
+        return
     key = (persona_key, event.chat_id)
 
     text, file_path = await _extract_text_and_file(persona_key, event.chat_id, event)
@@ -2395,6 +2460,8 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     nudge_sent = False
     payment_nudge_sent = False
     price_guard_sent = False
+    volume_nudge_sent = False
+    assumed_volume = None   # (страниц, цена) из последнего calculate_price этого хода, если объём подставлен
     force_tool_choice = False
     tools_called: set[str] = set()      # какие инструменты уже выполнены в этом ходу (для проверок в конце)
     turn_started_status = session["status"]  # стадия на входе: инструменты внутри хода её меняют
@@ -2418,7 +2485,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         usage_meta = {
             "persona": persona_key, "chat_id": chat_id, "turn": turn_id, "iteration": iteration,
             "status": session["status"], "tool_choice": tool_choice,
-            "nudge": nudge_sent or payment_nudge_sent or price_guard_sent,
+            "nudge": nudge_sent or payment_nudge_sent or price_guard_sent or volume_nudge_sent,
             "history_msgs": len(working_messages) - 1,
         }
         try:
@@ -2459,6 +2526,9 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
                     _run_tool, tc.function.name, args, persona_name, persona_key, chat_id, username, session,
                 )
                 tools_called.add(tc.function.name)
+                if tc.function.name == "calculate_price" and isinstance(result, dict):
+                    pages = _assumed_pages(result)
+                    assumed_volume = (pages, result["price"]) if pages and result.get("price") is not None else None
                 logger.info(
                     "tool_call persona=%s chat=%s tool_choice=%r name=%s args=%s result=%s",
                     persona_key, chat_id, tool_choice, tc.function.name, args, result,
@@ -2585,6 +2655,39 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
                     _auto_escalate_on_invented_price, persona_name, chat_id, username, session, text, user_text, invented,
                 )
             text = _SAFE_HANDOFF_REPLY
+
+        # Цена названа, а объём, из которого она посчитана, — нет (клиент его не называл,
+        # calculate_price подставил стандартный). Клиент принял бы цену, не зная, что она
+        # для 65 страниц, а методичка может требовать 80 (issues.md #33). Один повтор с
+        # подсказкой; если модель опять не назвала объём — дописываем фразу кодом.
+        if assumed_volume and assumed_volume[1] in _rub_amounts(text) \
+                and not _mentions_pages(text, assumed_volume[0]):
+            pages = assumed_volume[0]
+            if not volume_nudge_sent:
+                volume_nudge_sent = True
+                usage.record_event("volume_nudge", usage_meta, pages=pages, snippet=text[:200])
+                logger.warning(
+                    "volume_nudge persona=%s chat=%s — цена названа без подставленного объёма (%s стр.): %r",
+                    persona_key, chat_id, pages, text[:200],
+                )
+                working_messages.append({"role": "assistant", "content": text})
+                working_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Ты назвала цену, но не сказала, что она посчитана из расчёта {pages} страниц: "
+                            "клиент объём не называл. Перепиши ответ клиенту: та же цена, плюс «из расчёта "
+                            f"{pages} страниц» и вопрос, совпадает ли объём с требованиями методички."
+                        ),
+                    }
+                )
+                continue
+            usage.record_event("volume_note_appended", usage_meta, pages=pages, snippet=text[:200])
+            logger.warning(
+                "volume_note_appended persona=%s chat=%s — объём не назван и после повтора, дописываю: %r",
+                persona_key, chat_id, text[:200],
+            )
+            text = f"{text.rstrip()}\n\n{_volume_note_reply(pages)}"
 
         # Ответ обещает «передать»/«разобраться и вернуться», а escalate_to_admin не вызван
         # (в этом ходу и раньше: после вызова чат уже на паузе) — эскалируем кодом, см.

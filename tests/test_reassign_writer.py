@@ -51,7 +51,9 @@ class RemovedWriterGetsNothing(ReassignBase):
         self.assertFalse([f for f in client.files if f[0] == REMOVED], "файлы клиента не уходят снятому")
         alerts = self.to(client, ADMIN)
         self.assertEqual(len(alerts), 1, "алерт один раз, не на каждом тике")
-        self.assertIn(f"/reassign {ORDER}", alerts[0])
+        self.assertNotIn("/reassign", alerts[0])
+        admin_buttons = [b for to, b in client.buttons if to == ADMIN][0]
+        self.assertIn(f"o:pk:-:{ORDER}".encode(), _button_data(admin_buttons), "кнопка «👉 Передать заказ»")
         order = self.order()
         self.assertEqual(order["status"], "revision_requested")
         self.assertFalse(order["correction_notified"], "правки ждут нового исполнителя")
@@ -88,10 +90,12 @@ class RemoveWriterListsOrders(ReassignBase):
         db.save_session("irina", 3, messages=[], collected={}, greeted=True, done=False,
                         order_id="irina-3-c", status="completed", claimed_by=REMOVED)
         text, buttons = control_bot._removed_writer_orders_view(REMOVED)
-        self.assertIn(ORDER, text)
-        self.assertIn("irina-2-b", text)
-        self.assertNotIn("irina-3-c", text)
-        self.assertEqual(_button_data(buttons), [f"unclaim:{ORDER}".encode()], "правки в свободные не вернуть")
+        self.assertIn("(В работе)", text)
+        self.assertIn("Реферат (Правки в работе)", text)
+        self.assertNotIn("/reassign", text)
+        # По кнопке на каждый открытый заказ — она открывает карточку с «Передать» / «В свободные».
+        self.assertEqual(_button_data(buttons), [f"o:cd:-:{ORDER}".encode(), b"o:cd:-:irina-2-b"],
+                         "завершённый заказ не предлагается")
 
     def test_no_open_orders(self):
         text, buttons = control_bot._removed_writer_orders_view(REMOVED)
@@ -164,15 +168,6 @@ class Reassign(ReassignBase):
         self.seed(claimed_by=None)
         self.assertIsNotNone((await control_bot._apply_reassign(client, ORDER, None, ADMIN))[1], "свободен")
         self.assertEqual(self.order()["claimed_by"], None)
-
-    async def test_resolve_staff(self):
-        client = RecordingClient()
-        self.assertEqual(await control_bot._resolve_staff(client, "me", ADMIN), ADMIN)
-        self.assertEqual(await control_bot._resolve_staff(client, str(WRITER), ADMIN), WRITER)
-        self.assertEqual(await control_bot._resolve_staff(client, "@Ex_Writer", ADMIN), REMOVED)
-        self.remove()
-        self.assertIsNone(await control_bot._resolve_staff(client, str(REMOVED), ADMIN), "снятому не передать")
-        self.assertIsNone(await control_bot._resolve_staff(client, "@nobody", ADMIN))
 
 
 if __name__ == "__main__":
