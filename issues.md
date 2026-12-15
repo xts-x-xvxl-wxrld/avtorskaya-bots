@@ -1517,7 +1517,7 @@ current `escalated_at`, so a new escalation wakes everyone) and «🔕 Не на
 (the existing `keep_off_esc`, label «🔒 Оставить выключенным (всем)» on manual cards). If every
 admin mutes themselves, it counts as muted for all. Tests: `tests/test_escalation_reminder_mute.py`.
 
-## 40. Staff bot redesign: one card per screen, everything a button — OPEN (design agreed 2026-12-15)
+## 40. Staff bot redesign: one card per screen, everything a button — OPEN (design agreed 2026-12-15; step 1 FIXED 2026-12-15 (offline tests, not deployed))
 
 **Problem.** The control bot is hard to use (owner, 2026-12-15). Lists are long text
 pages; order cards are a dense block of `Label: value` lines with ISO dates; seven admin
@@ -1580,6 +1580,29 @@ messages clients. Old cards already sitting in team chats after a deploy must st
 or answer «Карточка устарела — откройте меню» instead of failing silently. `README.md`
 (control bot section) is updated in each step that changes what the team sees.
 
+**Step 1 done 2026-12-15 (offline tests 324/324, not deployed).** Every `/start` menu section
+is now a pager over one card (`_card_view` in `bot/control_bot.py`), replacing the list of
+6 buttons per page and the separate drill-in (`_render_category_page`, `_render_item`).
+- Short card (`_short_card`): type and volume, status («🆓 Свободен» if nobody took it),
+  human deadline, topic on one line, next step; writer also sees originality and the
+  client's file count; admin also sees client · persona, price · paid, and the writer
+  (resolved to @username in the handler, `_card_names`). Empty fields are not shown.
+- Full card (`_full_card`) behind «📖 Подробнее»: order id (typed commands still need it),
+  topic / requirements / wishes in blocks, taken-at time, referral, money (admin), status
+  notes (`_status_notes`, now shared with `_format_order`). Clipped to 4000 characters.
+- «Подробнее» / «Свернуть» carry the order id, so the same order opens even if the list
+  shifted meanwhile; if the data would pass 64 bytes the id is dropped. Pager wraps around
+  and is hidden for a single card; «🏠 Меню» always last.
+- Old buttons: `m:it:<section>:<page>:<n>` opens card `page*6+n`; old `m:cat:<section>:<page>`
+  opens that card number; malformed or unknown `m:` buttons answer «Карточка устарела —
+  откройте меню: /start» instead of doing nothing.
+- Not changed in step 1: home screen and dashboard, «Команда», `/orders` / `/myorders` and
+  the push alerts (still `_format_order`); escalation / payment / review sections show their
+  existing cards (reworked in step 2).
+- Not verified: how the cards look on a real phone in Telegram. The order id is long and
+  contains the client's chat_id (`db.new_order_id`); the short «Заказ 1042» number in the
+  design doc would need a schema change and the owner's yes. Tests: `tests/test_menu_cards.py`.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -1601,4 +1624,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #36 implemented 2026-12-01 (offline tests pass, not deployed): several parallel orders per client — needs a migration on a copy of the droplet DB, scripts/model_ab.py --only 15-20 on the real model and a live two-order chat before deploy.
 #36 deployed 2026-12-02 ~01:50 MSK (server tests 297/297, migration moved 1 live order; backup in /root/predeploy-36-20261202-0148). #37 open: real-model gaps in two-order attribution.
 #38 fixed 2026-12-02 (offline tests 304/304, not deployed): «Не напоминать мне» / «…всем админам» on escalation cards.
-#40 open (design agreed 2026-12-15): staff bot redesign — card pager, everything a button; build plan in six steps, design in `docs/staff-bot-redesign.md`.
+#40 open (design agreed 2026-12-15): staff bot redesign — card pager, everything a button; build plan in six steps, design in `docs/staff-bot-redesign.md`. Step 1 (cards and pager) fixed 2026-12-15 (offline tests 324/324, not deployed).
