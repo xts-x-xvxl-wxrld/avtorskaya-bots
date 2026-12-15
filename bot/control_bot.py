@@ -213,8 +213,8 @@ def _format_order(session: dict, role: str) -> str:
         lines.append("")
         if session.get("price") is not None:
             lines.append(f"💰 Цена: {session['price']} ₽")
-        if session.get("prepaid_amount") is not None:
-            lines.append(f"💵 Уже оплачено: {session['prepaid_amount']} ₽")
+        if _paid_amount(session) is not None:
+            lines.append(f"💵 Уже оплачено: {_paid_amount(session)} ₽")
         lines.extend(price_checks)
 
     lines.append("")
@@ -1930,8 +1930,11 @@ async def _notify_payment_reviews(client: TelegramClient) -> None:
     for session in db.list_pending_payment_reviews():
         text, buttons, files = _payment_review_card(session, await _claimant_names(client, session))
         # Оплаты нет в очереди «Ждут решения» (у проверки оплаты нет состояния «решено» —
-        # см. issues.md #40), поэтому здесь только «🏠 Меню», без «📖 Подробнее».
-        buttons = buttons + [_alert_nav_row(None)]
+        # см. issues.md #40), поэтому здесь только «🏠 Меню», без «📖 Подробнее». И это
+        # «Меню» открывает главную НОВЫМ сообщением: после уведомления проверка пропадает
+        # из списков меню, и эта карточка — единственное место с «⏸ Оплаты нет»; заменить
+        # её меню значит потерять кнопку (issues.md #41).
+        buttons = buttons + [[Button.inline("🏠 Меню", "m:homenew")]]
         delivered = 0
         for admin_id in _admin_ids():
             try:
@@ -2408,8 +2411,19 @@ def _client_label(session: dict) -> str:
     return f"{client} · {persona}"
 
 
+FULLY_PAID_STATUSES = ("awaiting_final_release", "completed")
+
+
+def _paid_amount(session: dict):
+    """Сколько клиент (по его словам) уже заплатил. prepaid_amount — только предоплата:
+    после доплаты (awaiting_final_release / completed) оплачена вся цена, а не она одна."""
+    if session.get("status") in FULLY_PAID_STATUSES and session.get("price") is not None:
+        return session["price"]
+    return session.get("prepaid_amount")
+
+
 def _money_line(session: dict) -> str | None:
-    price, paid = session.get("price"), session.get("prepaid_amount")
+    price, paid = session.get("price"), _paid_amount(session)
     if price is None and paid is None:
         return None
     parts = []
@@ -2525,8 +2539,8 @@ def _full_card(session: dict, role: str, names: dict | None = None) -> str:
         money = []
         if session.get("price") is not None:
             money.append(f"💰 Цена: {session['price']} ₽")
-        if session.get("prepaid_amount") is not None:
-            money.append(f"💵 Уже оплачено: {session['prepaid_amount']} ₽")
+        if _paid_amount(session) is not None:
+            money.append(f"💵 Уже оплачено: {_paid_amount(session)} ₽")
         if money:
             lines += ["", *money]
 
@@ -3363,6 +3377,14 @@ def run_control_bot() -> None:
             await event.answer()
             text, buttons = _menu_home_view(role, event.sender_id)
             await event.edit(text, buttons=buttons)
+            return
+
+        if action == "homenew":
+            # Главная новым сообщением — карточка, с которой нажали, остаётся как была
+            # (уведомление о проверке оплаты, issues.md #41).
+            await event.answer()
+            text, buttons = _menu_home_view(role, event.sender_id)
+            await event.respond(text, buttons=buttons)
             return
 
         if action == "orders":

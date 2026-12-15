@@ -136,7 +136,7 @@ class CardsWithFiles(CardButtonsBase):
         with mock.patch.object(db, "list_pending_payment_reviews", return_value=[order]):
             await control_bot._notify_payment_reviews(client)
         self.assert_card(client, ADMIN, [
-            f"pause_payment:{ORDER}".encode(), f"m:proof:{ORDER}".encode(), b"m:home",
+            f"pause_payment:{ORDER}".encode(), f"m:proof:{ORDER}".encode(), b"m:homenew",
         ], proof)
 
     async def test_card_still_sent_when_files_fail(self):
