@@ -1216,7 +1216,7 @@ what's usually required at their kind of university and ask them to check with t
 supervisor or methodics; propose a value only as a question and wait for a yes. Add a
 `model_ab.py` scenario where the client never confirms.
 
-## 33. Volume is never asked; the price silently assumes the standard page count — OPEN
+## 33. Volume is never asked; the price silently assumes the standard page count — FIXED 2026-12-15 (offline tests, not deployed)
 
 `calculate_price` returned `assumed: ['объём не указан — принят стандартный объём
 Диплом/ВКР (65 стр.)']` and the methodics comment «сверьте их требования … с расчётом
@@ -1227,6 +1227,26 @@ after the client accepted it.
 **Fix:** either ask the volume as part of collecting (when the methodics don't state it), or
 when `assumed` is non-empty, have the quote say what it assumes («из расчёта 65 страниц»).
 Consider surfacing `assumed` / `comments` on the admin new-order card.
+
+**Done (second option: the quote says what it assumes).** Asking the volume up front for
+every diploma/course work would add a question to most chats; the standard volume is still
+the default, but the client now sees it next to the price. All in `bot/agent.py`; pricing
+(`config/pricing.json`, `bot/pricing.py`) is unchanged.
+- `_assumed_pages` reads the standard page count from `calculate_price`'s `assumed` list
+  («… (65 стр.)»). When it is there, the `calculate_price` tool result gets a `volume_note`
+  telling the model to quote «из расчёта N страниц» and ask whether it matches the methodics;
+  if the client names another volume — `update_order` with `page_count`, then
+  `calculate_price` again. The prompt's `assumed` rule says the same.
+- Code check in `_process_message`: if this turn's `calculate_price` assumed the volume and
+  the reply names that price but not «N стр/страниц/листов», one retry with a hint
+  (`volume_nudge` event). If the retry still leaves it out, code appends
+  «Стоимость указана из расчёта N страниц. Если по методичке объём другой, напишите —
+  пересчитаю.» (`volume_note_appended` event). A reply that asks the volume instead of
+  quoting is left alone.
+- Limits: only checks the turn in which `calculate_price` ran (a price repeated in a later
+  turn isn't checked); the admin new-order card still doesn't show `assumed`.
+- Tests: `tests/test_assumed_volume_quote.py`; `tests/test_price_guard.py`'s normal-quote
+  reply now names the volume. Real-model behaviour not tested (no `model_ab.py` run).
 
 ## 34. Every client file is filed as `methodics`, including unrelated ones — OPEN
 
