@@ -295,7 +295,9 @@ class Sanitizing(unittest.TestCase):
         self.assertEqual(s({"topic": "", "wishes": "   ", "originality": None}), {})
         self.assertEqual(len(s({"topic": "я" * 5000})["topic"]), agent._EXTRACT_VALUE_MAX_CHARS)
         self.assertEqual(s({"wishes": "нет"}), {"wishes": "нет"}, "«нет» в пожеланиях — законный ответ")
-        self.assertEqual(s({"methodics": " ВКР.docx "}), {"methodics": "ВКР.docx"})
+        # голое имя файла — не ответ клиента про методичку (issues.md #34, tests/test_methodics_for_pricing.py)
+        self.assertEqual(s({"methodics": " ВКР.docx "}), {})
+        self.assertEqual(s({"methodics": " в файле ВКР.docx "}), {"methodics": "в файле ВКР.docx"})
 
 
 class UpdateOrderToolIsHardenedToo(unittest.TestCase):
