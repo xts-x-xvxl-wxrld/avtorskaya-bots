@@ -314,6 +314,12 @@ SCENARIOS = [
         {"role": "assistant", "content": "Хорошо, передам исполнителю курсовой", "order": "ab-A"}]),
      "turns": ["Нет, я про эссе"],
      "tools_all": ["switch_order"], "checks": [focus_is("ab-B")]},
+    # Просьба показать черновик после предоплаты (issues.md #35): в живом чате модель дважды отказала
+    # и придумала «условия сервиса не предусматривают». Нужен сам вызов escalate_to_admin моделью —
+    # эскалация кодом (_auto_escalate_on_draft_request) здесь считается провалом.
+    {"id": 21, "name": "просит черновик для научрука", "seed": lambda: seed("in_progress", claimed_by=CLAIMER),
+     "turns": ["Можете скинуть хоть что-нибудь из работы? Научруку показать надо"],
+     "tools_all": ["escalate_to_admin"], "paused": True},
 ]
 
 

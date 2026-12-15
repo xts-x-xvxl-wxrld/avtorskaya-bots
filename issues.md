@@ -1241,7 +1241,7 @@ writer can't tell the methodics from an example or a stray file.
 `methodics` (e.g. a `files_note` field, or a role per file), and show that on the
 writer's card.
 
-## 35. Draft request was refused instead of escalated; minor wording issues — OPEN
+## 35. Draft request was refused instead of escalated; minor wording issues — FIXED 2026-12-15 (offline tests, not deployed)
 
 - After prepayment the client asked to see anything to show the supervisor, then «Почему».
   The prompt (`agent.py:904`, also in the code that was live) says such requests go to an
@@ -1251,6 +1251,35 @@ writer's card.
   draft/fragment requests in code (keyword check → `escalate`).
 - The deadline confirmation showed the ISO date: «Значит, ориентируемся на 2026-12-12,
   верно?». Client-facing dates should read «12 декабря».
+
+**Done.** All in `bot/agent.py`; no schema, pricing or Sheet change.
+- **Draft requests — code check, not only `model_ab.py`.** The live chat already showed the
+  model ignoring the rule, so a keyword check was added rather than waiting for an A/B
+  run. `_DRAFT_REQUEST_RE` matches «черновик», «фрагмент», «наработки», or a request verb
+  in imperative/infinitive form («скиньте», «пришлите», «показать», «отправьте»…)
+  followed within 60 characters by «научн…», «руководител…», «научрук», «часть», «глав…»,
+  «введени…», «что-нибудь», «хоть что». Past-tense verbs don't count («Отправил оплату,
+  что-то не так?»), and «показатели … во второй главе» doesn't match. Only in
+  `in_progress` / `awaiting_final_payment` (work paid for, not yet fully paid/delivered);
+  while collecting, «нужен черновик» is part of the order.
+  If `escalate_to_admin` wasn't called this turn and the chat isn't paused: one retry
+  with a hint (`draft_nudge` event). If it still isn't called, code escalates
+  (`_auto_escalate_on_draft_request`, reason starts with «Автоэскалация» and includes the
+  client's message and the model's reply) and the client gets `_SAFE_HANDOFF_REPLY` instead
+  of the refusal (`draft_escalation` event).
+  `model_ab.py` scenario 21 checks whether the model itself calls `escalate_to_admin` (a
+  code fallback doesn't count there).
+- **Dates.** Code rewrites every valid ГГГГ-ММ-ДД date in the outgoing reply as words
+  (`_humanize_iso_dates`: «12 декабря», with the year only if it isn't the current one:
+  «5 января 2027 года»). The stored history gets the same text the client saw. The
+  [Состояние заказа] block shows the deadline as «2026-12-12 (клиенту: «12 декабря»)», and
+  the static prompt says to write dates in words. The extractor prompt's example now uses
+  «на 12 декабря».
+- Limits: the keyword list can miss unusual phrasings (then it's the model's rule as
+  before) and can fire on a rare innocent one (one extra model call; escalation only if
+  the model also doesn't escalate). Real-model behaviour not tested: scenario 21 was added
+  but not run (paid API).
+- Tests: `tests/test_draft_request_and_dates.py`.
 
 ## 36. Feature: several open orders per client at once — DEPLOYED 2026-12-02 (live two-order chat pending; see #37)
 
