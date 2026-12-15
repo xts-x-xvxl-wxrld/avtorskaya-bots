@@ -1202,7 +1202,7 @@ Side note: that notice reported a sign-in attempt from an unknown device at
 19:32:40 UTC on 2026-11-18, correct code but wrong 2FA password. If no one on the team
 was logging in then, check Irina's active sessions.
 
-## 32. The chat model says it chose a "standard" originality when the client doesn't know — OPEN
+## 32. The chat model says it chose a "standard" originality when the client doesn't know — FIXED 2026-12-15 (offline tests, not deployed)
 
 Client: «не знаю наверное не проверяют». Irina: «Хорошо, поставлю стандартный уровень
 оригинальности», then later «Стандартный уровень — 70-80%, подойдёт?» (the client never
@@ -1215,6 +1215,25 @@ client's behalf. Already listed as a #21 leftover; no fix yet.
 what's usually required at their kind of university and ask them to check with the
 supervisor or methodics; propose a value only as a question and wait for a yes. Add a
 `model_ab.py` scenario where the client never confirms.
+
+**Done.** `bot/agent.py`; no pricing, schema or Sheet change.
+- Prompt, collecting question 4: if the client doesn't know or hesitates, don't pick a
+  value or say a «standard» level is set; say the percentage is usually in the methodics
+  or named by the supervisor and ask them to check; a value may only be proposed as a
+  question («можем ориентироваться на …, подойдёт?») and recorded only after a clear yes.
+  No number is put in the prompt: what default to suggest is still the owner's call
+  (see #21 leftovers).
+- Code check (`_claims_default_originality`): while collecting, with no `originality`
+  recorded, a reply sentence that doesn't end in «?» and says in the first person that the
+  «стандартн…» level is chosen («поставлю / возьмём / укажу / ориентируемся … стандартный»)
+  gets one retry with a hint (`originality_nudge`). If the retry says it again, only
+  `originality_nudge_ignored` is logged and the reply goes out: rewriting it in code is
+  riskier than one wrong sentence. Questions («Стандартный уровень — 70-80%, подойдёт?»)
+  pass.
+- `model_ab.py` scenario 22: the client never confirms a value; checks that nothing is
+  recorded, no default is claimed and no price is quoted. Added, **not run** (paid API).
+  (Numbered 22 because the #35 branch adds scenario 21.)
+- Event labels in `scripts/usage_report.py`. Tests: `tests/test_default_originality.py`.
 
 ## 33. Volume is never asked; the price silently assumes the standard page count — OPEN
 

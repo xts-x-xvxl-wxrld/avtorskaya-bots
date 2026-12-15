@@ -103,6 +103,25 @@ _PAYMENT_SENT_RE = re.compile(
 )
 _AWAITING_PAYMENT_STATUSES = ("awaiting_prepayment", "awaiting_final_payment")
 
+# 4) Клиент не знает, какая нужна оригинальность, а модель сообщает, что выбрала её сама: «Хорошо,
+#    поставлю стандартный уровень оригинальности» (issues.md #32). Экстрактор такое значение не
+#    запишет (#21), но клиенту уже пообещано решение за него. Ловим только утверждение от первого
+#    лица про «стандартный» уровень — предложение вопросом («…70-80%, подойдёт?») разрешено.
+_DEFAULT_ORIGINALITY_CLAIM_RE = re.compile(
+    r"\b(?:поставлю|поставим|поставила|поставил|ставлю|ставим|выберу|выберем|выбрала|выбрал|возьму|"
+    r"возьмём|возьмем|взяла|взял|укажу|укажем|указала|указал|зафиксирую|зафиксируем|зафиксировала|"
+    r"зафиксировал|ориентируемся|ориентируюсь)\b[^.!?\n]{0,40}?стандартн",
+    re.IGNORECASE,
+)
+
+
+def _claims_default_originality(text: str) -> bool:
+    """Есть ли в ответе утверждение (не вопрос), что оригинальность выбрана «стандартная»."""
+    for sentence in re.split(r"(?<=[.!?\n])", text):
+        if _DEFAULT_ORIGINALITY_CLAIM_RE.search(sentence) and not sentence.rstrip().endswith("?"):
+            return True
+    return False
+
 # 3) Сумма в ₽ в ответе клиенту, которой нет ни в заказе, ни в ответах инструментов, ни в
 #    словах клиента — выдуманная цена. Найдено при разборе reasoning_content: когда модель
 #    вообще не рассуждает (1 токен, бывает и на max), она вместо offer_decline_discount
@@ -1023,7 +1042,12 @@ def _static_system_prompt() -> str:
    просто нормализуй её в тот же формат, уточнять не обязательно. Если формулировка
    слишком расплывчатая, чтобы вычислить дату ('побыстрее', 'как можно скорее', 'не
    горит') — не придумывай дату сама, прямо спроси, к какому числу нужна работа.
-4. Требуемая оригинальность работы.
+4. Требуемая оригинальность работы. Если клиент не знает или сомневается («не знаю»,
+   «наверное не проверяют») — не выбирай значение за него и не говори, что ставишь
+   «стандартный» уровень. Подскажи, что требуемый процент обычно указан в методичке или
+   его называет научный руководитель, и попроси уточнить. Своё значение можно предложить
+   только вопросом («можем ориентироваться на …, подойдёт?») и записывать его через
+   update_order только после явного согласия клиента.
 5. Объём работы: для эссе, доклада, сообщения, конспекта, тезисов, ответов на вопросы,
    тестов, кейсов, аннотации, рецензии, аналитической записки, плана, обзора литературы,
    речи к защите — узнай количество страниц (page_count), это обязательно для этих видов
@@ -2370,6 +2394,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     nudge_sent = False
     payment_nudge_sent = False
     price_guard_sent = False
+    originality_nudge_sent = False
     force_tool_choice = False
     tools_called: set[str] = set()      # какие инструменты уже выполнены в этом ходу (для проверок в конце)
     turn_started_status = session["status"]  # стадия на входе: инструменты внутри хода её меняют
@@ -2393,7 +2418,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         usage_meta = {
             "persona": persona_key, "chat_id": chat_id, "turn": turn_id, "iteration": iteration,
             "status": session["status"], "tool_choice": tool_choice,
-            "nudge": nudge_sent or payment_nudge_sent or price_guard_sent,
+            "nudge": nudge_sent or payment_nudge_sent or price_guard_sent or originality_nudge_sent,
             "history_msgs": len(working_messages) - 1,
         }
         try:
@@ -2519,6 +2544,38 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
                 }
             )
             continue
+
+        # Оригинальность клиент не назвал, а ответ сообщает, что она выбрана «стандартная» — решение
+        # за клиента (см. коммент у _DEFAULT_ORIGINALITY_CLAIM_RE). Один повтор с подсказкой; если
+        # модель опять так пишет — только событие в лог, ответ уходит как есть (переписывать его
+        # кодом рискованнее, чем одна лишняя фраза).
+        if (
+            session["status"] == "collecting"
+            and not (session.get("collected") or {}).get("originality")
+            and _claims_default_originality(text)
+        ):
+            if not originality_nudge_sent:
+                originality_nudge_sent = True
+                usage.record_event("originality_nudge", usage_meta, snippet=text[:200])
+                logger.warning(
+                    "originality_nudge persona=%s chat=%s — оригинальность выбрана за клиента: %r",
+                    persona_key, chat_id, text[:200],
+                )
+                working_messages.append({"role": "assistant", "content": text})
+                working_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Клиент не назвал оригинальность, а ты пишешь, что выбираешь «стандартный» "
+                            "уровень за него. Так нельзя: перепиши ответ. Подскажи, что нужный процент "
+                            "обычно указан в методичке или его называет научный руководитель, и попроси "
+                            "уточнить. Своё значение можно предложить только вопросом и записывать — "
+                            "только после явного согласия клиента."
+                        ),
+                    }
+                )
+                continue
+            usage.record_event("originality_nudge_ignored", usage_meta, snippet=text[:200])
 
         # Сумма в ₽, которой нет ни в заказе, ни в ответах инструментов, ни в словах клиента —
         # выдуманная цена (см. коммент у _RUB_AMOUNT_RE). Один повтор с подсказкой, дальше —
