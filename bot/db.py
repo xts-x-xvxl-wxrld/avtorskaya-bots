@@ -182,6 +182,13 @@ _ORDER_COLUMNS = {
     # заказ остаётся за исполнителем. NULL — запроса нет; решение или отзыв обнуляют оба поля.
     "release_requested_at": ("TEXT", "text", None),
     "release_reason": ("TEXT", "text", None),
+    # «📨 Напомнить клиенту» в боте команды (issues.md #40, шаг 6): админ попросил одно ручное
+    # напоминание клиенту (когда и кто), а отправляет его планировщик персоны — писать клиенту
+    # может только её аккаунт. manual_nudge_at — когда оно ушло; не сбрасывается никогда:
+    # ручное напоминание одно на заказ.
+    "manual_nudge_requested_at": ("TEXT", "text", None),
+    "manual_nudge_by": ("INTEGER", "int", None),
+    "manual_nudge_at": ("TEXT", "text", None),
 }
 
 # Всё, что save_session принимает в **extra (плюс order_id). Имя осталось от прежней
@@ -1114,6 +1121,31 @@ def list_pending_payment_resume_notices(persona: str) -> list[dict]:
     """/resume_payment был вызван админом — этот персональный аккаунт ещё не
     сообщил клиенту, что оплата нашлась."""
     return _orders_where("persona=? AND payment_resume_client_pending=1", (persona,))
+
+
+def list_pending_manual_nudges(persona: str) -> list[dict]:
+    """Админ нажал «📨 Напомнить клиенту» — этот персональный аккаунт ещё не отправил
+    напоминание (issues.md #40, шаг 6)."""
+    return _orders_where("persona=? AND manual_nudge_requested_at IS NOT NULL", (persona,))
+
+
+def request_manual_nudge(order_id: str, telegram_id: int) -> bool:
+    """Поставить ручное напоминание клиенту в очередь планировщика персоны. Атомарно: если
+    два админа подтвердили одновременно, в очередь попадёт одно. False — запрос уже стоит
+    или напоминание уже было."""
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            "UPDATE active_orders SET manual_nudge_requested_at=?, manual_nudge_by=?, "
+            "row_version=row_version+1, row_written_by=?, row_written_at=? "
+            "WHERE order_id=? AND manual_nudge_requested_at IS NULL AND manual_nudge_at IS NULL",
+            (now, telegram_id, _writer_name(), now, order_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
 
 
 def list_pending_worker_replies(persona: str) -> list[dict]:
