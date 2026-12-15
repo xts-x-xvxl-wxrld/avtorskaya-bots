@@ -191,7 +191,9 @@ class Handlers(Base):
         event = await self.tap(f"cdt:reset:{ORDER}")
         self.assertFalse(event.answers[0][1])
         self.assertIsNone(self.order()["client_delivery_text"])
-        self.assertIsNone(event.edits[0][1], "кнопки со старой карточки убраны")
+        # issues.md #40: кнопки действий со старой карточки убраны, остаётся только навигация.
+        self.assertEqual(_button_data(event.edits[0][1]), [b"m:home"], "кнопки со старой карточки убраны")
+        self.assertIn("Текст сброшен", event.edits[0][0])
 
 
 if __name__ == "__main__":

@@ -258,7 +258,7 @@ class MenuHandler(CardsBase):
         text, rows = event.edits[0]
         self.assertIn("✍️ @writer", text)
         self.assertIn(f"👤 {CLIENT_NAME} · Ирина", text)
-        self.assertEqual(_texts(rows), ["🔼 Свернуть", "🏠 Меню"])
+        self.assertEqual(_texts(rows), ["🔼 Свернуть", "◀️ Назад", "🏠 Меню"])
 
 
 if __name__ == "__main__":

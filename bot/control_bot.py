@@ -1256,6 +1256,31 @@ async def _replace_apply(client: TelegramClient, sender_id: int, action: str, le
     return None, f"✅ Готово: {what}. В сдаче теперь: {names}. Карточка на одобрение отправлена заново.", None
 
 
+def _queue_card_id(session: dict, kind: str) -> str:
+    """Ключ карточки в очереди «📥 Ждут решения»: у одного заказа может одновременно
+    висеть эскалация чата и проверка сдачи, поэтому номер заказа не годится. Без «:»,
+    чтобы влезть в m:full:queue:<n>:<ключ> (callback_data делится по «:»)."""
+    if kind == "esc":
+        return f"e-{session['persona']}-{session['chat_id']}"
+    return f"{kind}-{session['order_id']}"
+
+
+def _alert_nav_row(card_id: str | None) -> list:
+    """Нижний ряд разовых уведомлений админам: «📖 Подробнее» открывает эту же карточку
+    в очереди «📥 Ждут решения» (в том же сообщении), «🏠 Меню» — главную (issues.md #40)."""
+    row = []
+    if card_id:
+        row.append(Button.inline("📖 Подробнее", _fit_callback(f"m:full:queue:0:{card_id}", "m:cat:queue:0")))
+    row.append(Button.inline("🏠 Меню", "m:home"))
+    return row
+
+
+async def _claimant_names(client: TelegramClient, session: dict) -> dict:
+    """{id исполнителя: @username} для строки «✍️» в карточке админу; пусто, если заказ не взят."""
+    claimant = _claimant(session)
+    return {claimant: await _display_name(client, claimant)} if claimant else {}
+
+
 async def _send_card(client: TelegramClient, to: int, text: str, buttons, files=None,
                      files_caption: str | None = None) -> None:
     """Карточка с кнопками и файлы к ней — двумя сообщениями.
@@ -1378,11 +1403,24 @@ def _paused_scope_note(session: dict) -> str:
             "чат, бот молчит по всем ним. Ниже — заказ, о котором шла речь.\n\n")
 
 
-def _escalation_card(session: dict) -> tuple[str, list]:
+def _decision_body(session: dict, names: dict | None, full: bool) -> str:
+    """Общая часть карточек «Ждут решения» (эскалация, проверка сдачи/ответа, оплата):
+    та же короткая или полная карточка заказа, что и в разделах меню (issues.md #40)."""
+    body = (_full_card if full else _short_card)(session, "admin", names)
+    # Предупреждения, без которых решение принимать нельзя (клиент дописал правки после
+    # ответа, срочно), — и в короткой карточке тоже.
+    warnings = [line for line in _status_notes(session) if line.startswith(("➕", "🚨")) and line not in body]
+    return "\n".join([body, *warnings])
+
+
+def _escalation_card(session: dict, names: dict | None = None, full: bool = False) -> tuple[str, list]:
     """Текст и кнопки карточки эскалации — общие для разового пуша
-    (_notify_escalations) и дашборда /escalations, чтобы не держать два текста
-    в синхроне вручную."""
-    resume_button = Button.inline("▶️ Включить обратно", f"resume_esc:{session['persona']}:{session['chat_id']}")
+    (_notify_escalations), дашборда /escalations и очереди «📥 Ждут решения»,
+    чтобы не держать несколько текстов в синхроне вручную. Без chat_id и без
+    подсказок «пришлите /resume …» — всё делается кнопками (issues.md #40)."""
+    persona_label = PERSONA_LABELS.get(session["persona"], session["persona"])
+    body = _decision_body(session, names, full) if session.get("order_id") else f"👤 {_client_label(session)}"
+    resume_button = Button.inline("▶️ Включить бота", f"resume_esc:{session['persona']}:{session['chat_id']}")
     # «Не напоминать мне» — только нажавшему (_apply_mute_me); «…всем» / «Оставить
     # выключенным» — всем админам сразу (_apply_keep_off). Чат в обоих случаях на паузе.
     mute_me_button = Button.inline("🔕 Не напоминать мне", f"mute_me_esc:{session['persona']}:{session['chat_id']}")
@@ -1393,14 +1431,11 @@ def _escalation_card(session: dict) -> tuple[str, list]:
         # текст и набор кнопок другие: без "решите вопрос и пришлите /resume",
         # а с явным выбором "оставить выключенным" (просто подтвердить и убрать
         # кнопки) или "включить обратно" (бот снова отвечает в этом чате).
-        client = session.get("client_username") or str(session["chat_id"])
         text = (
-            f"⏸ Бот {session['persona']} приостановлен для переписки с {client} "
-            f"(chat_id {session['chat_id']}) — админ написал клиенту вручную "
-            f"напрямую из этого аккаунта.\n\n"
+            f"⏸ Бот {persona_label} на паузе — админ написал клиенту вручную из этого аккаунта.\n\n"
             f"{_paused_scope_note(session)}"
-            f"{_format_order(session, 'admin') if session.get('order_id') else ''}\n\n"
-            "Бот не отвечает в этом чате, пока вы не включите его обратно."
+            f"{body}\n\n"
+            "Бот не отвечает в этом чате, пока его не включат обратно."
         )
         buttons = [
             [Button.inline("🔒 Оставить выключенным (всем)", f"keep_off_esc:{session['persona']}:{session['chat_id']}")],
@@ -1410,15 +1445,13 @@ def _escalation_card(session: dict) -> tuple[str, list]:
         return text, buttons
 
     text = (
-        f"🚨 Нужна помощь администратора (персона {session['persona']}, chat_id "
-        f"{session['chat_id']}):\n{session['escalation_reason']}\n\n"
+        f"🚨 Нужна помощь админа — {persona_label}:\n"
+        f"{_clip(session.get('escalation_reason') or 'причина не указана', FULL_FIELD_CHARS)}\n\n"
         f"{_paused_scope_note(session)}"
-        f"{_format_order(session, 'admin') if session.get('order_id') else ''}\n\n"
-        f"Бот не отвечает в этом чате, пока вы не решите вопрос вручную (можно "
-        f"зайти в аккаунт {session['persona']} напрямую) и не пришлёте:\n"
-        f"/resume {session['persona']} {session['chat_id']}\n\n"
-        f"Кнопки «🔕» оставляют чат на паузе и только выключают повторные напоминания — "
-        f"себе или всем админам."
+        f"{body}\n\n"
+        f"Бот молчит в этом чате. Ответьте клиенту сами из аккаунта {persona_label} и нажмите "
+        "«▶️ Включить бота». «🔕» оставляют чат на паузе и только выключают повторные "
+        "напоминания — себе или всем админам."
     )
     # «…всем админам» — тот же keep_off_esc, что и «Оставить выключенным» у ручного
     # перехвата: без этих кнопок единственный способ остановить напоминания раз в 30 минут —
@@ -1527,7 +1560,8 @@ async def _notify_escalations(client: TelegramClient) -> None:
             session["escalation_notified"] = True
             _save(session)
             continue
-        text, buttons = _escalation_card(session)
+        text, buttons = _escalation_card(session, await _claimant_names(client, session))
+        buttons = buttons + [_alert_nav_row(_queue_card_id(session, "esc"))]
         header = f"🚨🚨🚨 НАПОМИНАНИЕ #{count + 1}: БОТ {session['persona'].upper()} ЖДЁТ АДМИНА 🚨🚨🚨"
         for admin_id in recipients:
             mention = await _mention_markdown(client, admin_id)
@@ -1588,15 +1622,14 @@ async def _notify_declines(client: TelegramClient) -> None:
         _save(session)
 
 
-def _payment_review_card(session: dict) -> tuple[str, list, list]:
+def _payment_review_card(session: dict, names: dict | None = None) -> tuple[str, list, list]:
     """Текст, кнопки и файлы карточки проверки оплаты — общие для разового пуша
     (_notify_payment_reviews), дашборда /payments и drill-in из /start-меню."""
     text = (
         f"💳 Проверьте оплату — {session['payment_claim_note']}.\n\n"
-        f"{_format_order(session, 'admin')}\n\n"
-        f"Если перевод не найден — /pause_payment {session['order_id']} [комментарий]: "
-        "клиента попросят уточнить оплату, а исполнителя (если заказ уже взят) попросят "
-        f"приостановиться. Когда деньги найдутся — /resume_payment {session['order_id']}."
+        f"{_decision_body(session, names, False)}\n\n"
+        "Если перевода нет в банке — «⏸ Оплаты нет»: клиента попросят уточнить оплату, "
+        "а исполнителя (если заказ уже взят) — приостановиться."
     )
     # Скриншот(ы), приложенные именно к этому confirm_payment_sent, отдельно от
     # остальных файлов клиента (методичка и т.п.) — см. agent._tool_confirm_payment_sent.
@@ -1604,11 +1637,11 @@ def _payment_review_card(session: dict) -> tuple[str, list, list]:
     all_files = _uploaded_files(session["persona"], session["chat_id"], session.get("order_started_at"), session.get("order_id"))
     other_count = len([f for f in all_files if f not in proof_files])
     if other_count:
-        text += f"\n\nЕщё файлов в переписке (методичка и т.п.): {other_count} — см. /myorders → 📎 Файлы."
+        text += f"\n\nЕщё файлов в переписке (методичка и т.п.): {other_count}."
     files = proof_files or all_files
-    buttons = [[Button.inline("⏸ Оплата не найдена", f"pause_payment:{session['order_id']}")]]
+    buttons = [[Button.inline("⏸ Оплаты нет", f"pause_payment:{session['order_id']}")]]
     if files:
-        buttons.append([Button.inline("📎 Показать чек", f"m:proof:{session['order_id']}")])
+        buttons.append([Button.inline("📎 Чек", f"m:proof:{session['order_id']}")])
     return text, buttons, files
 
 
@@ -1617,7 +1650,10 @@ async def _notify_payment_reviews(client: TelegramClient) -> None:
     автоматически) — уведомляем ОБОИХ админов постфактум, с любым чеком/
     скриншотом, который клиент прислал, чтобы можно было свериться с банком."""
     for session in db.list_pending_payment_reviews():
-        text, buttons, files = _payment_review_card(session)
+        text, buttons, files = _payment_review_card(session, await _claimant_names(client, session))
+        # Оплаты нет в очереди «Ждут решения» (у проверки оплаты нет состояния «решено» —
+        # см. issues.md #40), поэтому здесь только «🏠 Меню», без «📖 Подробнее».
+        buttons = buttons + [_alert_nav_row(None)]
         delivered = 0
         for admin_id in _admin_ids():
             try:
@@ -1633,12 +1669,13 @@ async def _notify_payment_reviews(client: TelegramClient) -> None:
         _save(session)
 
 
-def _deliverable_review_card(session: dict) -> tuple[str, list, list]:
+def _deliverable_review_card(session: dict, names: dict | None = None,
+                             full: bool = False) -> tuple[str, list, list]:
     """Текст, кнопки и файлы карточки проверки сданной работы — общие для
-    _send_deliverable_review (пуш и /reviews) и drill-in из /start-меню."""
+    _send_deliverable_review (пуш и /reviews) и очереди «📥 Ждут решения»."""
     text = (
-        f"📦 Работа на проверку — заказ {session['order_id']} ({session['persona']}).\n\n"
-        f"{_format_order(session, 'admin')}\n\n"
+        f"📦 Работа на проверку\n\n"
+        f"{_decision_body(session, names, full)}\n\n"
         f"💬 Комментарий исполнителя (только для команды, клиенту не уходит): "
         f"{session.get('deliverable_note') or '(нет)'}\n\n"
         f"📨 Клиент получит файлы с текстом: «{completion_text(session)}»"
@@ -1656,7 +1693,7 @@ def _deliverable_review_card(session: dict) -> tuple[str, list, list]:
         buttons.append([Button.inline("↩️ Стандартный текст", f"cdt:reset:{session['order_id']}")])
     paths = session["deliverable_paths"]
     if paths:
-        buttons.append([Button.inline("📎 Показать файл", f"m:file:d:{session['order_id']}")])
+        buttons.append([Button.inline("📎 Файлы", f"m:file:d:{session['order_id']}")])
     return text, buttons, paths
 
 
@@ -1665,7 +1702,8 @@ async def _send_deliverable_review(client: TelegramClient, session: dict, admin_
     тика (_notify_pending_deliveries, всем админам), мгновенной пересылки после
     замены файла админом (replace_delivery ниже) и дашборда /reviews (только
     запросившему админу, через admin_ids). Возвращает, скольким админам карточка ушла."""
-    text, buttons, paths = _deliverable_review_card(session)
+    text, buttons, paths = _deliverable_review_card(session, await _claimant_names(client, session))
+    buttons = buttons + [_alert_nav_row(_queue_card_id(session, "d"))]
     delivered = 0
     for admin_id in (admin_ids if admin_ids is not None else _admin_ids()):
         try:
@@ -1689,11 +1727,12 @@ async def _notify_pending_deliveries(client: TelegramClient) -> None:
         _save(session)
 
 
-def _reply_review_card(session: dict) -> tuple[str, list, list]:
+def _reply_review_card(session: dict, names: dict | None = None,
+                       full: bool = False) -> tuple[str, list, list]:
     """Тот же принцип, что и _deliverable_review_card, но для ответа на правки."""
     text = (
-        f"🔧 Ответ на правки на проверку — заказ {session['order_id']} ({session['persona']}).\n\n"
-        f"{_format_order(session, 'admin')}\n\n"
+        f"🔧 Ответ на правки на проверку\n\n"
+        f"{_decision_body(session, names, full)}\n\n"
         f"📨 Клиент получит этот текст как есть: "
         f"«{session.get('worker_reply_text') or DEFAULT_REVISION_REPLY_TEXT}»"
         f"{'' if session.get('worker_reply_text') else ' (исполнитель текста не написал — стандартный)'}"
@@ -1705,13 +1744,14 @@ def _reply_review_card(session: dict) -> tuple[str, list, list]:
     ]
     paths = session["worker_reply_paths"]
     if paths:
-        buttons.append([Button.inline("📎 Показать файл", f"m:file:r:{session['order_id']}")])
+        buttons.append([Button.inline("📎 Файлы", f"m:file:r:{session['order_id']}")])
     return text, buttons, paths
 
 
 async def _send_reply_review(client: TelegramClient, session: dict, admin_ids: list[int] | None = None) -> int:
     """Тот же принцип, что и _send_deliverable_review, но для ответа на правки."""
-    text, buttons, paths = _reply_review_card(session)
+    text, buttons, paths = _reply_review_card(session, await _claimant_names(client, session))
+    buttons = buttons + [_alert_nav_row(_queue_card_id(session, "r"))]
     delivered = 0
     for admin_id in (admin_ids if admin_ids is not None else _admin_ids()):
         try:
@@ -2228,11 +2268,11 @@ def _cat_admin_full(session: dict, role: str, names: dict) -> str:
 
 
 def _cat_esc_card(session: dict, role: str, names: dict) -> tuple[str, list | None]:
-    return _escalation_card(session)
+    return _escalation_card(session, names)
 
 
 def _cat_pay_card(session: dict, role: str, names: dict) -> tuple[str, list | None]:
-    text, buttons, _files = _payment_review_card(session)
+    text, buttons, _files = _payment_review_card(session, names)
     return text, buttons
 
 
@@ -2261,24 +2301,57 @@ def _cat_rev_fetch(sender_id: int) -> list[dict]:
 
 def _cat_rev_card(session: dict, role: str, names: dict) -> tuple[str, list | None]:
     if session.get("_rev_kind") == "d":
-        text, buttons, _files = _deliverable_review_card(session)
+        text, buttons, _files = _deliverable_review_card(session, names)
     else:
-        text, buttons, _files = _reply_review_card(session)
+        text, buttons, _files = _reply_review_card(session, names)
     return text, buttons
+
+
+def _cat_queue_fetch(sender_id: int) -> list[dict]:
+    """«📥 Ждут решения» — всё, что ждёт решения админа, одной стопкой (issues.md #40):
+    сначала эскалации (бот молчит, клиент ждёт), потом сдачи и ответы на правки —
+    каждая группа от старых к новым. Каждая сессия помечается _q ('esc'/'d'/'r') и
+    _card_id (см. _queue_card_id) — по нему «Подробнее»/«Свернуть» находят свою карточку.
+    Оплат здесь нет: у проверки оплаты нет состояния «решено» (вопрос к владельцу в #40)."""
+    escalations = sorted(db.list_active_escalations(), key=lambda s: s.get("escalated_at") or "")
+    reviews = ([("d", s.get("delivered_at") or "", s) for s in db.list_open_deliverable_reviews()]
+               + [("r", s.get("worker_replied_at") or "", s) for s in db.list_open_reply_reviews()])
+    reviews.sort(key=lambda t: t[1])
+    items = []
+    for kind, session in [("esc", s) for s in escalations] + [(k, s) for k, _, s in reviews]:
+        session["_q"] = kind
+        session["_card_id"] = _queue_card_id(session, kind)
+        items.append(session)
+    return items
+
+
+def _queue_card(session: dict, role: str, names: dict, full: bool = False) -> tuple[str, list | None]:
+    kind = session.get("_q")
+    if kind == "esc":
+        return _escalation_card(session, names, full)
+    builder = _deliverable_review_card if kind == "d" else _reply_review_card
+    text, buttons, _files = builder(session, names, full)
+    return text, buttons
+
+
+def _queue_full(session: dict, role: str, names: dict) -> str:
+    return _queue_card(session, role, names, full=True)[0]
 
 
 # Реестр разделов /start-меню: fetch(sender_id) — список сессий (порядок
 # детерминированный, см. db._orders_where), card(session, role, names) — (текст,
-# кнопки) короткой карточки, full(session, role, names) — текст полной карточки
-# (есть только у разделов с заказами; у эскалаций/платежей/проверок карточка
-# одна — они переделываются в шаге 2 #40). admin_only гейтит и видимость кнопки в
-# _menu_home_view, и доступ в самом _cb_menu (нельзя обойти прямым callback_data).
+# кнопки) короткой карточки, full(session, role, names) — текст полной карточки.
+# admin_only гейтит доступ в самом _cb_menu (нельзя обойти прямым callback_data).
+# На главной видны не все: esc/pay/rev остались для кнопок старых сообщений, их
+# заменила общая очередь queue (issues.md #40).
 _MENU_CATEGORIES = {
+    "queue": {"label": "📥 Ждут решения", "admin_only": True,
+              "fetch": _cat_queue_fetch, "card": _queue_card, "full": _queue_full},
     "orders": {"label": "🆕 Свободные заказы", "admin_only": False,
                "fetch": lambda sid: db.list_unclaimed_orders(), "card": _cat_orders_card, "full": _full_card},
     "my": {"label": "📋 Мои заказы", "admin_only": False,
            "fetch": lambda sid: db.list_claimed_orders(sid), "card": _cat_my_card, "full": _full_card},
-    "active": {"label": "🗂 Все в работе", "admin_only": True,
+    "active": {"label": "🛠 В работе", "admin_only": True,
                "fetch": lambda sid: db.list_active_orders(), "card": _cat_active_card, "full": _cat_admin_full},
     "esc": {"label": "🚨 Эскалации", "admin_only": True,
             "fetch": lambda sid: db.list_active_escalations(), "card": _cat_esc_card},
@@ -2295,107 +2368,72 @@ _MENU_CATEGORIES = {
 }
 
 
-def _nearest_deadlines(sessions: list[dict], today: date, limit: int = 3) -> list[tuple[int, date, str]]:
-    """Сессии с распознаваемым дедлайном, отсортированные по возрастанию
-    days_left (просроченные, с отрицательным числом, — первыми), топ-`limit`.
-    Общая для личного списка заказов сотрудника и общего списка «всё в
-    работе», которым пользуется админский блок дашборда."""
-    items = []
+# Списки под кнопкой «🗂 Заказы» у админа (issues.md #40) — экраны этих разделов
+# получают ряд «◀️ Назад» к этому подменю.
+ORDERS_MENU_KEYS = ("active", "orders", "stalled")
+
+
+def _deadline_soon_count(sessions: list[dict], today: date) -> int:
+    """Сколько заказов в работе со сроком сегодня, завтра или уже прошедшим. Заказы на
+    правках не считаем: срок сдачи у них уже в прошлом и ничего не значит."""
+    count = 0
     for s in sessions:
-        deadline = _parse_deadline(s["collected"].get("deadline"))
-        if deadline is None:
+        if s.get("status") != "in_progress":
             continue
-        order_id = s.get("order_id") or f"{s['persona']}-{s['chat_id']}"
-        items.append(((deadline - today).days, deadline, order_id))
-    items.sort(key=lambda t: t[0])
-    return items[:limit]
-
-
-def _deadline_lines(sessions: list[dict], today: date, heading: str) -> list[str]:
-    nearest = _nearest_deadlines(sessions, today)
-    if not nearest:
-        return []
-    lines = [heading]
-    lines.extend(
-        f"   • {order_id} — {_deadline_when_text(days_left)} ({deadline.isoformat()})"
-        for days_left, deadline, order_id in nearest
-    )
-    return lines
-
-
-def _dashboard_lines(role: str, sender_id: int) -> list[str]:
-    """Персональная сводка над кнопками главного меню: что уже в работе у
-    этого сотрудника, топ-3 ближайших дедлайна и что требует внимания прямо
-    сейчас (правки, которые ждут ответа, горящие сроки) — плюс, для админа,
-    что копится по всей команде. Дублирует часть фильтров, уже используемых
-    категориями меню (_MENU_CATEGORIES) и _notify_deadline_reminders, но как
-    компактный текст, а не список карточек."""
-    claimed = db.list_claimed_orders(sender_id)
-    attention = []
-    today = date.today()
-    for s in claimed:
-        order_id = s.get("order_id") or f"{s['persona']}-{s['chat_id']}"
-        if s.get("status") == "revision_in_progress":
-            attention.append(f"✏️ правки ждут ответа — {order_id}")
         deadline = _parse_deadline(s["collected"].get("deadline"))
-        if deadline is not None:
-            days_left = (deadline - today).days
-            if days_left <= 1:
-                attention.append(f"⏰ срок {_deadline_when_text(days_left)} — {order_id}")
+        if deadline is not None and (deadline - today).days <= 1:
+            count += 1
+    return count
 
-    lines = [f"🗂 В работе у вас: {len(claimed)}" if claimed else "🗂 В работе у вас пока ничего нет"]
-    lines.extend(_deadline_lines(claimed, today, "📅 Ближайшие сроки:"))
-    if attention:
-        lines.append("⚠️ Требует внимания:")
-        lines.extend(f"   • {a}" for a in attention)
 
-    if role == "admin":
-        admin_bits = []
-        esc = len(db.list_active_escalations())
-        pay = len(db.list_pending_payment_reviews())
-        rev = len(db.list_open_deliverable_reviews()) + len(db.list_open_reply_reviews())
-        stalled = len(db.list_stalled_quotes_and_invoices())
-        if esc:
-            admin_bits.append(f"🚨 эскалации открыты: {esc}")
-        if pay:
-            admin_bits.append(f"💳 платежи на проверке: {pay}")
-        if rev:
-            admin_bits.append(f"✅ сдачи/ответы на проверке: {rev}")
-        if stalled:
-            admin_bits.append(f"⏳ ждём клиента (котировка/счёт): {stalled}")
-        if admin_bits:
-            lines.append("")
-            lines.append("Ждёт вас как админа:")
-            lines.extend(f"   • {b}" for b in admin_bits)
-
-        # Срок сдачи у заказа на правках уже в прошлом и ничего не значит — не шумим «просрочен».
-        company_deadlines = _deadline_lines([s for s in db.list_active_orders() if s["status"] == "in_progress"],
-                                            today, "📅 Ближайшие сроки по всем заказам:")
-        if company_deadlines:
-            lines.append("")
-            lines.extend(company_deadlines)
-
-    return lines
+def _counted(label: str, count: int) -> str:
+    return f"{label} ({count})" if count else label
 
 
 def _menu_home_view(role: str, sender_id: int) -> tuple[str, list]:
-    rows, row = [], []
-    for key, cat in _MENU_CATEGORIES.items():
-        if cat["admin_only"] and role != "admin":
-            continue
-        count = len(cat["fetch"](sender_id))
-        label = f"{cat['label']} ({count})" if count else cat["label"]
-        row.append(Button.inline(label, f"m:cat:{key}:0"))
-        if len(row) == 2:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
-    if role == "admin":
-        rows.append([Button.inline("👥 Команда", "m:staff")])
+    """Главная (issues.md #40): несколько строк о главном и по кнопке на раздел.
+    Исполнитель: свободные и свои заказы. Админ: «Ждут решения», свои заказы (админ тоже
+    может писать), все заказы и команда."""
+    claimed = db.list_claimed_orders(sender_id)
+    due = _deadline_soon_count(claimed, date.today())
+    revisions = sum(1 for s in claimed if s.get("status") == "revision_in_progress")
+    mine = [f"✍️ У вас в работе: {len(claimed)}" if claimed else "✍️ У вас в работе пока ничего нет"]
+    if due:
+        mine.append(f"⏰ Срок сегодня, завтра или уже прошёл: {due}")
+    if revisions:
+        mine.append(f"✏️ Правки ждут вашего ответа: {revisions}")
+    my_button = [Button.inline(_counted("📋 Мои заказы", len(claimed)), "m:cat:my:0")]
 
-    summary = "\n".join(_dashboard_lines(role, sender_id))
-    return f"🏠 Главное меню\n\n{summary}\n\nВыберите раздел:", rows
+    if role == "admin":
+        queue = len(_cat_queue_fetch(sender_id))
+        lines = ["🏠 Главное меню · админ", "",
+                 f"📥 Ждут вашего решения: {queue}" if queue else "📥 Решений сейчас никто не ждёт", *mine]
+        rows = [[Button.inline(_counted("📥 Ждут решения", queue), "m:cat:queue:0")],
+                my_button,
+                [Button.inline("🗂 Заказы", "m:orders")],
+                [Button.inline("👥 Команда", "m:staff")]]
+    else:
+        free = len(db.list_unclaimed_orders())
+        lines = ["🏠 Главное меню", "", *mine, f"🆕 Свободных заказов: {free}"]
+        rows = [[Button.inline(_counted("🆕 Свободные заказы", free), "m:cat:orders:0")], my_button]
+    return "\n".join(lines), rows
+
+
+def _orders_menu_view(sender_id: int) -> tuple[str, list]:
+    """Админское подменю «🗂 Заказы»: все в работе, свободные, ждём клиента."""
+    rows = [[Button.inline(_counted(_MENU_CATEGORIES[key]["label"], len(_MENU_CATEGORIES[key]["fetch"](sender_id))),
+                           f"m:cat:{key}:0")] for key in ORDERS_MENU_KEYS]
+    rows.append([Button.inline("🏠 Меню", "m:home")])
+    return "🗂 Заказы\n\nВыберите список:", rows
+
+
+def _nav_row(key: str, role: str) -> list:
+    """Нижний ряд экрана раздела: «◀️ Назад» к «🗂 Заказы» (только у админа и только для
+    списков оттуда) и «🏠 Меню»."""
+    home = Button.inline("🏠 Меню", "m:home")
+    if role == "admin" and key in ORDERS_MENU_KEYS:
+        return [Button.inline("◀️ Назад", "m:orders"), home]
+    return [home]
 
 
 def _fit_callback(data: str, fallback: str) -> str:
@@ -2408,7 +2446,7 @@ def _locate_card(items: list[dict], index: int, order_id: str | None) -> int:
     сам заказ: пока карточка была открыта, список мог сдвинуться (кто-то взял заказ)."""
     if order_id:
         for i, s in enumerate(items):
-            if s.get("order_id") == order_id:
+            if s.get("_card_id", s.get("order_id")) == order_id:
                 return i
     return max(0, min(index, len(items) - 1))
 
@@ -2418,7 +2456,7 @@ def _card_view(key: str, index: int, role: str, sender_id: int, full: bool = Fal
     """Один экран раздела: карточка, её кнопки, «📖 Подробнее»/«🔼 Свернуть», пейджер
     `◀️ n / N ▶️` (по кругу; скрыт, если карточка одна) и «🏠 Меню» — всегда в этом порядке."""
     cat = _MENU_CATEGORIES[key]
-    home_row = [Button.inline("🏠 Меню", "m:home")]
+    home_row = _nav_row(key, role)
     items = cat["fetch"](sender_id)
     if not items:
         return f"{cat['label']}\n\nСейчас пусто.", [home_row]
@@ -2430,7 +2468,7 @@ def _card_view(key: str, index: int, role: str, sender_id: int, full: bool = Fal
     text, actions = cat["card"](session, role, names)
     rows = [list(r) for r in actions] if actions else []
 
-    oid = session.get("order_id")
+    oid = session.get("_card_id") or session.get("order_id")
     if cat.get("full") and oid:
         if full:
             text = cat["full"](session, role, names)
@@ -2461,6 +2499,55 @@ async def _card_names(client: TelegramClient, key: str, index: int, role: str, s
         return {}
     claimant = _claimant(items[_locate_card(items, index, order_id)])
     return {claimant: await _display_name(client, claimant)} if claimant else {}
+
+
+# Кнопки навигации, которые остаются на карточке после действия: пейджер, «◀️ Назад»,
+# «🏠 Меню». Кнопки действий («Одобрить», «Включить бота» …) уходят — второй раз их не нажать.
+_NAV_CALLBACK = re.compile(rb"^m:(cat:\w+:\d+|noop|home|orders)$")
+
+# Ожидания текста от админа, которые снимает «✖ Отмена» (issues.md #40). У черновиков
+# сдачи и замены файла своя отмена (sub:no / rpl:no) — они удаляют скачанные файлы.
+CANCELLABLE_KINDS = ("reject_delivery", "reject_reply", CLIENT_TEXT_KIND, "add_writer", "remove_writer")
+
+
+def _cancel_row(kind: str) -> list:
+    return [Button.inline("✖ Отмена", _fit_callback(f"m:cancel:{kind}", "m:cancel"))]
+
+
+def _callback_data(button) -> bytes | None:
+    """callback_data кнопки: у кнопок пришедшего сообщения (MessageButton) — .data, у
+    собранных через Button.inline (Telethon 1.45) — .type.data."""
+    data = getattr(button, "data", None)
+    if data is None:
+        data = getattr(getattr(button, "type", None), "data", None)
+    return data if isinstance(data, bytes) else None
+
+
+def _nav_rows(buttons) -> list:
+    rows = []
+    if isinstance(buttons, list):
+        for row in buttons:
+            keep = [(b.text, data) for b in (row if isinstance(row, list) else [row])
+                    if (data := _callback_data(b)) is not None and _NAV_CALLBACK.match(data)]
+            if keep:
+                rows.append([Button.inline(text, data) for text, data in keep])
+    return rows or [[Button.inline("🏠 Меню", "m:home")]]
+
+
+async def _stamp_card(client: TelegramClient, event, stamp: str, extra_rows: list | None = None) -> None:
+    """После действия карточка остаётся на месте: внизу «✅ Одобрено · @кто, сегодня в 14:02»,
+    кнопки действий убраны, навигация (пейджер, Назад/Меню) — нет (issues.md #40).
+    extra_rows — кнопки, которые после действия нужны (например «▶️ Оплата нашлась»).
+    Карточки этого же события у других админов не меняются — им ответит сам обработчик
+    («уже одобрено» и т.п.), если нажмут."""
+    try:
+        msg = await event.get_message()
+        who = await _display_name(client, event.sender_id)
+        line = f"{stamp} · {who}, {_human_time(time.strftime('%Y-%m-%d %H:%M:%S'))}"
+        text = _clip(getattr(msg, "text", "") or "", CARD_TEXT_LIMIT - len(line) - 2)
+        await event.edit(f"{text}\n\n{line}", buttons=(extra_rows or []) + _nav_rows(getattr(msg, "buttons", None)))
+    except Exception:
+        logger.exception("Failed to stamp card for sender=%s", event.sender_id)
 
 
 async def run_control_loop(client: TelegramClient) -> None:
@@ -2541,7 +2628,8 @@ def run_control_bot() -> None:
             "Учтите: бот сможет найти его, только если у него есть публичный @username "
             "и он хотя бы раз писал любому боту (ограничение Telegram для ботов, не наше). "
             "Если бот его не найдёт — попросите исполнителя сначала прислать /start этому "
-            "боту, затем повторите /add_writer."
+            "боту, затем повторите /add_writer.",
+            buttons=[_cancel_row("add_writer")],
         )
 
     @client.on(events.NewMessage(pattern=r"^/remove_writer$"))
@@ -2553,7 +2641,8 @@ def run_control_bot() -> None:
             "Пришлите @username или Telegram ID исполнителя для удаления следующим сообщением.\n\n"
             "Учтите: это снимает доступ только тем, кто был добавлен через /add_writer. "
             "Людей из ADMIN_TELEGRAM_IDS/WORKER_TELEGRAM_IDS в .env так убрать нельзя — "
-            "их нужно снять там же и перезапустить бота."
+            "их нужно снять там же и перезапустить бота.",
+            buttons=[_cancel_row("remove_writer")],
         )
 
     @client.on(events.NewMessage(pattern=r"^/list_staff$"))
@@ -2665,7 +2754,8 @@ def run_control_bot() -> None:
                 db.clear_pending_admin_input(sender_id)
                 return  # админ передумал (команда обработается своим хендлером) или снят с роли
             if not text:
-                await event.respond("Нужен текст обычным сообщением. Или отправьте любую команду, чтобы отменить.")
+                await event.respond("Нужен текст обычным сообщением — или нажмите «✖ Отмена».",
+                                    buttons=[_cancel_row(CLIENT_TEXT_KIND)])
                 return
             if len(text) > CLIENT_DELIVERY_TEXT_LIMIT:
                 await event.respond(f"Слишком длинно ({len(text)} симв.) — не больше "
@@ -2802,6 +2892,31 @@ def run_control_bot() -> None:
             await event.answer()
             text, buttons = _menu_home_view(role, event.sender_id)
             await event.edit(text, buttons=buttons)
+            return
+
+        if action == "orders":
+            if role != "admin":
+                await event.answer("Нет доступа.", alert=True)
+                return
+            await event.answer()
+            text, buttons = _orders_menu_view(event.sender_id)
+            await event.edit(text, buttons=buttons)
+            return
+
+        if action == "cancel":
+            # «✖ Отмена» под вопросом «напишите следующим сообщением…». Кнопка несёт вид
+            # ожидания: старая кнопка не должна отменить более новый вопрос другого вида.
+            pending = db.get_pending_admin_input(event.sender_id)
+            wanted = parts[1] if len(parts) > 1 else None
+            if (pending is None or pending["kind"] not in CANCELLABLE_KINDS
+                    or (wanted and pending["kind"] != wanted)):
+                await event.answer("Уже нечего отменять.")
+                await _stamp_card(client, event, "✖ Неактуально")
+                return
+            db.clear_pending_admin_input(event.sender_id)
+            _discard_draft_files((pending["payload"] or {}).get("paths"))
+            await event.answer()
+            await _stamp_card(client, event, "✖ Отменено")
             return
 
         if action == "staff":
@@ -3067,12 +3182,8 @@ def run_control_bot() -> None:
         if error:
             await event.answer(error, alert=True)
             return
-        await event.answer("Одобрено — клиенту уйдёт запрос на доплату/файлы на ближайшем тике.")
-        try:
-            msg = await event.get_message()
-            await event.edit(f"{msg.text}\n\n✅ Одобрено.", buttons=None)
-        except Exception:
-            logger.exception("Failed to edit deliverable-review message for order_id=%s", order_id)
+        await event.answer()
+        await _stamp_card(client, event, "✅ Одобрено — отправляем клиенту")
 
     @client.on(events.CallbackQuery(pattern=rb"^reject_delivery:(.+)$"))
     async def _cb_reject_delivery(event: events.CallbackQuery.Event) -> None:
@@ -3085,7 +3196,8 @@ def run_control_bot() -> None:
             return
         db.set_pending_admin_input(event.sender_id, "reject_delivery", order_id)
         await event.answer()
-        await event.respond(f"Что нужно доработать по заказу {order_id}? Напишите следующим сообщением — уйдёт исполнителю.")
+        await event.respond("↩️ Что доработать? Напишите следующим сообщением — текст уйдёт исполнителю, "
+                            "клиент его не увидит.", buttons=[_cancel_row("reject_delivery")])
 
     @client.on(events.CallbackQuery(pattern=rb"^cdt:(set|reset):(.+)$"))
     async def _cb_client_delivery_text(event: events.CallbackQuery.Event) -> None:
@@ -3104,12 +3216,8 @@ def run_control_bot() -> None:
             if error:
                 await event.answer(error[:200], alert=True)
                 return
-            await event.answer("Вернул стандартный текст — карточка разослана заново.")
-            try:
-                msg = await event.get_message()
-                await event.edit(f"{msg.text}\n\n↩️ Текст сброшен на стандартный — см. новую карточку.", buttons=None)
-            except Exception:
-                logger.exception("Failed to edit deliverable-review message for order_id=%s", order_id)
+            await event.answer()
+            await _stamp_card(client, event, "↩️ Текст сброшен на стандартный — новая карточка ниже")
             return
         previous = db.get_pending_admin_input(event.sender_id)
         if previous:
@@ -3119,8 +3227,8 @@ def run_control_bot() -> None:
         await event.respond(
             f"Напишите следующим сообщением текст для клиента по заказу {order_id} — например, "
             "«отчёт об антиплагиате во втором файле». Он уйдёт вместе с файлами, перед стандартным "
-            f"текстом: «{DEFAULT_COMPLETION_TEXT}»\n\nДо {CLIENT_DELIVERY_TEXT_LIMIT} символов. "
-            "Любая команда — отмена."
+            f"текстом: «{DEFAULT_COMPLETION_TEXT}»\n\nДо {CLIENT_DELIVERY_TEXT_LIMIT} символов.",
+            buttons=[_cancel_row(CLIENT_TEXT_KIND)],
         )
 
     @client.on(events.CallbackQuery(pattern=rb"^replace_delivery:(.+)$"))
@@ -3179,12 +3287,8 @@ def run_control_bot() -> None:
         if error:
             await event.answer(error, alert=True)
             return
-        await event.answer("Одобрено — уйдёт клиенту на ближайшем тике.")
-        try:
-            msg = await event.get_message()
-            await event.edit(f"{msg.text}\n\n✅ Одобрено.", buttons=None)
-        except Exception:
-            logger.exception("Failed to edit reply-review message for order_id=%s", order_id)
+        await event.answer()
+        await _stamp_card(client, event, "✅ Одобрено — отправляем клиенту")
 
     @client.on(events.CallbackQuery(pattern=rb"^reject_reply:(.+)$"))
     async def _cb_reject_reply(event: events.CallbackQuery.Event) -> None:
@@ -3197,7 +3301,8 @@ def run_control_bot() -> None:
             return
         db.set_pending_admin_input(event.sender_id, "reject_reply", order_id)
         await event.answer()
-        await event.respond(f"Что нужно доработать в ответе на правки по заказу {order_id}? Напишите следующим сообщением — уйдёт исполнителю.")
+        await event.respond("↩️ Что доработать в ответе на правки? Напишите следующим сообщением — текст "
+                            "уйдёт исполнителю, клиент его не увидит.", buttons=[_cancel_row("reject_reply")])
 
     @client.on(events.NewMessage(pattern=r"^/pause_payment (\S+)"))
     async def _pause_payment(event: events.NewMessage.Event) -> None:
@@ -3230,15 +3335,9 @@ def run_control_bot() -> None:
         if error:
             await event.answer(error, alert=True)
             return
-        await event.answer("Пауза установлена, клиент и исполнитель уведомлены.")
-        try:
-            msg = await event.get_message()
-            await event.edit(
-                f"{msg.text}\n\n⏸ На паузе.",
-                buttons=[Button.inline("▶️ Оплата нашлась", f"resume_payment:{order_id}")],
-            )
-        except Exception:
-            logger.exception("Failed to edit pause-payment message for order_id=%s", order_id)
+        await event.answer()
+        await _stamp_card(client, event, "⏸ Оплаты нет — клиента и исполнителя предупредили",
+                          [[Button.inline("▶️ Оплата нашлась", f"resume_payment:{order_id}")]])
 
     @client.on(events.NewMessage(pattern=r"^/resume_payment (\S+)$"))
     async def _resume_payment(event: events.NewMessage.Event) -> None:
@@ -3267,12 +3366,8 @@ def run_control_bot() -> None:
         if error:
             await event.answer(error, alert=True)
             return
-        await event.answer("Заказ снят с паузы.")
-        try:
-            msg = await event.get_message()
-            await event.edit(f"{msg.text}\n\n▶️ Снято с паузы.", buttons=None)
-        except Exception:
-            logger.exception("Failed to edit resume-payment message for order_id=%s", order_id)
+        await event.answer()
+        await _stamp_card(client, event, "▶️ Оплата нашлась — пауза снята")
 
     @client.on(events.NewMessage(pattern=r"^/paid_writer (\S+)$"))
     async def _paid_writer(event: events.NewMessage.Event) -> None:
@@ -3345,12 +3440,8 @@ def run_control_bot() -> None:
         if not await _apply_resume_generic(client, persona, chat_id):
             await event.answer("Этот чат и так не на паузе.", alert=True)
             return
-        await event.answer("Бот возобновлён.")
-        try:
-            msg = await event.get_message()
-            await event.edit(f"{msg.text}\n\n▶️ Возобновлено.", buttons=None)
-        except Exception:
-            logger.exception("Failed to edit escalation message for persona=%s chat=%s", persona, chat_id)
+        await event.answer()
+        await _stamp_card(client, event, "▶️ Бот снова отвечает в этом чате")
 
     @client.on(events.CallbackQuery(pattern=rb"^mute_me_esc:([^:]+):(-?\d+)$"))
     async def _cb_mute_me_esc(event: events.CallbackQuery.Event) -> None:
@@ -3382,12 +3473,8 @@ def run_control_bot() -> None:
         if not _apply_keep_off(persona, chat_id):
             await event.answer("Этот чат уже не на паузе.", alert=True)
             return
-        await event.answer("Чат остаётся на паузе, напоминаний больше не будет.")
-        try:
-            msg = await event.get_message()
-            await event.edit(f"{msg.text}\n\n🔒 Оставлено на паузе, напоминания выключены.", buttons=None)
-        except Exception:
-            logger.exception("Failed to edit keep-off message for persona=%s chat=%s", persona, chat_id)
+        await event.answer()
+        await _stamp_card(client, event, "🔒 Остаётся на паузе, напоминания выключены всем")
 
     control_loop_started = False
     while True:
