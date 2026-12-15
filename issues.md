@@ -1925,6 +1925,31 @@ the owner approved it and the schema change on 2026-12-15, with the limits below
 - Not verified: anything in real Telegram, including that the persona account really sends it. Only
   offline tests (`tests/test_manual_nudge.py`, including the migration).
 
+## 41. Staff cards show only the prepayment as paid; «🏠 Меню» swallows the payment-check alert — FIXED 2026-12-15 (offline tests, not deployed)
+
+Found on 2026-12-15 in a live test order with Irina on production (essay, 1000 ₽, run from a fresh
+order to «Завершён», payments claimed in text only).
+
+- **Wrong paid amount.** After the client claimed the final payment and the file went out, the
+  cards still said «1000 ₽ · оплачено 500 ₽». `_money_line`, `_full_card` and `_format_order` read
+  `prepaid_amount`, which only ever holds the prepayment. Fix: `_paid_amount()` returns the full
+  price once the status is `awaiting_final_release` or `completed` (the client said they paid the
+  rest), otherwise the prepayment as before. Display only: no stored value, sheet or money logic
+  changes.
+- **Lost «⏸ Оплаты нет».** The payment-check alert's «🏠 Меню» edited the alert into the home screen
+  (one card per screen, #40). Once the alert has been sent, the check is not in any menu list
+  (`list_pending_payment_reviews` only lists unsent ones), so after one tap on «Меню» the only way
+  left to pause was the hidden `/pause_payment`. Fix: on this alert «🏠 Меню» uses `m:homenew`, which
+  opens the home screen as a new message and leaves the alert with its button in place.
+- Not changed: a push alert is a snapshot. Its «🆓 Свободен» line does not update when someone
+  claims the order, which matches #40 («карточки этого же события у других админов не меняются»).
+  Live-updating it would need the sent message ids stored, which is a schema change.
+- Also seen in the same test, not fixed here: after «Доплатил 500» Irina repeated the old quote
+  («Стоимость эссе — 1000 ₽ … Подходит ли Вам эта цена») before the file went out. The order state
+  was right; this is model text. It needs the server log for that turn to diagnose.
+- Tests: `tests/test_paid_amount_and_payment_card.py` (fails without the fix), plus the updated
+  expected buttons in `tests/test_card_buttons.py`. Full suite 481/481. Not verified in real Telegram.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -1947,3 +1972,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #36 deployed 2026-12-02 ~01:50 MSK (server tests 297/297, migration moved 1 live order; backup in /root/predeploy-36-20261202-0148). #37 open: real-model gaps in two-order attribution.
 #38 fixed 2026-12-02 (offline tests 304/304, not deployed): «Не напоминать мне» / «…всем админам» on escalation cards.
 #40 open (design agreed 2026-12-15): staff bot redesign — card pager, everything a button; build plan in six steps, design in `docs/staff-bot-redesign.md`. Step 1 (cards and pager) fixed 2026-12-15 (offline tests 324/324, not deployed). Step 2 (home screens, «Ждут решения» queue, in-place card updates, «✖ Отмена») fixed 2026-12-15 (offline tests 340/340, not deployed); payments in the queue need a schema change (owner's yes). Step 3 («🗂 Заказы» filters incl. «⚠️ Проблемные» and «💸 Выплаты исполнителям»; Передать / В свободные / Пауза / Исполнителю оплачено as buttons) fixed 2026-12-15 (offline tests 356/356, not deployed). Step 4 («👥 Команда» with add / remove / orders, «⚙️ Настройки» alerts toggle, typed duplicates dropped, `/help`) fixed 2026-12-15 (offline tests 379/379, not deployed).
+#41 fixed 2026-12-15 (offline tests 481/481, not deployed): paid amount after the final payment and «🏠 Меню» on the payment-check alert.
