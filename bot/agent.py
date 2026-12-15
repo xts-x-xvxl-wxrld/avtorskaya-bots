@@ -864,6 +864,77 @@ def _auto_target(persona_key: str, chat_id: int, session: dict, statuses: tuple,
     return None
 
 
+# ---- Кодовые подстраховки правил привязки (issues.md #37) ------------------------------------
+# Реальная модель на model_ab иногда пропускала два правила из #36: замечания сразу после сдачи
+# одной из работ отвечала текстом без request_correction (исполнитель о них не узнал бы), а при
+# устаревшем фокусе отвечала по существу, не спросив, о какой работе речь. Подсказки в промпте
+# мало — проверяем ответ кодом, как у payment_nudge / price_guard.
+_REMARKS_RE = re.compile(
+    r"\b(?:исправ|поправ|переправ|передела|перепиш|переписа|доработ|расшир|дополн|дописа|добав|"
+    r"сократ|убер|убра|замен|правк|замечани|ошибк|опечат|коротк|не\s+хватает|не\s+соответств)\w*",
+    re.IGNORECASE,
+)
+_NO_REMARKS_RE = re.compile(
+    r"\b(?:ничего|не\s+надо|не\s+нужно|не\s+стоит)\b[^.!?\n]{0,30}?"
+    r"(?:исправ|поправ|передел|дораб|правк|менять|добавл)",
+    re.IGNORECASE,
+)
+
+
+def _work_stem(order: dict) -> str:
+    """Начало названия вида работы для поиска в словах клиента: «курсо» ловит «курсовой»,
+    «курсовую»; короткие («эссе», «вкр») — целиком."""
+    work = ((order.get("collected") or {}).get("work_type") or "").strip().lower()
+    word = work.split()[0] if work else ""
+    return word[:5]
+
+
+def _named_orders(text: str, orders: list[dict]) -> set[str]:
+    """Заказы, вид работы которых клиент назвал в сообщении (явная подсказка, правило 1)."""
+    low = text.lower()
+    return {o["order_id"] for o in orders if o.get("order_id") and _work_stem(o) and _work_stem(o) in low}
+
+
+def _remarks_target(user_text: str, orders: list[dict]) -> dict | None:
+    """Заказ, к которому по правилу «совпадение по стадии» относятся замечания клиента: у клиента
+    несколько открытых заказов, сдан ровно один, сообщение похоже на замечания и не называет
+    другую работу. None — подстраховка не нужна."""
+    live = _live_orders(orders)
+    if len(live) < 2 or not _REMARKS_RE.search(user_text) or _NO_REMARKS_RE.search(user_text):
+        return None
+    delivered = [o for o in live if o.get("status") == "completed"]
+    if len(delivered) != 1:
+        return None
+    named = _named_orders(user_text, live)
+    if named and delivered[0]["order_id"] not in named:
+        return None
+    return delivered[0]
+
+
+def _stale_focus_options(session: dict, orders: list[dict], user_text: str) -> list[dict]:
+    """Открытые заказы, между которыми надо спросить клиента (правило 5): фокус устарел, клиент
+    задал вопрос и не назвал работу. Пусто — подстраховка не нужна."""
+    live = _live_orders(orders)
+    if len(live) < 2 or "?" not in user_text or _named_orders(user_text, live):
+        return []
+    hours = _hours_since(session.get("focus_set_at"))
+    if hours is None or hours < FOCUS_STALE_HOURS:
+        return []
+    return live
+
+
+def _which_order_question(options: list[dict]) -> str:
+    """Короткий вопрос клиенту, о какой работе речь, — если модель так и не спросила сама."""
+    names = []
+    for o in options:
+        collected = o.get("collected") or {}
+        name = (collected.get("work_type") or "новый заказ").strip().lower()
+        topic = " ".join((collected.get("topic") or "").split()[:6])
+        names.append(f"{name} «{topic}»" if topic else name)
+    listed = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " или " + names[-1]
+    return f"Подскажите, это по какой работе: {listed}?"
+
+
 def _order_is_finished(order: dict) -> bool:
     """Заказ можно убрать из открытых в историю при start_new_order: отказ по технической теме
     или сданный заказ, у которого закончилась гарантия (пока гарантия идёт, к нему ещё могут
@@ -2376,6 +2447,13 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     # Ждал ли оплаты на входе хотя бы один открытый заказ клиента (не обязательно тот, что в фокусе)
     turn_started_awaiting = any(o.get("status") in _AWAITING_PAYMENT_STATUSES for o in orders) \
         or turn_started_status in _AWAITING_PAYMENT_STATUSES
+    # Подстраховки привязки при нескольких заказах (issues.md #37) — по состоянию на входе хода.
+    remarks_target = _remarks_target(user_text, orders)
+    remarks_labels = _order_labels(orders) if remarks_target else {}
+    correction_nudge_sent = False
+    stale_options = [] if (remarks_target or _PAYMENT_SENT_RE.search(user_text)) \
+        else _stale_focus_options(session, orders, user_text)
+    stale_nudge_sent = False
     rate_limit_retries = [_RATE_LIMIT_MAX_RETRIES]
 
     for iteration in range(MAX_TOOL_ITERATIONS):
@@ -2393,7 +2471,8 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         usage_meta = {
             "persona": persona_key, "chat_id": chat_id, "turn": turn_id, "iteration": iteration,
             "status": session["status"], "tool_choice": tool_choice,
-            "nudge": nudge_sent or payment_nudge_sent or price_guard_sent,
+            "nudge": nudge_sent or payment_nudge_sent or price_guard_sent or correction_nudge_sent
+                     or stale_nudge_sent,
             "history_msgs": len(working_messages) - 1,
         }
         try:
@@ -2519,6 +2598,72 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
                 }
             )
             continue
+
+        # Замечания сразу после сдачи одной из нескольких работ, а request_correction не вызван —
+        # ответ текстом оставил бы заказ «сданным», и исполнитель о правках не узнал бы
+        # (issues.md #37). Один повтор с подсказкой, на какой заказ; без форсирования инструмента:
+        # если сообщение всё-таки не про правки, модель просто перепишет ответ.
+        if remarks_target and not correction_nudge_sent and "request_correction" not in tools_called:
+            correction_nudge_sent = True
+            target_id = remarks_target["order_id"]
+            target_label = remarks_labels.get(target_id, "сданная работа")
+            usage.record_event("correction_nudge", usage_meta, order=target_id, snippet=text[:200])
+            logger.warning(
+                "correction_nudge persona=%s chat=%s order=%s — замечания к сданной работе, request_correction не вызван: %r",
+                persona_key, chat_id, target_id, text[:200],
+            )
+            working_messages.append({"role": "assistant", "content": text})
+            working_messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"Похоже, клиент пишет замечания к уже сданной работе «{target_label}» "
+                        f"(id={target_id}), а ты не вызвала request_correction — ответила только "
+                        "текстом, и исполнитель о замечаниях не узнает. Если это замечания к этой "
+                        f"работе — вызови request_correction с order_id={target_id} и кратким описанием "
+                        "прямо сейчас, затем коротко ответь клиенту. Если сообщение на самом деле не про "
+                        "правки этой работы — просто напиши ответ клиенту заново."
+                    ),
+                }
+            )
+            continue
+        if remarks_target and correction_nudge_sent and "request_correction" not in tools_called:
+            usage.record_event("correction_nudge_ignored", usage_meta, order=remarks_target["order_id"],
+                               snippet=text[:200])
+            remarks_target = None   # одно событие за ход
+
+        # Фокус устарел, у клиента несколько заказов, он задал вопрос, не назвав работу, а модель
+        # ответила по существу, не спросив, о какой работе речь (issues.md #37, правило 5).
+        # Если за ход вызван хоть один инструмент, модель уже определилась с заказом — не мешаем.
+        # Один повтор с подсказкой; если вопроса всё равно нет — вопрос задаёт код.
+        if stale_options and not tools_called and "?" not in text:
+            example = _which_order_question(stale_options)
+            if not stale_nudge_sent:
+                stale_nudge_sent = True
+                usage.record_event("stale_focus_nudge", usage_meta, snippet=text[:200])
+                logger.warning(
+                    "stale_focus_nudge persona=%s chat=%s — фокус устарел, ответ не уточняет заказ: %r",
+                    persona_key, chat_id, text[:200],
+                )
+                working_messages.append({"role": "assistant", "content": text})
+                working_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"О заказе в фокусе говорили больше {FOCUS_STALE_HOURS} ч назад, у клиента "
+                            "несколько открытых заказов, а из его сообщения не ясно, о какой работе речь. "
+                            "Не отвечай по существу и не вызывай инструменты — сначала одним коротким "
+                            f"вопросом уточни, о какой работе речь, например: «{example}»"
+                        ),
+                    }
+                )
+                continue
+            usage.record_event("stale_focus_question", usage_meta, snippet=text[:200])
+            logger.warning(
+                "stale_focus_question persona=%s chat=%s — вопрос о заказе не задан и после повтора, задаю кодом: %r",
+                persona_key, chat_id, text[:200],
+            )
+            text = example
 
         # Сумма в ₽, которой нет ни в заказе, ни в ответах инструментов, ни в словах клиента —
         # выдуманная цена (см. коммент у _RUB_AMOUNT_RE). Один повтор с подсказкой, дальше —

@@ -1406,7 +1406,7 @@ the dict); never test `order_id is None` to mean «not saved» — use `saved`; 
 pointing at a deleted order is repaired by `_save`. Tests must use a temp DB (two old test
 classes silently used `data/bot.db` through `_state_block`; fixed in 8a44b71).
 
-## 37. Real model sometimes misses two-order attribution rules — OPEN (found 2026-12-02)
+## 37. Real model sometimes misses two-order attribution rules — FIXED 2026-12-15 (offline tests, not deployed)
 
 After deploying #36, `scripts/model_ab.py --only 15-20` on the production model
 (`qwen/qwen3.7-plus`, reasoning off) passed 10/12, then a rerun of the two weak scenarios ×6:
@@ -1424,6 +1424,28 @@ exactly one open order is delivered/completed and the message reads as remarks, 
 `request_correction` the way the narration/price guards do; stale focus — when focus is older
 than the threshold and more than one order fits, add a required «ask which order» instruction
 for this turn (or reject a reply that doesn't ask). Re-run model_ab 17 and 19 ×6 after.
+
+**Applied (`bot/agent.py`, checked in code after the model's text reply, multi-order chats only):**
+- *Remarks after delivery* (`_remarks_target`, event `correction_nudge`): at the start of the
+  turn the client has 2+ live orders, exactly one is `completed`, the message matches
+  `_REMARKS_RE` (исправ/поправ/доработ/расшир/коротк/не хватает…), is not a «ничего исправлять не
+  надо» (`_NO_REMARKS_RE`) and does not name a different work. If the model answers without
+  `request_correction`, it gets one retry with a hint naming the order (`order_id=…`). The tool
+  is not forced: on a false positive the model just rewrites the reply. If it still skips the
+  tool, `correction_nudge_ignored` is logged and the reply goes out as is (no code-side
+  correction: a wrong one would reach the writer).
+- *Stale focus* (`_stale_focus_options`, events `stale_focus_nudge` / `stale_focus_question`):
+  2+ live orders, focus older than `FOCUS_STALE_HOURS`, the client's message contains «?» and
+  names no work, no payment/remarks message, no tool called this turn, and the reply has no
+  «?». One retry asking for a short «which work?» question; if the reply still has no
+  question, code sends `_which_order_question` («Подскажите, это по какой работе: курсовая
+  «…» или эссе «…»?»). This also stops the «…вернусь к Вам с ответом» reply from scenario 19
+  from auto-escalating the chat.
+- Single-order chats are unchanged. Tests: `tests/test_two_order_guards.py`. Event labels added
+  to `scripts/usage_report.py`.
+
+**Not verified:** the real model was not re-run (`scripts/model_ab.py --only 17,19` ×6 costs API
+money; the owner should run it before deploying).
 
 ## 38. Escalation reminders can only be stopped by resuming the chat — FIXED 2026-12-02 (offline tests, not deployed)
 
