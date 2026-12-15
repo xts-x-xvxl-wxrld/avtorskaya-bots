@@ -257,44 +257,163 @@ def _uploaded_files(persona: str, chat_id: int, since: str | None = None,
     return files
 
 
-async def _staff_text(client: TelegramClient) -> str:
-    """Текст команды — общий для /list_staff и раздела «Команда» в /start-меню.
-    Везде — @username/имя через _display_name, а не голый telegram_id (команда
-    попросила: никаких id в упоминаниях коллег)."""
-    env_admin_ids = {int(x.strip()) for x in os.environ.get("ADMIN_TELEGRAM_IDS", "").split(",") if x.strip()}
-    env_worker_ids = {int(x.strip()) for x in os.environ.get("WORKER_TELEGRAM_IDS", "").split(",") if x.strip()}
-    dynamic = db.list_staff()
+def _env_ids(name: str) -> set[int]:
+    return {int(x.strip()) for x in os.environ.get(name, "").split(",") if x.strip()}
 
-    lines = ["👥 Команда:"]
-    unresolved = False
 
-    def _track(name: str) -> str:
-        nonlocal unresolved
-        if name.startswith("id "):
-            unresolved = True
-        return name
+def _team_members() -> list[dict]:
+    """Вся команда для раздела «👥 Команда» (issues.md #40, шаг 4): из .env и добавленные
+    через бота. Сначала админы, потом исполнители, внутри — по id (порядок не прыгает).
+    removable — только добавленные через бота: людей из .env снимает владелец на сервере."""
+    dynamic = {s["telegram_id"]: s for s in db.list_staff()}
+    members = []
+    for telegram_id in _admin_ids() | _worker_ids():
+        role = _role_for(telegram_id)
+        stored = dynamic.get(telegram_id)
+        from_env = telegram_id in _env_ids("ADMIN_TELEGRAM_IDS") | _env_ids("WORKER_TELEGRAM_IDS")
+        members.append({"telegram_id": telegram_id, "role": role,
+                        "username": stored["username"] if stored else None,
+                        "removable": stored is not None and not from_env})
+    members.sort(key=lambda m: (m["role"] != "admin", m["telegram_id"]))
+    return members
 
-    if env_admin_ids:
-        names = [_track(await _display_name(client, i)) for i in sorted(env_admin_ids)]
-        lines.append("Админы (.env, статично): " + ", ".join(names))
-    if env_worker_ids:
-        names = [_track(await _display_name(client, i)) for i in sorted(env_worker_ids)]
-        lines.append("Исполнители (.env, статично): " + ", ".join(names))
-    if dynamic:
-        lines.append("\nДобавлены через /add_writer (снять — /remove_writer):")
-        for s in dynamic:
-            label = f"@{s['username']}" if s["username"] else _track(await _display_name(client, s["telegram_id"]))
-            lines.append(f"  {label} — {s['role']}")
-    else:
-        lines.append("\nЧерез /add_writer никто не добавлен.")
 
-    if unresolved:
-        lines.append(
-            "\nℹ️ Для кого-то из команды не удалось определить имя — Telegram не "
-            "даёт боту искать профиль того, кто ему ни разу не писал. Пусть пришлёт "
-            "этому боту /start один раз, после этого имя определится само."
-        )
+async def _member_name(client: TelegramClient, member: dict) -> str | None:
+    """@username / имя; None — Telegram не отдал боту профиль (человек ни разу не писал боту)."""
+    if member.get("username"):
+        return f"@{member['username']}"
+    name = await _display_name(client, member["telegram_id"])
+    return None if name.startswith("id ") else name
+
+
+def _member_card(member: dict, name: str | None, sender_id: int) -> str:
+    """Карточка человека: имя, роль, сколько заказов в работе, оповещения. Без telegram_id."""
+    you = " (это вы)" if member["telegram_id"] == sender_id else ""
+    lines = [f"👤 {name or 'Без имени'}{you}",
+             "🛡 Админ" if member["role"] == "admin" else "✍️ Исполнитель"]
+    count = _open_orders_count(member["telegram_id"])
+    lines.append(f"📋 Заказов в работе: {count}" if count else "📋 Заказов в работе нет")
+    if db.get_subscribed(member["telegram_id"]) is False:
+        lines.append("🔕 Оповещения о новых заказах выключены")
+    if not member["removable"]:
+        lines.append("\nℹ️ Записан(а) в настройках сервера — убрать отсюда нельзя, это делает владелец.")
+    if name is None:
+        lines.append("\nℹ️ Имя не определилось: Telegram не показывает боту тех, кто ему ни разу "
+                     "не писал. Пусть человек пришлёт этому боту /start.")
     return "\n".join(lines)
+
+
+def _locate_member(members: list[dict], index: int, member_id: int | None) -> int:
+    if member_id is not None:
+        for i, m in enumerate(members):
+            if m["telegram_id"] == member_id:
+                return i
+    return max(0, min(index, len(members) - 1))
+
+
+async def _team_view(client: TelegramClient, index: int, sender_id: int,
+                     member_id: int | None = None) -> tuple[str, list]:
+    """«👥 Команда»: один человек на экран, кнопки «📂 Заказы», «➖ Убрать», пейджер,
+    «➕ Добавить исполнителя» и «🏠 Меню». member_id — открыть именно этого человека,
+    даже если список сдвинулся (кого-то добавили или убрали)."""
+    members = _team_members()
+    add_row = [Button.inline("➕ Добавить исполнителя", "t:add")]
+    home_row = [Button.inline("🏠 Меню", "m:home")]
+    if not members:
+        return "👥 Команда\n\nВ команде пока никого нет.", [add_row, home_row]
+    index = _locate_member(members, index, member_id)
+    member = members[index]
+    target = member["telegram_id"]
+    text = _member_card(member, await _member_name(client, member), sender_id)
+
+    actions = []
+    count = _open_orders_count(target)
+    if count:
+        actions.append(Button.inline(f"📂 Заказы ({count})", f"t:ord:{index}:{target}"))
+    if member["removable"] and target != sender_id:
+        actions.append(Button.inline("➖ Убрать", f"t:rm:{index}:{target}"))
+    rows = [actions] if actions else []
+    total = len(members)
+    if total > 1:
+        rows.append([Button.inline("◀️", f"m:staff:{(index - 1) % total}"),
+                     Button.inline(f"{index + 1} / {total}", "m:noop"),
+                     Button.inline("▶️", f"m:staff:{(index + 1) % total}")])
+    rows += [add_row, home_row]
+    return _clip(f"👥 Команда\n\n{text}", CARD_TEXT_LIMIT), rows
+
+
+async def _member_orders_view(client: TelegramClient, index: int, member_id: int) -> tuple[str, list]:
+    """«📂 Заказы» с карточки человека: его заказы в работе кнопками — каждая открывает
+    карточку заказа с действиями («👉 Передать», «↩️ В свободные» …)."""
+    member = next((m for m in _team_members() if m["telegram_id"] == member_id), None)
+    name = (await _member_name(client, member) if member else None) or "Без имени"
+    orders = [o for o in db.list_claimed_orders(member_id) if o["status"] in _REASSIGNABLE_STATUSES]
+    rows = []
+    for o in orders:
+        data = _odata("cd", None, o["order_id"])
+        if data:
+            rows.append([Button.inline(f"📂 {_one_line(_order_line(o), 40)}", data)])
+    text = (f"📂 Заказы в работе у {name}: {len(orders)}\n\nНажмите на заказ — откроется его карточка."
+            if orders else f"У {name} сейчас нет заказов в работе.")
+    rows.append([Button.inline("◀️ Назад", f"m:staff:{index}:{member_id}"), Button.inline("🏠 Меню", "m:home")])
+    return text, rows
+
+
+def _settings_view(role: str, sender_id: int) -> tuple[str, list]:
+    """«⚙️ Настройки» (issues.md #40, шаг 4): оповещения о новых заказах вкл/выкл — вместо
+    /subscribe и /unsubscribe. Нет записи — считаем «включены»: /start подписывает."""
+    on = db.get_subscribed(sender_id) is not False
+    lines = ["⚙️ Настройки", "",
+             f"🔔 Оповещения о новых заказах: {'включены' if on else 'выключены'}",
+             "Когда клиент оплатит заказ, придёт его карточка с кнопкой «✅ Взять заказ»."]
+    if role == "admin":
+        lines.append("\nОповещения админа (ждут решения, оплаты, проблемы с заказами) приходят всегда.")
+    toggle = (Button.inline("🔕 Выключить оповещения", "m:sub:0") if on
+              else Button.inline("🔔 Включить оповещения", "m:sub:1"))
+    return "\n".join(lines), [[toggle], [Button.inline("🏠 Меню", "m:home")]]
+
+
+def _help_text(role: str) -> str:
+    lines = ["ℹ️ Всё делается кнопками в меню — команды набирать не нужно.", "",
+             "/start или /menu — главное меню.", ""]
+    if role == "admin":
+        lines += ["📥 Ждут решения — эскалации, сданные работы и ответы на правки.",
+                  "📋 Мои заказы — заказы, которые вы взяли сами.",
+                  "🗂 Заказы — все заказы по спискам; на карточке — передать, вернуть в свободные, "
+                  "пауза бота, выплата исполнителю.",
+                  "👥 Команда — кто в команде, их заказы; добавить или убрать исполнителя.",
+                  "⚙️ Настройки — оповещения о новых заказах."]
+    else:
+        lines += ["🆕 Свободные заказы — посмотреть и взять заказ.",
+                  "📋 Мои заказы — файлы клиента, сдать работу, ответить на правки.",
+                  "⚙️ Настройки — оповещения о новых заказах."]
+    lines += ["", "Если кнопка ответила «Карточка устарела» — откройте меню заново: /start."]
+    return "\n".join(lines)
+
+
+# Команды в меню Telegram (кнопка «/» у поля ввода) — только эти три (issues.md #40, шаг 4).
+BOT_COMMANDS = (("start", "Главное меню"), ("menu", "Главное меню"), ("help", "Как пользоваться ботом"))
+
+# Набираемые команды, у которых теперь есть полная замена кнопками (issues.md #40, шаг 4).
+# На них бот отвечает «теперь это в меню», а не молчит. /deliver, /reply, /pause, /resume,
+# /pause_payment и /resume_payment остались скрытым запасным путём: у кнопок нет того же
+# (сдача файлом с подписью-командой, пауза чата без заказа, комментарий к «оплаты нет»).
+RETIRED_COMMANDS = ("orders", "myorders", "claim", "active", "escalations", "payments", "reviews",
+                    "subscribe", "unsubscribe", "list_staff", "add_writer", "remove_writer",
+                    "reassign", "unclaim", "paid_writer")
+RETIRED_COMMAND_TEXT = ("Эта команда больше не нужна — всё теперь кнопками в меню. "
+                        "Подсказка по разделам: /help")
+
+
+async def _register_bot_commands(client: TelegramClient) -> None:
+    """Короткий список команд в меню Telegram вместо прежних двух десятков."""
+    from telethon.tl.functions.bots import SetBotCommandsRequest
+    from telethon.tl.types import BotCommand, BotCommandScopeDefault
+    try:
+        await client(SetBotCommandsRequest(scope=BotCommandScopeDefault(), lang_code="",
+                                           commands=[BotCommand(c, d) for c, d in BOT_COMMANDS]))
+    except Exception:
+        logger.exception("Failed to register control bot commands")
 
 
 def _order_line(session: dict) -> str:
@@ -358,29 +477,6 @@ async def _apply_claim(client: TelegramClient, order_id: str, sender_id: int) ->
             except Exception:
                 logger.exception("Failed to notify admin=%s about claim order_id=%s", admin_id, order_id)
     return True
-
-
-async def _resolve_staff(client: TelegramClient, arg: str, sender_id: int) -> int | None:
-    """Аргумент /reassign: «me»/«я», числовой Telegram ID или @username. Возвращает
-    telegram_id, только если это действующий член команды (иначе None)."""
-    arg = arg.strip()
-    if arg.lower() in ("me", "я"):
-        return sender_id
-    arg = arg.lstrip("@")
-    target_id = None
-    if arg.lstrip("-").isdigit():
-        target_id = int(arg)
-    else:
-        for s in db.list_staff():
-            if s["username"] and s["username"].lower() == arg.lower():
-                target_id = s["telegram_id"]
-                break
-        if target_id is None:
-            try:
-                target_id = (await client.get_entity(arg)).id
-            except Exception:
-                return None
-    return target_id if _is_authorized(target_id) else None
 
 
 async def _apply_reassign(client: TelegramClient, order_id: str, new_id: int | None,
@@ -2666,11 +2762,12 @@ def _menu_home_view(role: str, sender_id: int) -> tuple[str, list]:
         rows = [[Button.inline(_counted("📥 Ждут решения", queue), "m:cat:queue:0")],
                 my_button,
                 [Button.inline("🗂 Заказы", "m:orders")],
-                [Button.inline("👥 Команда", "m:staff")]]
+                [Button.inline(_counted("👥 Команда", len(_team_members())), "m:staff")]]
     else:
         free = len(db.list_unclaimed_orders())
         lines = ["🏠 Главное меню", "", *mine, f"🆕 Свободных заказов: {free}"]
         rows = [[Button.inline(_counted("🆕 Свободные заказы", free), "m:cat:orders:0")], my_button]
+    rows.append([Button.inline("⚙️ Настройки", "m:set")])
     return "\n".join(lines), rows
 
 
@@ -2760,7 +2857,7 @@ async def _card_names(client: TelegramClient, key: str, index: int, role: str, s
 
 # Кнопки навигации, которые остаются на карточке после действия: пейджер, «◀️ Назад»,
 # «🏠 Меню». Кнопки действий («Одобрить», «Включить бота» …) уходят — второй раз их не нажать.
-_NAV_CALLBACK = re.compile(rb"^m:(cat:\w+:\d+|noop|home|orders)$")
+_NAV_CALLBACK = re.compile(rb"^m:(cat:\w+:\d+|staff(:\d+(:-?\d+)?)?|noop|home|orders)$")
 
 # Ожидания текста от админа, которые снимает «✖ Отмена» (issues.md #40). У черновиков
 # сдачи и замены файла своя отмена (sub:no / rpl:no) — они удаляют скачанные файлы.
@@ -2845,27 +2942,16 @@ def run_control_bot() -> None:
         if role is None:
             await event.respond("Доступ закрыт. Обратитесь к администратору, чтобы добавил ваш Telegram ID в список команды.")
             return
-        db.set_subscribed(event.sender_id, True)
+        # Подписываем только в первый раз: если человек выключил оповещения в «⚙️ Настройки»,
+        # повторный /start не должен молча включать их обратно (issues.md #40, шаг 4).
+        if db.get_subscribed(event.sender_id) is None:
+            db.set_subscribed(event.sender_id, True)
         sender = await event.get_sender()
         greeting_name = getattr(sender, "first_name", None) or (
             f"@{sender.username}" if getattr(sender, "username", None) else "коллега"
         )
         text, buttons = _menu_home_view(role, event.sender_id)
         await event.respond(f"Привет, {greeting_name}!\n\n{text}", buttons=buttons)
-
-    @client.on(events.NewMessage(pattern=r"^/subscribe$"))
-    async def _subscribe(event: events.NewMessage.Event) -> None:
-        if not _is_authorized(event.sender_id):
-            return
-        db.set_subscribed(event.sender_id, True)
-        await event.respond("Готово, вы подписаны на новые заказы.")
-
-    @client.on(events.NewMessage(pattern=r"^/unsubscribe$"))
-    async def _unsubscribe(event: events.NewMessage.Event) -> None:
-        if not _is_authorized(event.sender_id):
-            return
-        db.set_subscribed(event.sender_id, False)
-        await event.respond("Вы отписаны от новых заказов.")
 
     @client.on(events.NewMessage(pattern=r"^/menu$"))
     async def _menu(event: events.NewMessage.Event) -> None:
@@ -2875,38 +2961,20 @@ def run_control_bot() -> None:
         text, buttons = _menu_home_view(role, event.sender_id)
         await event.respond(text, buttons=buttons)
 
-    @client.on(events.NewMessage(pattern=r"^/add_writer$"))
-    async def _add_writer(event: events.NewMessage.Event) -> None:
-        if _role_for(event.sender_id) != "admin":
+    @client.on(events.NewMessage(pattern=r"^/help$"))
+    async def _help(event: events.NewMessage.Event) -> None:
+        role = _role_for(event.sender_id)
+        if role is None:
             return
-        db.set_pending_admin_input(event.sender_id, "add_writer")
-        await event.respond(
-            "Пришлите @username исполнителя следующим сообщением.\n\n"
-            "Учтите: бот сможет найти его, только если у него есть публичный @username "
-            "и он хотя бы раз писал любому боту (ограничение Telegram для ботов, не наше). "
-            "Если бот его не найдёт — попросите исполнителя сначала прислать /start этому "
-            "боту, затем повторите /add_writer.",
-            buttons=[_cancel_row("add_writer")],
-        )
+        await event.respond(_help_text(role), buttons=[[Button.inline("🏠 Меню", "m:home")]])
 
-    @client.on(events.NewMessage(pattern=r"^/remove_writer$"))
-    async def _remove_writer(event: events.NewMessage.Event) -> None:
-        if _role_for(event.sender_id) != "admin":
+    @client.on(events.NewMessage(pattern=r"^/(" + "|".join(RETIRED_COMMANDS) + r")(@\w+)?(\s|$)"))
+    async def _retired_command(event: events.NewMessage.Event) -> None:
+        """Убранные набираемые команды (issues.md #40, шаг 4) — короткий ответ «теперь в меню»
+        вместо тишины, чтобы человек по старой памяти не решил, что бот сломался."""
+        if not _is_authorized(event.sender_id):
             return
-        db.set_pending_admin_input(event.sender_id, "remove_writer")
-        await event.respond(
-            "Пришлите @username или Telegram ID исполнителя для удаления следующим сообщением.\n\n"
-            "Учтите: это снимает доступ только тем, кто был добавлен через /add_writer. "
-            "Людей из ADMIN_TELEGRAM_IDS/WORKER_TELEGRAM_IDS в .env так убрать нельзя — "
-            "их нужно снять там же и перезапустить бота.",
-            buttons=[_cancel_row("remove_writer")],
-        )
-
-    @client.on(events.NewMessage(pattern=r"^/list_staff$"))
-    async def _list_staff(event: events.NewMessage.Event) -> None:
-        if _role_for(event.sender_id) != "admin":
-            return
-        await event.respond(await _staff_text(client))
+        await event.respond(RETIRED_COMMAND_TEXT, buttons=[[Button.inline("🏠 Меню", "m:home")]])
 
     @client.on(events.NewMessage())
     async def _catch_pending_admin_input(event: events.NewMessage.Event) -> None:
@@ -2940,54 +3008,43 @@ def run_control_bot() -> None:
                 db.clear_pending_admin_input(sender_id)
                 return  # админ передумал/ввёл другую команду — она обработается своим хендлером
 
+            if _role_for(sender_id) != "admin":
+                db.clear_pending_admin_input(sender_id)
+                return  # сняли с роли, пока ждали ответ
             username = text.lstrip("@")
             try:
                 entity = await client.get_entity(username)
             except Exception:
-                logger.exception("Failed to resolve username=%s for /add_writer by admin=%s", username, sender_id)
+                logger.exception("Failed to resolve username=%s for add_writer by admin=%s", username, sender_id)
                 await event.respond(
                     f"Не нашёл @{username}. Возможно, у него нет публичного username или он ещё "
-                    "ни разу не писал этому боту — попросите сначала прислать /start, затем "
-                    "повторите /add_writer."
+                    "ни разу не писал этому боту — попросите сначала прислать боту /start. "
+                    "Пришлите другой @username или нажмите «✖ Отмена».",
+                    buttons=[_cancel_row("add_writer")],
                 )
                 return  # состояние осталось — админ может сразу попробовать другой username
 
             db.clear_pending_admin_input(sender_id)
+            back = [[Button.inline("👥 Команда", f"m:staff:0:{entity.id}"), Button.inline("🏠 Меню", "m:home")]]
+            if _is_authorized(entity.id):
+                await event.respond(f"@{username} уже в команде.", buttons=back)
+                return
             db.add_staff(entity.id, getattr(entity, "username", None), "worker", sender_id)
-            db.set_subscribed(entity.id, True)
+            if db.get_subscribed(entity.id) is None:
+                db.set_subscribed(entity.id, True)
             await event.respond(
-                f"Готово — @{username} (id {entity.id}) добавлен как исполнитель и подписан на "
-                "новые заказы."
+                f"Готово — @{username} добавлен(а) как исполнитель и подписан(а) на новые заказы.",
+                buttons=back,
             )
             return
 
         if kind == "remove_writer":
-            if not text or text.startswith("/"):
-                db.clear_pending_admin_input(sender_id)
-                return
-
-            arg = text.lstrip("@")
+            # Вопрос от убранной команды /remove_writer, оставшийся открытым с прошлой версии
+            # бота. Убирают теперь кнопкой «➖ Убрать» с подтверждением (issues.md #40, шаг 4).
             db.clear_pending_admin_input(sender_id)
-            target_id = None
-            if arg.lstrip("-").isdigit():
-                target_id = int(arg)
-            else:
-                for s in db.list_staff():
-                    if s["username"] and s["username"].lower() == arg.lower():
-                        target_id = s["telegram_id"]
-                        break
-
-            if target_id is None or not db.remove_staff(target_id):
-                await event.respond(
-                    f"Не нашёл {text} в динамическом списке команды (добавленном через /add_writer). "
-                    "Если человек в списке из .env — уберите его там вручную и перезапустите бота."
-                )
-                return
-            text, buttons = _removed_writer_orders_view(target_id)
-            await event.respond(
-                f"Готово — удалён(а) из команды (id {target_id}). Доступ к боту потерян немедленно.{text}",
-                buttons=buttons,
-            )
+            if text and not text.startswith("/"):
+                await event.respond("Убрать человека теперь можно кнопкой «➖ Убрать» на его карточке в "
+                                    "«👥 Команда».", buttons=[[Button.inline("👥 Команда", "m:staff")]])
             return
 
         if kind in ("reject_delivery", "reject_reply"):
@@ -3034,97 +3091,6 @@ def run_control_bot() -> None:
                 return
             await _replace_collect(event, [event.message], text)
             return
-
-    @client.on(events.NewMessage(pattern=r"^/orders$"))
-    async def _orders(event: events.NewMessage.Event) -> None:
-        role = _role_for(event.sender_id)
-        if role is None:
-            return
-        unclaimed = db.list_unclaimed_orders()
-        if not unclaimed:
-            await event.respond("Нет свободных заказов.")
-            return
-        # Отдельным сообщением на заказ — иначе у каждого не будет своей кнопки «Взять».
-        for session in unclaimed:
-            await event.respond(
-                _format_order(session, role),
-                buttons=[Button.inline("✅ Взять заказ", f"claim:{session['order_id']}")],
-            )
-
-    @client.on(events.NewMessage(pattern=r"^/myorders$"))
-    async def _myorders(event: events.NewMessage.Event) -> None:
-        role = _role_for(event.sender_id)
-        if role is None:
-            return
-        mine = db.list_claimed_orders(event.sender_id)
-        if not mine:
-            await event.respond("У вас пока нет заказов в работе.")
-            return
-        for session in mine:
-            await event.respond(_format_order(session, role), buttons=_my_order_buttons(session, event.sender_id))
-
-    @client.on(events.NewMessage(pattern=r"^/active$"))
-    async def _active(event: events.NewMessage.Event) -> None:
-        """Админский дашборд: все заказы в работе прямо сейчас, у кого угодно из
-        команды — в отличие от /orders (свободные) и /myorders (только свои)."""
-        if _role_for(event.sender_id) != "admin":
-            return
-        active = db.list_active_orders()
-        if not active:
-            await event.respond("Сейчас никто ничего не ведёт в работе.")
-            return
-        for session in active:
-            await event.respond(_format_order(session, "admin"))
-
-    @client.on(events.NewMessage(pattern=r"^/escalations$"))
-    async def _escalations(event: events.NewMessage.Event) -> None:
-        """Админский дашборд: все чаты, сейчас стоящие на паузе (AI-эскалации,
-        /pause, /pause_payment) — не зависит от того, успел ли пуш уже уйти."""
-        if _role_for(event.sender_id) != "admin":
-            return
-        active = db.list_active_escalations()
-        if not active:
-            await event.respond("Сейчас нет открытых эскалаций.")
-            return
-        for session in active:
-            text, buttons = _escalation_card(session)
-            await event.respond(text, buttons=buttons)
-
-    @client.on(events.NewMessage(pattern=r"^/payments$"))
-    async def _payments(event: events.NewMessage.Event) -> None:
-        """Админский дашборд: заявленные клиентом платежи, ещё ждущие сверки с
-        банком (та же выборка, что и разовый пуш _notify_payment_reviews —
-        здесь других способов «отметить решённым» нет, кроме /pause_payment)."""
-        if _role_for(event.sender_id) != "admin":
-            return
-        pending = db.list_pending_payment_reviews()
-        if not pending:
-            await event.respond("Сейчас нет платежей, ждущих проверки.")
-            return
-        for session in pending:
-            text, buttons, files = _payment_review_card(session)
-            try:
-                await _send_card(event.client, event.chat_id, text, buttons, files,
-                                 f"Чек / файлы клиента к заказу {session['order_id']}")
-            except Exception:
-                logger.exception("Failed to render /payments card for order_id=%s", session.get("order_id"))
-
-    @client.on(events.NewMessage(pattern=r"^/reviews$"))
-    async def _reviews(event: events.NewMessage.Event) -> None:
-        """Админский дашборд: сданные работы и ответы на правки, ещё ждущие
-        решения (одобрить/на доработку/заменить файл) — та же карточка, что и
-        разовый пуш, но отправленная только запросившему админу."""
-        if _role_for(event.sender_id) != "admin":
-            return
-        deliverables = db.list_open_deliverable_reviews()
-        replies = db.list_open_reply_reviews()
-        if not deliverables and not replies:
-            await event.respond("Сейчас нет работ, ждущих вашего решения.")
-            return
-        for session in deliverables:
-            await _send_deliverable_review(client, session, admin_ids=[event.sender_id])
-        for session in replies:
-            await _send_reply_review(client, session, admin_ids=[event.sender_id])
 
     @client.on(events.CallbackQuery(pattern=rb"^m:(.+)$"))
     async def _cb_menu(event: events.CallbackQuery.Event) -> None:
@@ -3177,11 +3143,31 @@ def run_control_bot() -> None:
             return
 
         if action == "staff":
+            # m:staff[:<n>[:<telegram_id>]] — карточка человека n в «👥 Команда» (issues.md #40, шаг 4).
             if role != "admin":
                 await event.answer("Нет доступа.", alert=True)
                 return
+            try:
+                index = int(parts[1]) if len(parts) > 1 else 0
+                member_id = int(parts[2]) if len(parts) > 2 else None
+            except ValueError:
+                await event.answer(STALE_CARD_TEXT, alert=True)
+                return
             await event.answer()
-            await event.edit(await _staff_text(client), buttons=[[Button.inline("◀️ В меню", "m:home")]])
+            text, buttons = await _team_view(client, index, event.sender_id, member_id)
+            await event.edit(text, buttons=buttons)
+            return
+
+        if action in ("set", "sub"):
+            # «⚙️ Настройки» и переключатель оповещений о новых заказах (m:sub:1 / m:sub:0).
+            if action == "sub":
+                if len(parts) < 2 or parts[1] not in ("0", "1"):
+                    await event.answer(STALE_CARD_TEXT, alert=True)
+                    return
+                db.set_subscribed(event.sender_id, parts[1] == "1")
+            await event.answer()
+            text, buttons = _settings_view(role, event.sender_id)
+            await event.edit(text, buttons=buttons)
             return
 
         if action in ("cat", "full", "it"):
@@ -3235,6 +3221,81 @@ def run_control_bot() -> None:
                 await client.send_file(event.sender_id, files, caption=f"Файл по заказу {order_id}")
             except Exception:
                 logger.exception("Failed to resend review file for order_id=%s kind=%s", order_id, kind)
+            return
+
+        await event.answer(STALE_CARD_TEXT, alert=True)
+
+    @client.on(events.CallbackQuery(pattern=rb"^t:(.+)$"))
+    async def _cb_team(event: events.CallbackQuery.Event) -> None:
+        """«👥 Команда» (issues.md #40, шаг 4): t:add — добавить исполнителя (следующим сообщением
+        @username, с «✖ Отмена»); t:ord:<n>:<id> — заказы человека; t:rm:<n>:<id> — подтверждение
+        «убрать»; t:yrm:<n>:<id> — убрать. Только админ; убрать можно только добавленных через
+        бота (людей из .env снимает владелец) и не себя."""
+        sender_id = event.sender_id
+        if _role_for(sender_id) != "admin":
+            await event.answer("Нет доступа.", alert=True)
+            return
+        parts = event.pattern_match.group(1).decode().split(":")
+        action = parts[0]
+
+        if action == "add":
+            await event.answer()
+            db.set_pending_admin_input(sender_id, "add_writer")
+            await event.edit(
+                "➕ Пришлите @username нового исполнителя следующим сообщением.\n\n"
+                "Бот найдёт человека, только если у него есть публичный @username и он хотя бы раз "
+                "писал этому боту (ограничение Telegram). Если не найдёт — попросите его сначала "
+                "прислать боту /start.",
+                buttons=[_cancel_row("add_writer")],
+            )
+            return
+
+        try:
+            index, target = int(parts[1]), int(parts[2])
+        except (IndexError, ValueError):
+            await event.answer(STALE_CARD_TEXT, alert=True)
+            return
+        back = Button.inline("✖ Отмена", f"m:staff:{index}:{target}")
+
+        if action == "ord":
+            await event.answer()
+            text, rows = await _member_orders_view(client, index, target)
+            await event.edit(text, buttons=rows)
+            return
+
+        if action in ("rm", "yrm"):
+            member = next((m for m in _team_members() if m["telegram_id"] == target), None)
+            if member is None:
+                await event.answer("Этого человека уже нет в команде.", alert=True)
+                return
+            if target == sender_id:
+                await event.answer("Себя убрать нельзя.", alert=True)
+                return
+            if not member["removable"]:
+                await event.answer("Этот человек записан в настройках сервера — убрать его может "
+                                   "только владелец.", alert=True)
+                return
+            name = await _member_name(client, member) or "Без имени"
+            if action == "rm":
+                await event.answer()
+                count = _open_orders_count(target)
+                orders = (f"\n\nЗа ним(ней) заказов в работе: {count} — после этого их нужно будет передать "
+                          "другим." if count else "")
+                await event.edit(
+                    f"👥 Команда\n\n{_member_card(member, name, sender_id)}\n\n➖ Убрать {name} из команды? "
+                    f"Доступ к боту пропадёт сразу.{orders}",
+                    buttons=[[Button.inline("✅ Да, убрать", f"t:yrm:{index}:{target}"), back]],
+                )
+                return
+            if not db.remove_staff(target):
+                await event.answer("Этого человека уже нет в команде.", alert=True)
+                return
+            await event.answer()
+            line = await _stamp_line(client, sender_id, f"➖ {name} убран(а) из команды")
+            tail, order_rows = _removed_writer_orders_view(target)
+            await event.edit(_clip(f"{line}{tail}", CARD_TEXT_LIMIT),
+                             buttons=(order_rows or []) + [[Button.inline("◀️ К команде", "m:staff"),
+                                                            Button.inline("🏠 Меню", "m:home")]])
             return
 
         await event.answer(STALE_CARD_TEXT, alert=True)
@@ -3386,17 +3447,6 @@ def run_control_bot() -> None:
         except Exception:
             logger.exception("Failed to resend files for order_id=%s to sender=%s", order_id, event.sender_id)
 
-    @client.on(events.NewMessage(pattern=r"^/claim (\S+)$"))
-    async def _claim(event: events.NewMessage.Event) -> None:
-        if not _is_authorized(event.sender_id):
-            return
-        order_id = event.pattern_match.group(1)
-        won = await _apply_claim(client, order_id, event.sender_id)
-        if not won:
-            await event.respond("Не получилось — заказ уже кто-то забрал (или такого ID нет).")
-            return
-        await event.respond(f"Заказ {order_id} закреплён за вами.")
-
     @client.on(events.CallbackQuery(pattern=rb"^claim:(.+)$"))
     async def _cb_claim(event: events.CallbackQuery.Event) -> None:
         if not _is_authorized(event.sender_id):
@@ -3413,36 +3463,6 @@ def run_control_bot() -> None:
             await event.edit(f"{msg.text}\n\n✅ Взято вами.", buttons=None)
         except Exception:
             logger.exception("Failed to edit claim message for order_id=%s", order_id)
-
-    @client.on(events.NewMessage(pattern=r"^/reassign (\S+) (\S+)$"))
-    async def _reassign(event: events.NewMessage.Event) -> None:
-        if _role_for(event.sender_id) != "admin":
-            return
-        order_id, arg = event.pattern_match.group(1), event.pattern_match.group(2)
-        new_id = await _resolve_staff(client, arg, event.sender_id)
-        if new_id is None:
-            await event.respond(
-                f"Не нашёл {arg} среди команды. Укажите @username или Telegram ID действующего "
-                "исполнителя/админа (или me — себе). Список — /list_staff."
-            )
-            return
-        order, error = await _apply_reassign(client, order_id, new_id, event.sender_id)
-        if error:
-            await event.respond(error)
-            return
-        name = await _display_name(client, new_id)
-        await event.respond(f"Заказ {order_id} закреплён за {name}, исполнитель уведомлён.")
-
-    @client.on(events.NewMessage(pattern=r"^/unclaim (\S+)$"))
-    async def _unclaim(event: events.NewMessage.Event) -> None:
-        if _role_for(event.sender_id) != "admin":
-            return
-        order_id = event.pattern_match.group(1)
-        order, error = await _apply_reassign(client, order_id, None, event.sender_id)
-        if error:
-            await event.respond(error)
-            return
-        await event.respond(f"Заказ {order_id} возвращён в свободные — подписчики получат его заново.")
 
     @client.on(events.CallbackQuery(pattern=rb"^unclaim:(.+)$"))
     async def _cb_unclaim(event: events.CallbackQuery.Event) -> None:
@@ -3749,21 +3769,6 @@ def run_control_bot() -> None:
         await event.answer()
         await _stamp_card(client, event, "▶️ Оплата нашлась — пауза снята")
 
-    @client.on(events.NewMessage(pattern=r"^/paid_writer (\S+)$"))
-    async def _paid_writer(event: events.NewMessage.Event) -> None:
-        """Отметить, что исполнителю уже перевели его долю (см. _writer_due) —
-        перевод сам, как и оплата клиента, идёт вне бота; это только убирает
-        строку из «Касса» на следующем тике _sync_cash_register."""
-        if _role_for(event.sender_id) != "admin":
-            return
-        order_id = event.pattern_match.group(1)
-        order, error = _apply_paid_writer(order_id)
-        if error:
-            await event.respond(error)
-            return
-        writer_name = await _display_name(client, order["claimed_by"])
-        await event.respond(f"Выплата исполнителю ({writer_name}) по заказу {order_id} отмечена как выполненная.")
-
     @client.on(events.NewMessage(pattern=r"^/pause (\S+) (\S+)"))
     async def _pause(event: events.NewMessage.Event) -> None:
         if _role_for(event.sender_id) != "admin":
@@ -3850,6 +3855,7 @@ def run_control_bot() -> None:
         try:
             client.start(bot_token=token)
             if not control_loop_started:
+                client.loop.create_task(_register_bot_commands(client))
                 client.loop.create_task(run_control_loop(client))
                 control_loop_started = True
             logger.info("Control bot started, listening for staff commands...")

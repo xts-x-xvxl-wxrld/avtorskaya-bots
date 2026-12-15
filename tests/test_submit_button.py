@@ -551,14 +551,8 @@ class HandlerWiring(SubmitButtonBase):
         to, text, buttons = self.client.sent[0]
         self.assertEqual((to, _button_data(buttons)), (WRITER, [f"sub:w:{ORDER}".encode()]))
 
-    async def test_my_orders_and_menu_card_show_the_button(self):
+    async def test_menu_card_shows_the_button(self):
         self.seed()
-        _, myorders = self.client.handler("_myorders")
-        event = FakeEvent()
-        event.raw_text = "/myorders"
-        await myorders(event)
-        self.assertEqual(_button_data(event.replies[0][1]), [f"sub:w:{ORDER}".encode()])
-
         text, buttons = control_bot._card_view("my", 0, "worker", WRITER)
         self.assertIn(f"sub:w:{ORDER}".encode(), _button_data(buttons))
 
