@@ -3,7 +3,7 @@ import logging
 import os
 import re
 import time
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -59,7 +59,9 @@ STATUS_LABELS = {
     "declined": ("🚫", "Отказано (техническая тема)"),
 }
 
-MENU_PAGE_SIZE = 6  # элементов на страницу в /start-/menu навигации (см. _render_category_page ниже)
+# Сколько элементов было на странице старой списочной навигации (до #40): кнопки
+# m:it:<раздел>:<страница>:<номер>, оставшиеся в чатах, открывают ту же по счёту карточку.
+MENU_PAGE_SIZE = 6
 
 
 # Двухшаговые диалоги с админом (/add_writer, /remove_writer, причина «На
@@ -199,8 +201,15 @@ def _format_order(session: dict, role: str) -> str:
     lines.append("")
     status_icon, status_label = STATUS_LABELS.get(session["status"], ("🔘", session["status"]))
     lines.append(f"{status_icon} Статус: {status_label}")
-    # «В работе» у исполнителя без кнопки сдачи иначе выглядит как поломка — поясняем,
-    # что работа уже сдана и ждёт админа (или одобрена и ждёт отправки клиенту).
+    lines.extend(_status_notes(session))
+    return "\n".join(lines)
+
+
+def _status_notes(session: dict) -> list[str]:
+    """Пояснения под статусом — общие для _format_order и карточек меню (_full_card,
+    _short_card). «В работе» у исполнителя без кнопки сдачи иначе выглядит как поломка —
+    поясняем, что работа уже сдана и ждёт админа (или одобрена и ждёт отправки клиенту)."""
+    lines = []
     if session["status"] == "in_progress" and session.get("delivered_at"):
         lines.append("✅ Сдано, одобрено — уйдёт клиенту на ближайшем тике" if session.get("deliverable_approved")
                      else "🔎 Сдано, ждёт проверки администратора")
@@ -211,7 +220,7 @@ def _format_order(session: dict, role: str) -> str:
             lines.append("➕ Клиент дописал правки после этого ответа — после отправки они вернутся исполнителю")
     if session.get("correction_urgent") and session["status"] in ("revision_requested", "revision_in_progress"):
         lines.append("🚨 Правки отмечены как срочные")
-    return "\n".join(lines)
+    return lines
 
 
 def _uploaded_files(persona: str, chat_id: int, since: str | None = None,
@@ -289,9 +298,8 @@ async def _staff_text(client: TelegramClient) -> str:
 
 
 def _order_line(session: dict) -> str:
-    """Короткая подпись заказа для кнопки в списке (свободные/мои/все в
-    работе) — полную карточку показывает drill-in (см. _render_item). Тема
-    обрезается, чтобы не упереться в лимит длины текста инлайн-кнопки."""
+    """Однострочная подпись заказа — сейчас только в списке заказов снятого исполнителя
+    (_removed_writer_orders_view). Тема обрезается, чтобы строка оставалась короткой."""
     work_type = session["collected"].get("work_type") or "Без типа"
     topic = session["collected"].get("topic")
     deadline = session["collected"].get("deadline")
@@ -1991,53 +1999,254 @@ async def _notify_unanswered_corrections(client: TelegramClient) -> None:
         _save(session)
 
 
-def _cat_orders_card(session: dict, role: str) -> tuple[str, list | None]:
-    return _format_order(session, role), [[Button.inline("✅ Взять заказ", f"claim:{session['order_id']}")]]
+# ── Карточки меню (issues.md #40, шаг 1) ─────────────────────────────────────
+# Любой список в /start-меню — пейджер по одной карточке на экран. У заказа две
+# версии карточки: короткая (по ней решают, смотреть ли дальше; влезает в экран
+# телефона) и полная — по кнопке «📖 Подробнее». Обе — простой текст без разметки,
+# как и _format_order: поля заказа — свободный текст клиента. Исполнитель, как и
+# раньше, не видит ни клиента, ни цены, ни оплаты (issues.md #2, #11).
+
+MONTHS_SHORT = ("янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")
+PERSONA_LABELS = {"irina": "Ирина", "albert": "Альберт"}
+SHORT_LINE_CHARS = 60      # одна строка короткой карточки (тема и т.п.) — дальше «…»
+FULL_FIELD_CHARS = 1500    # одно поле клиента в полной карточке
+CARD_TEXT_LIMIT = 4000     # с запасом до 4096 символов сообщения Telegram
+CALLBACK_DATA_LIMIT = 64   # байт callback_data у инлайн-кнопки (лимит Telegram)
+STALE_CARD_TEXT = "Карточка устарела — откройте меню: /start"
 
 
-def _cat_my_card(session: dict, role: str) -> tuple[str, list | None]:
+def _one_line(value, limit: int = SHORT_LINE_CHARS) -> str:
+    text = " ".join(str(value).split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def _clip(value, limit: int) -> str:
+    text = str(value).strip()
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def _human_day(day: date) -> str:
+    return f"{day.day} {MONTHS_SHORT[day.month - 1]}"
+
+
+def _human_deadline(value) -> str:
+    """«20 дек (через 5 дн.)» вместо 2026-12-20. Нераспознанный срок — как есть."""
+    deadline = _parse_deadline(value)
+    if deadline is None:
+        return _one_line(value)
+    return f"{_human_day(deadline)} ({_deadline_when_text((deadline - date.today()).days)})"
+
+
+def _human_time(value) -> str:
+    """«сегодня в 14:02» / «вчера в 09:10» / «12 дек в 18:30» для штампов ГГГГ-ММ-ДД ЧЧ:ММ:СС."""
+    try:
+        moment = datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return str(value or "")
+    days_ago = (date.today() - moment.date()).days
+    clock = moment.strftime("%H:%M")
+    if days_ago == 0:
+        return f"сегодня в {clock}"
+    if days_ago == 1:
+        return f"вчера в {clock}"
+    return f"{_human_day(moment.date())} в {clock}"
+
+
+def _volume_text(collected: dict) -> str:
+    if collected.get("page_count"):
+        return f"{collected['page_count']} стр."
+    if collected.get("slide_count"):
+        return f"{collected['slide_count']} слайдов"
+    return ""
+
+
+def _card_header(session: dict) -> list[str]:
+    """Две строки, всегда сверху и в одном порядке: что это за работа и в каком она состоянии."""
+    collected = session["collected"]
+    work_type = _one_line(collected.get("work_type") or "Заказ без типа", 40)
+    title = f"📚 {work_type[:1].upper()}{work_type[1:]}"
+    volume = _volume_text(collected)
+    if volume:
+        title += f" · {volume}"
+    if session["status"] == "in_progress" and not session.get("claimed_by"):
+        state = "🆓 Свободен"
+    else:
+        icon, label = STATUS_LABELS.get(session["status"], ("🔘", session["status"]))
+        state = f"{icon} {label}"
+    return [title, state]
+
+
+def _client_label(session: dict) -> str:
+    client = session.get("client_username") or "клиент без username"
+    persona = PERSONA_LABELS.get(session.get("persona"), session.get("persona") or "?")
+    return f"{client} · {persona}"
+
+
+def _money_line(session: dict) -> str | None:
+    price, paid = session.get("price"), session.get("prepaid_amount")
+    if price is None and paid is None:
+        return None
+    parts = []
+    if price is not None:
+        parts.append(f"{price} ₽")
+    if paid is not None:
+        parts.append(f"оплачено {paid} ₽")
+    return "💰 " + " · ".join(parts)
+
+
+def _writer_line(session: dict, names: dict) -> str | None:
+    claimed_by = session.get("claimed_by")
+    if not claimed_by:
+        return None
+    if _claimant(session) is None:
+        return "⚠️ Исполнитель больше не в команде — передайте заказ"
+    return f"✍️ {names.get(claimed_by) or 'исполнитель назначен'}"
+
+
+def _next_step_lines(session: dict) -> list[str]:
+    """Что дальше по заказу — одна-две строки короткой карточки."""
+    notes = [n for n in _status_notes(session) if not n.startswith("🚨")]
+    lines = notes[:1]
+    if not lines and session.get("claimed_by"):
+        step = {"in_progress": "➡️ Ждёт сдачи",
+                "revision_in_progress": "✏️ Есть правки — нужен ответ",
+                "revision_requested": "🔧 Клиент прислал правки"}.get(session["status"])
+        if step:
+            lines.append(step)
+    if session.get("correction_urgent") and session["status"] in ("revision_requested", "revision_in_progress"):
+        lines.append("🚨 Правки срочные")
+    return lines
+
+
+def _short_card(session: dict, role: str, names: dict | None = None) -> str:
+    """Короткая карточка: заголовок и по одному факту на строку, пустые поля не показываем."""
+    names = names or {}
+    collected = session["collected"]
+    lines = _card_header(session)
+    if role == "admin":
+        lines.append(f"👤 {_client_label(session)}")
+        money = _money_line(session)
+        if money:
+            lines.append(money)
+        writer = _writer_line(session, names)
+        if writer:
+            lines.append(writer)
+    multi = _other_orders_lines(session, "worker")
+    if multi:
+        lines.append(multi[0])
+    if collected.get("deadline"):
+        lines.append(f"⏰ {_human_deadline(collected['deadline'])}")
+    if collected.get("topic"):
+        lines.append(f"📝 {_one_line(collected['topic'])}")
+    if role != "admin":
+        if collected.get("originality"):
+            lines.append(f"🎓 {_one_line(collected['originality'], 40)}")
+        files = _uploaded_files(session["persona"], session["chat_id"], session.get("order_started_at"),
+                                session.get("order_id"))
+        if files:
+            lines.append(f"📎 Файлов от клиента: {len(files)}")
+    lines.extend(_next_step_lines(session))
+    return "\n".join(lines)
+
+
+def _full_card(session: dict, role: str, names: dict | None = None) -> str:
+    """Полная карточка: всё, что нужно для работы, небольшими блоками через пустую строку."""
+    names = names or {}
+    collected = session["collected"]
+    lines = _card_header(session)
+    if session.get("order_id"):
+        lines.append(f"🔖 Заказ {session['order_id']}")
+    if role == "admin":
+        lines.append(f"👤 {_client_label(session)}")
+    lines.extend(_other_orders_lines(session, role))
+
+    if collected.get("topic"):
+        lines += ["", "📝 Тема", _clip(collected["topic"], FULL_FIELD_CHARS)]
+
+    requirements = []
+    if collected.get("originality"):
+        requirements.append(f"🎓 Оригинальность: {_clip(collected['originality'], FULL_FIELD_CHARS)}")
+    if collected.get("methodics"):
+        requirements.append(f"📘 Методичка: {_clip(collected['methodics'], FULL_FIELD_CHARS)}")
+    files = _uploaded_files(session["persona"], session["chat_id"], session.get("order_started_at"),
+                            session.get("order_id"))
+    if files:
+        requirements.append(f"📎 Файлов от клиента: {len(files)}")
+    if requirements:
+        lines += ["", "📋 Требования", *requirements]
+
+    if collected.get("wishes"):
+        lines += ["", "💬 Пожелания", _clip(collected["wishes"], FULL_FIELD_CHARS)]
+
+    timing = []
+    if collected.get("deadline"):
+        timing.append(f"⏰ Срок: {_human_deadline(collected['deadline'])}")
+    if session.get("claimed_at"):
+        timing.append(f"🕒 Взят в работу: {_human_time(session['claimed_at'])}")
+    if role == "admin":
+        writer = _writer_line(session, names)
+        if writer:
+            timing.append(writer)
+    if timing:
+        lines += ["", *timing]
+
+    if collected.get("referral"):
+        lines += ["", f"🤝 Реферал: {_clip(collected['referral'], 200)}"]
+
+    if role == "admin":
+        money = []
+        if session.get("price") is not None:
+            money.append(f"💰 Цена: {session['price']} ₽")
+        if session.get("prepaid_amount") is not None:
+            money.append(f"💵 Уже оплачено: {session['prepaid_amount']} ₽")
+        if money:
+            lines += ["", *money]
+
+    icon, label = STATUS_LABELS.get(session["status"], ("🔘", session["status"]))
+    lines += ["", f"{icon} Статус: {label}", *_status_notes(session)]
+    if role == "admin" and session.get("claimed_by") and _claimant(session) is None:
+        lines.append(f"⚠️ Исполнитель больше не в команде — передайте заказ: /reassign {session['order_id']} @username")
+    return _clip("\n".join(lines), CARD_TEXT_LIMIT)
+
+
+def _cat_orders_card(session: dict, role: str, names: dict) -> tuple[str, list | None]:
+    return _short_card(session, role, names), [[Button.inline("✅ Взять заказ", f"claim:{session['order_id']}")]]
+
+
+def _cat_my_card(session: dict, role: str, names: dict) -> tuple[str, list | None]:
     # Раздел «Мои заказы» показывает только заказы, взятые смотрящим (см.
     # db.list_claimed_orders), поэтому claimed_by и есть тот, кто нажимает.
-    return _format_order(session, role), _my_order_buttons(session, session.get("claimed_by"))
+    return _short_card(session, role, names), _my_order_buttons(session, session.get("claimed_by"))
 
 
-def _cat_active_card(session: dict, role: str) -> tuple[str, list | None]:
-    return _format_order(session, "admin"), None
+def _cat_active_card(session: dict, role: str, names: dict) -> tuple[str, list | None]:
+    return _short_card(session, "admin", names), None
 
 
-def _cat_esc_line(session: dict) -> str:
-    reason = (session.get("escalation_reason") or "")[:28]
-    return f"{session['persona']} · {reason}"
+def _cat_admin_full(session: dict, role: str, names: dict) -> str:
+    return _full_card(session, "admin", names)
 
 
-def _cat_esc_card(session: dict, role: str) -> tuple[str, list | None]:
+def _cat_esc_card(session: dict, role: str, names: dict) -> tuple[str, list | None]:
     return _escalation_card(session)
 
 
-def _cat_pay_line(session: dict) -> str:
-    note = (session.get("payment_claim_note") or "")[:32]
-    return note or f"Заказ {session.get('order_id', '?')}"
-
-
-def _cat_pay_card(session: dict, role: str) -> tuple[str, list | None]:
+def _cat_pay_card(session: dict, role: str, names: dict) -> tuple[str, list | None]:
     text, buttons, _files = _payment_review_card(session)
     return text, buttons
 
 
-def _cat_stalled_line(session: dict) -> str:
-    status_label = STATUS_LABELS.get(session["status"], ("", session["status"]))[1]
+def _cat_stalled_card(session: dict, role: str, names: dict) -> tuple[str, list | None]:
+    text = _short_card(session, "admin", names)
     minutes = _minutes_since(session.get("last_activity_at"))
-    silence = f", {minutes / 60:.0f}ч тишины" if minutes != float("inf") else ""
-    return f"{_order_line(session)} — {status_label}{silence}"
-
-
-def _cat_stalled_card(session: dict, role: str) -> tuple[str, list | None]:
-    return _format_order(session, "admin"), None
+    if minutes != float("inf"):
+        text += f"\n🤐 Клиент молчит {minutes / 60:.0f} ч"
+    return text, None
 
 
 def _cat_rev_fetch(sender_id: int) -> list[dict]:
     """Сдачи и ответы на правки, ждущие решения, одним списком — каждая сессия
-    помечается временным ключом _rev_kind ('d'/'r'), чтобы line/card знали, какую
+    помечается временным ключом _rev_kind ('d'/'r'), чтобы card знала, какую
     карточку строить (сессия теоретически может ждать решения по обоим сразу,
     поэтому это не взаимоисключающий флаг на самой session)."""
     items = []
@@ -2050,13 +2259,7 @@ def _cat_rev_fetch(sender_id: int) -> list[dict]:
     return items
 
 
-def _cat_rev_line(session: dict) -> str:
-    work_type = session["collected"].get("work_type") or "Заказ"
-    kind = "сдача" if session.get("_rev_kind") == "d" else "правки"
-    return f"{work_type} ({kind})"
-
-
-def _cat_rev_card(session: dict, role: str) -> tuple[str, list | None]:
+def _cat_rev_card(session: dict, role: str, names: dict) -> tuple[str, list | None]:
     if session.get("_rev_kind") == "d":
         text, buttons, _files = _deliverable_review_card(session)
     else:
@@ -2064,29 +2267,31 @@ def _cat_rev_card(session: dict, role: str) -> tuple[str, list | None]:
     return text, buttons
 
 
-# Реестр разделов /start-меню: fetch(sender_id) — список сессий, line(session) —
-# короткая подпись для кнопки в списке, card(session, role) — (текст, кнопки)
-# для drill-in одного элемента. admin_only гейтит и видимость кнопки в
+# Реестр разделов /start-меню: fetch(sender_id) — список сессий (порядок
+# детерминированный, см. db._orders_where), card(session, role, names) — (текст,
+# кнопки) короткой карточки, full(session, role, names) — текст полной карточки
+# (есть только у разделов с заказами; у эскалаций/платежей/проверок карточка
+# одна — они переделываются в шаге 2 #40). admin_only гейтит и видимость кнопки в
 # _menu_home_view, и доступ в самом _cb_menu (нельзя обойти прямым callback_data).
 _MENU_CATEGORIES = {
     "orders": {"label": "🆕 Свободные заказы", "admin_only": False,
-               "fetch": lambda sid: db.list_unclaimed_orders(), "line": _order_line, "card": _cat_orders_card},
+               "fetch": lambda sid: db.list_unclaimed_orders(), "card": _cat_orders_card, "full": _full_card},
     "my": {"label": "📋 Мои заказы", "admin_only": False,
-           "fetch": lambda sid: db.list_claimed_orders(sid), "line": _order_line, "card": _cat_my_card},
+           "fetch": lambda sid: db.list_claimed_orders(sid), "card": _cat_my_card, "full": _full_card},
     "active": {"label": "🗂 Все в работе", "admin_only": True,
-               "fetch": lambda sid: db.list_active_orders(), "line": _order_line, "card": _cat_active_card},
+               "fetch": lambda sid: db.list_active_orders(), "card": _cat_active_card, "full": _cat_admin_full},
     "esc": {"label": "🚨 Эскалации", "admin_only": True,
-            "fetch": lambda sid: db.list_active_escalations(), "line": _cat_esc_line, "card": _cat_esc_card},
+            "fetch": lambda sid: db.list_active_escalations(), "card": _cat_esc_card},
     "pay": {"label": "💳 Платежи", "admin_only": True,
-            "fetch": lambda sid: db.list_pending_payment_reviews(), "line": _cat_pay_line, "card": _cat_pay_card},
+            "fetch": lambda sid: db.list_pending_payment_reviews(), "card": _cat_pay_card},
     "rev": {"label": "✅ Проверки", "admin_only": True,
-            "fetch": _cat_rev_fetch, "line": _cat_rev_line, "card": _cat_rev_card},
+            "fetch": _cat_rev_fetch, "card": _cat_rev_card},
     # Названа цена/выставлен счёт, но клиент дальше молчит — раньше это было видно
     # только вручную по Google Таблице (issues.md #14); check_silence отдельно
     # шлёт автонапоминание клиенту по тому же набору статусов.
     "stalled": {"label": "⏳ Ждём клиента", "admin_only": True,
                 "fetch": lambda sid: db.list_stalled_quotes_and_invoices(),
-                "line": _cat_stalled_line, "card": _cat_stalled_card},
+                "card": _cat_stalled_card, "full": _cat_admin_full},
 }
 
 
@@ -2193,42 +2398,69 @@ def _menu_home_view(role: str, sender_id: int) -> tuple[str, list]:
     return f"🏠 Главное меню\n\n{summary}\n\nВыберите раздел:", rows
 
 
-def _render_category_page(key: str, page: int, role: str, sender_id: int) -> tuple[str, list]:
+def _fit_callback(data: str, fallback: str) -> str:
+    """callback_data длиннее 64 байт Telegram не примет — тогда кнопка без номера заказа."""
+    return data if len(data.encode()) <= CALLBACK_DATA_LIMIT else fallback
+
+
+def _locate_card(items: list[dict], index: int, order_id: str | None) -> int:
+    """Номер карточки в списке. Если кнопка несёт номер заказа (Подробнее/Свернуть), ищем
+    сам заказ: пока карточка была открыта, список мог сдвинуться (кто-то взял заказ)."""
+    if order_id:
+        for i, s in enumerate(items):
+            if s.get("order_id") == order_id:
+                return i
+    return max(0, min(index, len(items) - 1))
+
+
+def _card_view(key: str, index: int, role: str, sender_id: int, full: bool = False,
+               order_id: str | None = None, names: dict | None = None) -> tuple[str, list]:
+    """Один экран раздела: карточка, её кнопки, «📖 Подробнее»/«🔼 Свернуть», пейджер
+    `◀️ n / N ▶️` (по кругу; скрыт, если карточка одна) и «🏠 Меню» — всегда в этом порядке."""
     cat = _MENU_CATEGORIES[key]
+    home_row = [Button.inline("🏠 Меню", "m:home")]
     items = cat["fetch"](sender_id)
+    if not items:
+        return f"{cat['label']}\n\nСейчас пусто.", [home_row]
+
     total = len(items)
-    if total == 0:
-        return f"{cat['label']}\n\nСейчас пусто.", [[Button.inline("◀️ В меню", "m:home")]]
+    index = _locate_card(items, index, order_id)
+    session = items[index]
+    names = names or {}
+    text, actions = cat["card"](session, role, names)
+    rows = [list(r) for r in actions] if actions else []
 
-    pages = max(1, (total + MENU_PAGE_SIZE - 1) // MENU_PAGE_SIZE)
-    page = max(0, min(page, pages - 1))
-    start = page * MENU_PAGE_SIZE
-    chunk = items[start:start + MENU_PAGE_SIZE]
+    oid = session.get("order_id")
+    if cat.get("full") and oid:
+        if full:
+            text = cat["full"](session, role, names)
+            toggle = Button.inline("🔼 Свернуть", _fit_callback(f"m:cat:{key}:{index}:{oid}", f"m:cat:{key}:{index}"))
+        else:
+            toggle = Button.inline("📖 Подробнее", _fit_callback(f"m:full:{key}:{index}:{oid}", f"m:full:{key}:{index}"))
+        if rows and len(rows[0]) == 1:
+            rows[0].insert(0, toggle)
+        else:
+            rows.insert(0, [toggle])
 
-    rows = [[Button.inline(cat["line"](s), f"m:it:{key}:{page}:{i}")] for i, s in enumerate(chunk)]
-    if pages > 1:
-        nav = []
-        if page > 0:
-            nav.append(Button.inline("◀️", f"m:cat:{key}:{page - 1}"))
-        nav.append(Button.inline(f"{page + 1}/{pages}", "m:noop"))
-        if page < pages - 1:
-            nav.append(Button.inline("▶️", f"m:cat:{key}:{page + 1}"))
-        rows.append(nav)
-    rows.append([Button.inline("◀️ В меню", "m:home")])
-    return f"{cat['label']} ({total})\n\nВыберите элемент:", rows
+    if total > 1:
+        rows.append([Button.inline("◀️", f"m:cat:{key}:{(index - 1) % total}"),
+                     Button.inline(f"{index + 1} / {total}", "m:noop"),
+                     Button.inline("▶️", f"m:cat:{key}:{(index + 1) % total}")])
+    rows.append(home_row)
+    return _clip(text, CARD_TEXT_LIMIT), rows
 
 
-def _render_item(key: str, page: int, idx: int, role: str, sender_id: int) -> tuple[str, list]:
-    cat = _MENU_CATEGORIES[key]
-    items = cat["fetch"](sender_id)
-    global_idx = page * MENU_PAGE_SIZE + idx
-    if global_idx >= len(items):
-        return ("Этот элемент больше не актуален — список обновился.",
-                [[Button.inline("◀️ Назад", f"m:cat:{key}:{page}")]])
-    text, buttons = cat["card"](items[global_idx], role)
-    rows = [list(r) for r in buttons] if buttons else []
-    rows.append([Button.inline("◀️ Назад", f"m:cat:{key}:{page}")])
-    return text, rows
+async def _card_names(client: TelegramClient, key: str, index: int, role: str, sender_id: int,
+                      order_id: str | None) -> dict:
+    """Имя исполнителя для админской карточки (@username вместо id) — резолвится через
+    Telegram, поэтому отдельно и асинхронно от самой (синхронной) _card_view."""
+    if role != "admin":
+        return {}
+    items = _MENU_CATEGORIES[key]["fetch"](sender_id)
+    if not items:
+        return {}
+    claimant = _claimant(items[_locate_card(items, index, order_id)])
+    return {claimant: await _display_name(client, claimant)} if claimant else {}
 
 
 async def run_control_loop(client: TelegramClient) -> None:
@@ -2580,17 +2812,28 @@ def run_control_bot() -> None:
             await event.edit(await _staff_text(client), buttons=[[Button.inline("◀️ В меню", "m:home")]])
             return
 
-        if action in ("cat", "it"):
-            key = parts[1]
-            cat = _MENU_CATEGORIES.get(key)
-            if cat is None or (cat["admin_only"] and role != "admin"):
+        if action in ("cat", "full", "it"):
+            # m:cat:<раздел>:<n>[:<заказ>] — короткая карточка n, m:full:… — полная (issues.md #40).
+            # m:it:<раздел>:<страница>:<номер> — кнопки старых списков до #40, ещё лежащие в чатах.
+            cat = _MENU_CATEGORIES.get(parts[1]) if len(parts) > 1 else None
+            try:
+                if action == "it":
+                    index, order_id = int(parts[2]) * MENU_PAGE_SIZE + int(parts[3]), None
+                else:
+                    index, order_id = int(parts[2]), (parts[3] if len(parts) > 3 else None)
+            except (IndexError, ValueError):
+                cat = None
+            if cat is None:
+                await event.answer(STALE_CARD_TEXT, alert=True)
+                return
+            if cat["admin_only"] and role != "admin":
                 await event.answer("Нет доступа.", alert=True)
                 return
             await event.answer()
-            if action == "cat":
-                text, buttons = _render_category_page(key, int(parts[2]), role, event.sender_id)
-            else:
-                text, buttons = _render_item(key, int(parts[2]), int(parts[3]), role, event.sender_id)
+            key = parts[1]
+            names = await _card_names(client, key, index, role, event.sender_id, order_id)
+            text, buttons = _card_view(key, index, role, event.sender_id, full=(action == "full"),
+                                       order_id=order_id, names=names)
             await event.edit(text, buttons=buttons)
             return
 
@@ -2622,7 +2865,7 @@ def run_control_bot() -> None:
                 logger.exception("Failed to resend review file for order_id=%s kind=%s", order_id, kind)
             return
 
-        await event.answer()
+        await event.answer(STALE_CARD_TEXT, alert=True)
 
     @client.on(events.CallbackQuery(pattern=rb"^files:(.+)$"))
     async def _cb_files(event: events.CallbackQuery.Event) -> None:

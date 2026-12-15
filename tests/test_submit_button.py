@@ -559,7 +559,7 @@ class HandlerWiring(SubmitButtonBase):
         await myorders(event)
         self.assertEqual(_button_data(event.replies[0][1]), [f"sub:w:{ORDER}".encode()])
 
-        text, buttons = control_bot._render_item("my", 0, 0, "worker", WRITER)
+        text, buttons = control_bot._card_view("my", 0, "worker", WRITER)
         self.assertIn(f"sub:w:{ORDER}".encode(), _button_data(buttons))
 
 
