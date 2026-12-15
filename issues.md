@@ -1440,7 +1440,7 @@ current `escalated_at`, so a new escalation wakes everyone) and «🔕 Не на
 (the existing `keep_off_esc`, label «🔒 Оставить выключенным (всем)» on manual cards). If every
 admin mutes themselves, it counts as muted for all. Tests: `tests/test_escalation_reminder_mute.py`.
 
-## 40. Staff bot redesign: one card per screen, everything a button — OPEN (design agreed 2026-12-15; step 1 FIXED 2026-12-15 (offline tests, not deployed))
+## 40. Staff bot redesign: one card per screen, everything a button — OPEN (design agreed 2026-12-15; steps 1–2 FIXED 2026-12-15 (offline tests, not deployed))
 
 **Problem.** The control bot is hard to use (owner, 2026-12-15). Lists are long text
 pages; order cards are a dense block of `Label: value` lines with ISO dates; seven admin
@@ -1526,6 +1526,47 @@ is now a pager over one card (`_card_view` in `bot/control_bot.py`), replacing t
   contains the client's chat_id (`db.new_order_id`); the short «Заказ 1042» number in the
   design doc would need a schema change and the owner's yes. Tests: `tests/test_menu_cards.py`.
 
+**Step 2 done 2026-12-15 (offline tests 340/340, not deployed).** Role home screens, one
+admin queue, alerts as cards, cards updated in place, «✖ Отмена».
+- Home (`_menu_home_view`) replaces `_dashboard_lines` / `_nearest_deadlines` /
+  `_deadline_lines`: a few lines (my orders in work, deadline today / tomorrow / passed —
+  revision orders not counted, revisions waiting for my answer) and one button per section
+  with a count. Writer: 🆕 Свободные заказы · 📋 Мои заказы. Admin: 📥 Ждут решения ·
+  📋 Мои заказы · 🗂 Заказы (submenu `m:orders`: 🛠 В работе · 🆕 Свободные заказы ·
+  ⏳ Ждём клиента, each with «◀️ Назад» back to it) · 👥 Команда. ⚙️ Настройки is step 4.
+- «📥 Ждут решения» (`_cat_queue_fetch`, section `queue`): paused chats
+  (`list_active_escalations`) by `escalated_at`, then deliverable and reply reviews together
+  by `delivered_at` / `worker_replied_at`. Each item carries a card id (`e-<persona>-<chat>`,
+  `d-<order>`, `r-<order>`) so «Подробнее» / «Свернуть» find the same card even when an
+  escalation and a review are open on one order. Old sections `esc` / `pay` / `rev` still
+  answer old buttons.
+- **Payments are not in the queue.** A payment review has no "decided" state:
+  `list_pending_payment_reviews` is `payment_claim_notified=0`, and the notifier sets that flag
+  on the first send, so the old «💳 Платежи» section was always empty. Putting payments in the
+  queue (and an «✅ Оплата есть» button) needs a new column such as `payment_checked_at` —
+  a schema change, so it waits for the owner's yes (AGENTS.md rule 6).
+- Alerts reuse the queue cards (`_escalation_card`, `_deliverable_review_card`,
+  `_reply_review_card`, `_payment_review_card` now take writer names and short / full) with
+  a last row «📖 Подробнее» (opens that card in the queue) · «🏠 Меню»; payment alerts get
+  «🏠 Меню» only. Escalation text no longer shows the chat_id or says «пришлите /resume»;
+  the button is «▶️ Включить бота». Decision cards keep the «client added remarks after this
+  reply» and «urgent» warnings even in the short form.
+- After an action (`_stamp_card`) the card stays where it is with «✅ … · @who, сегодня в
+  14:02» added; action buttons are removed, pager / «◀️ Назад» / «🏠 Меню» stay; success
+  shows no popup, errors and "already handled" still do. Used by approve delivery / reply,
+  pause / resume payment, resume escalation, keep off, reset client text.
+- «✖ Отмена» (`m:cancel:<kind>`) under every "write it in the next message" prompt: reject
+  delivery / reply, client text, `/add_writer`, `/remove_writer`. The button names the kind it
+  cancels, so an old button cannot cancel a newer, different question; a second tap answers
+  «Уже нечего отменять.». Typed commands still cancel as before.
+- Not done in step 2: the copies of the same alert at the other admins are not updated
+  (they get "already handled" when they tap); the reject flow does not stamp the original
+  card; `/reassign …` hints in cards stay until step 3; the decline-order card still shows
+  the chat_id; give-up requests are step 5 (schema).
+- Not verified: anything on a real phone or in real Telegram — only offline tests
+  (`tests/test_home_queue.py`, updated expectations in `test_card_buttons.py`,
+  `test_client_delivery_text.py`, `test_menu_cards.py`, `test_revision_flow_gaps.py`).
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -1547,4 +1588,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #36 implemented 2026-12-01 (offline tests pass, not deployed): several parallel orders per client — needs a migration on a copy of the droplet DB, scripts/model_ab.py --only 15-20 on the real model and a live two-order chat before deploy.
 #36 deployed 2026-12-02 ~01:50 MSK (server tests 297/297, migration moved 1 live order; backup in /root/predeploy-36-20261202-0148). #37 open: real-model gaps in two-order attribution.
 #38 fixed 2026-12-02 (offline tests 304/304, not deployed): «Не напоминать мне» / «…всем админам» on escalation cards.
-#40 open (design agreed 2026-12-15): staff bot redesign — card pager, everything a button; build plan in six steps, design in `docs/staff-bot-redesign.md`. Step 1 (cards and pager) fixed 2026-12-15 (offline tests 324/324, not deployed).
+#40 open (design agreed 2026-12-15): staff bot redesign — card pager, everything a button; build plan in six steps, design in `docs/staff-bot-redesign.md`. Step 1 (cards and pager) fixed 2026-12-15 (offline tests 324/324, not deployed). Step 2 (home screens, «Ждут решения» queue, in-place card updates, «✖ Отмена») fixed 2026-12-15 (offline tests 340/340, not deployed); payments in the queue need a schema change (owner's yes).
