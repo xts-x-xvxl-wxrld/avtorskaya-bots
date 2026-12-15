@@ -1950,6 +1950,39 @@ order to «Завершён», payments claimed in text only).
 - Tests: `tests/test_paid_amount_and_payment_card.py` (fails without the fix), plus the updated
   expected buttons in `tests/test_card_buttons.py`. Full suite 481/481. Not verified in real Telegram.
 
+## 42. Narration guard threw away a correct reply after a tool call and made the persona re-quote — FIXED 2026-12-15 (offline tests, not deployed)
+
+The re-quote noted in #41, diagnosed from the `bots@irina` log (2026-12-15 20:59 MSK, test chat).
+The client wrote «Доплатил 500». The turn went:
+
+1. `confirm_payment_sent` → `{'ok': True}`, status `awaiting_final_release`.
+2. Reply «Оплата зафиксирована. Файлы с готовой работой отправятся Вам автоматически…» — correct.
+3. `narration_nudge` fired: `_ACTION_NARRATION_RE` matched «зафиксир». The reply was dropped and
+   the model was told «Ты не вызвала ни одного инструмента… вызови calculate_price» (no required
+   field was missing, so the hint always named `calculate_price`).
+4. Forced `calculate_price`, then «Стоимость эссе — 1000 ₽ … Подходит ли Вам эта цена» went to the
+   client.
+
+Two flaws: the guard ignored that a tool had already succeeded this turn (the text was a report,
+not a promise), and its hint asked for `calculate_price` even with a price already set.
+
+Fix (`bot/agent.py`, `_process_message`):
+- A new `tools_succeeded` set holds the tools of this turn whose result has no `error`. A word
+  match alone no longer forces a retry once one of them succeeded. `price_pending` still forces
+  as before, and a failed tool (e.g. `confirm_payment_sent` → «сейчас оплата не ожидается») does
+  not switch the guard off.
+- With all fields known and a price already set, the hint says «Цена уже посчитана — не
+  пересчитывай её и не предлагай клиенту заново» instead of «вызови calculate_price».
+- Trade-off: after one successful tool, a reply like «учла и тему, и срок» where the model saved
+  only one field is no longer caught by this guard. During collection `FIELD_EXTRACTION` captures
+  fields in code anyway, and `price_pending` still forces the quote.
+
+The usage log on the server had exactly one `narration_nudge` ever, and it was this one: no real
+client was affected.
+
+Tests: `tests/test_narration_guard_after_tool.py` (the log's turn replayed; 2 of 4 fail without the
+fix, the other 2 pin unchanged behaviour). Full suite 485/485. Not verified on the real model.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -1973,3 +2006,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #38 fixed 2026-12-02 (offline tests 304/304, not deployed): «Не напоминать мне» / «…всем админам» on escalation cards.
 #40 open (design agreed 2026-12-15): staff bot redesign — card pager, everything a button; build plan in six steps, design in `docs/staff-bot-redesign.md`. Step 1 (cards and pager) fixed 2026-12-15 (offline tests 324/324, not deployed). Step 2 (home screens, «Ждут решения» queue, in-place card updates, «✖ Отмена») fixed 2026-12-15 (offline tests 340/340, not deployed); payments in the queue need a schema change (owner's yes). Step 3 («🗂 Заказы» filters incl. «⚠️ Проблемные» and «💸 Выплаты исполнителям»; Передать / В свободные / Пауза / Исполнителю оплачено as buttons) fixed 2026-12-15 (offline tests 356/356, not deployed). Step 4 («👥 Команда» with add / remove / orders, «⚙️ Настройки» alerts toggle, typed duplicates dropped, `/help`) fixed 2026-12-15 (offline tests 379/379, not deployed).
 #41 fixed 2026-12-15 (offline tests 481/481, not deployed): paid amount after the final payment and «🏠 Меню» on the payment-check alert.
+#42 fixed 2026-12-15 (offline tests 485/485, not deployed): narration guard no longer overrides a reply after a successful tool call, and no longer asks to recalculate an existing price.

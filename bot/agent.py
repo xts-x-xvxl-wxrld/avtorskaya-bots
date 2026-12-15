@@ -2647,6 +2647,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     draft_nudge_sent = False
     force_tool_choice = False
     tools_called: set[str] = set()      # какие инструменты уже выполнены в этом ходу (для проверок в конце)
+    tools_succeeded: set[str] = set()   # из них — без {"error": ...} в ответе (issues.md #42)
     turn_started_status = session["status"]  # стадия на входе: инструменты внутри хода её меняют
     # Ждал ли оплаты на входе хотя бы один открытый заказ клиента (не обязательно тот, что в фокусе)
     turn_started_awaiting = any(o.get("status") in _AWAITING_PAYMENT_STATUSES for o in orders) \
@@ -2717,6 +2718,8 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
                     _run_tool, tc.function.name, args, persona_name, persona_key, chat_id, username, session,
                 )
                 tools_called.add(tc.function.name)
+                if not (isinstance(result, dict) and result.get("error")):
+                    tools_succeeded.add(tc.function.name)
                 if tc.function.name == "calculate_price" and isinstance(result, dict):
                     pages = _assumed_pages(result)
                     assumed_volume = (pages, result["price"]) if pages and result.get("price") is not None else None
@@ -2745,10 +2748,15 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         # вызвался) — см. комментарий у _ACTION_NARRATION_RE. Срабатывает не
         # больше одного раза за ход, чтобы не зациклиться, если модель
         # всё равно продолжит отвечать текстом даже с форсированным tool_choice.
+        # Совпадение по словам («зафиксировано», «записала») не в счёт, если в этом ходу
+        # инструмент уже успешно выполнился: тогда текст — отчёт о сделанном, а не пустое
+        # обещание. Иначе верный ответ «Оплата зафиксирована…» после confirm_payment_sent
+        # выбрасывался, и модель, послушав подсказку, пересчитывала цену и заново
+        # предлагала её клиенту (issues.md #42). price_pending форсирует как раньше.
         if (
             not nudge_sent
             and not _ends_with_question(text)
-            and (price_pending or _ACTION_NARRATION_RE.search(text))
+            and (price_pending or (_ACTION_NARRATION_RE.search(text) and not tools_succeeded))
         ):
             nudge_sent = True
             force_tool_choice = True
@@ -2761,6 +2769,10 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
                 if still_missing else
                 "Все обязательные поля уже известны, а цена ещё не посчитана — вызови calculate_price "
                 "прямо сейчас."
+                if session.get("price") is None else
+                # Цена уже есть: подсказка про calculate_price увела бы модель в повторную
+                # котировку (issues.md #42).
+                "Цена уже посчитана — не пересчитывай её и не предлагай клиенту заново."
             )
             working_messages.append({"role": "assistant", "content": text})
             working_messages.append(
