@@ -12,7 +12,7 @@ from telethon import Button, TelegramClient, events
 from . import agent, db, sheets
 from .scheduler import (CLIENT_DELIVERY_TEXT_LIMIT, DEFAULT_COMPLETION_TEXT, DEFAULT_REVISION_REPLY_TEXT,
                         MANUAL_NUDGE_AFTER_HOURS, completion_text, manual_nudge_blocker, manual_nudge_text)
-from .pricing import writer_payout
+from .pricing import _EMPTY_TEXT_MARKERS, writer_payout
 from .tg_limits import send_long_message
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
@@ -160,6 +160,22 @@ def _save(session: dict) -> None:
     db.persist_session(session["persona"], session["chat_id"], session)
 
 
+def _price_check_lines(collected: dict) -> list[str]:
+    """Ручная сверка цены по правилам 23-28 (bot/pricing.py): бот файлы не читает, а комментарий
+    calculate_price «сверьте вручную» видит только модель. Здесь — тому, кто может сверить: только
+    админу (исполнитель цен не видит). Условия как у комментариев в calculate_price, только «Нет.» с
+    точкой тоже считается ответом «нет» (issues.md #34)."""
+    def given(field: str) -> bool:
+        value = (collected.get(field) or "").strip().rstrip(".!").strip()
+        return bool(value) and value.lower() not in _EMPTY_TEXT_MARKERS
+    lines = []
+    if given("methodics"):
+        lines.append("⚠️ Есть методичка — сверьте её требования (объём, оригинальность, структура) с ценой")
+    if given("wishes"):
+        lines.append("⚠️ Есть пожелания — проверьте, не влияют ли они на цену")
+    return lines
+
+
 def _format_order(session: dict, role: str) -> str:
     """Админ видит всё, включая кто клиент и сколько денег. Исполнитель видит
     только содержание работы — тип, тему, срок, файлы, статус — без личности
@@ -191,12 +207,15 @@ def _format_order(session: dict, role: str) -> str:
     if role == "admin" and session.get("claimed_by") and _claimant(session) is None:
         lines.append("⚠️ Исполнитель больше не в команде — передайте заказ: 🗂 Заказы → ⚠️ Проблемные")
 
-    if role == "admin" and (session.get("price") is not None or session.get("prepaid_amount") is not None):
+    price_checks = _price_check_lines(collected) if role == "admin" else []
+    if role == "admin" and (session.get("price") is not None or session.get("prepaid_amount") is not None
+                            or price_checks):
         lines.append("")
         if session.get("price") is not None:
             lines.append(f"💰 Цена: {session['price']} ₽")
         if session.get("prepaid_amount") is not None:
             lines.append(f"💵 Уже оплачено: {session['prepaid_amount']} ₽")
+        lines.extend(price_checks)
 
     lines.append("")
     status_icon, status_label = STATUS_LABELS.get(session["status"], ("🔘", session["status"]))

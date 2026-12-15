@@ -1324,7 +1324,7 @@ the default, but the client now sees it next to the price. All in `bot/agent.py`
 - Tests: `tests/test_assumed_volume_quote.py`; `tests/test_price_guard.py`'s normal-quote
   reply now names the volume. Real-model behaviour not tested (no `model_ab.py` run).
 
-## 34. Every client file is filed as `methodics`, including unrelated ones — OPEN
+## 34. Every client file is filed as `methodics`, including unrelated ones — FIXED 2026-12-15 (offline tests, not deployed)
 
 The client sent the methodics, a classmate's example, a file with revisions and two
 files clearly unrelated to the topic (a business plan and a
@@ -1336,6 +1336,50 @@ writer can't tell the methodics from an example or a stray file.
 («Это методичка или пример?»). Store examples and other files separately from
 `methodics` (e.g. a `files_note` field, or a role per file), and show that on the
 writer's card.
+
+**What `methodics` is for.** Writers already get every file of the order with the card
+(`control_bot.py` `_send_card`, grouped per order since #36), whatever `methodics` says, so
+sorting files for the writer is not the point. The field matters only for pricing: rules
+23-28 of the pricing spec say to check the methodics (and wishes) against the calculated
+price. The bot never reads the files; `calculate_price` only adds the comment «сверьте их
+требования … с расчётом вручную» when `methodics` is not empty (`pricing.py`).
+
+**Cause and effects.**
+- The chat prompt told the model to put every file in `methodics` («Если клиент присылает
+  файл … зафиксируй это через update_order в поле methodics»), and it did. So any file, even
+  a stray one, set off the "check the methodics" comment.
+- Once `methodics` had a value, the model treated question 6 as answered and stopped
+  asking whether real methodics exist, so their volume/originality never reached the price.
+- The "check by hand" comment went only to the model (which is told to mention comments to
+  the client). Nobody on the team saw it, so the manual check of rules 27-28 never happened.
+
+**Done.** No schema or pricing change (`config/pricing.json`, `bot/pricing.py` untouched).
+- Prompt, question 6: methodics are asked as a pricing question: if they state the volume or
+  originality, the client is asked to name them («Если там указан объём или оригинальность —
+  подскажите»), and they go to `page_count` / `originality`, which `calculate_price` already
+  uses. This does rules 25-26 through the client instead of reading files (see also #33).
+- Prompt, file rule: a file arriving is not an answer. `methodics` is recorded only from the
+  client's words («есть, в файле metod.pdf», a short description, or «нет»). If files came and
+  the methodics question is still open, one short line: is there methodics or a task among
+  them. The extractor rule and the `update_order` field description say the same.
+- Code check in `_value_problem` (both the chat model's `update_order` and the extractor): a
+  `methodics` value made only of file names («пример.pdf, бизнес-план.docx») is not saved;
+  the model gets the usual "not saved, ask the client" note. A value with words like «файл»,
+  «методич», «задани» («Методичка ВКР.pdf», «в файле task.docx») is kept.
+- Admin card (`control_bot._format_order`, admin only — writers never see prices): «⚠️ Есть
+  методичка — сверьте её требования (объём, оригинальность, структура) с ценой» and «⚠️ Есть
+  пожелания — проверьте, не влияют ли они на цену», on the same condition as the
+  `calculate_price` comments («Нет.» with a dot also counts as no).
+- Dropped from the earlier plan: asking about off-topic files («Это тоже к этой работе?»).
+  It doesn't affect pricing.
+- Limits: the admin line comes with the order card, usually after the client has seen the
+  price; the admin can still correct it before work starts. Automatic reading of the files
+  (rules 24-27 as written) is not done; it would need the owner's approval (paid LLM call per
+  file, direct effect on price).
+- Still open, not pricing: unrelated files (e.g. the client's own business plan) still go to
+  the writer and can carry the client's name or company, against #2 / #11.
+- Tests: `tests/test_methodics_for_pricing.py`; `tests/test_field_capture.py` now expects a
+  bare «ВКР.docx» to be dropped. Real-model behaviour not tested (no `model_ab.py` run).
 
 ## 35. Draft request was refused instead of escalated; minor wording issues — OPEN
 
