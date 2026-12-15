@@ -21,6 +21,22 @@ RECONNECT_BACKOFF_SECONDS = 5
 # в RestartPreventExitStatus, чтобы не перезапускать процесс в бесконечном цикле.
 EXIT_NOT_LOGGED_IN = 78
 
+# Служебный аккаунт Telegram: уведомления о входе, коды подтверждения (issues.md #31).
+TELEGRAM_SERVICE_USER_ID = 777000
+
+
+async def is_not_a_client(event) -> bool:
+    """True для чатов, которые не являются клиентами: служебный аккаунт Telegram (777000)
+    и боты. Такие сообщения не должны попадать в agent — иначе бот отвечает уведомлению,
+    создаёт пустую сессию, тратит вызов модели и отправляет текст кода входа провайдеру LLM."""
+    if event.chat_id == TELEGRAM_SERVICE_USER_ID or event.sender_id == TELEGRAM_SERVICE_USER_ID:
+        return True
+    try:
+        chat = await event.get_chat()
+    except Exception:
+        return False
+    return bool(getattr(chat, "bot", False))
+
 
 def run_persona(persona_key: str, phone_env: str, name_env: str) -> None:
     """persona_key: short id used in DB / session file, e.g. 'irina' or 'albert'."""
@@ -40,6 +56,12 @@ def run_persona(persona_key: str, phone_env: str, name_env: str) -> None:
 
     @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
     async def _handler(event: events.NewMessage.Event) -> None:
+        if await is_not_a_client(event):
+            # Текст не логируем: в служебных сообщениях бывают коды входа.
+            logging.getLogger(__name__).info(
+                "Ignoring message from non-client chat=%s (persona=%s)", event.chat_id, persona_key
+            )
+            return
         try:
             await agent.handle_message(persona_key, persona_name, event)
         except Exception:
@@ -54,6 +76,8 @@ def run_persona(persona_key: str, phone_env: str, name_env: str) -> None:
         # mark_bot_send() непосредственно перед отправкой. Всё, что осталось —
         # админ напечатал это вручную прямо в Telegram, зайдя в аккаунт персоны.
         if agent.consume_bot_send(persona_key, event.chat_id):
+            return
+        if await is_not_a_client(event):
             return
         try:
             await agent.handle_manual_admin_message(persona_key, persona_name, event)

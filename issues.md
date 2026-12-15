@@ -1185,7 +1185,7 @@ on the next scheduler tick unless an admin uses `/pause_payment`. A wrong amount
 by the vision model costs the client one extra round. Not checked against the live model
 or live Telegram.
 
-## 31. Irina answers Telegram's service account (777000) as a client — OPEN
+## 31. Irina answers Telegram's service account (777000) as a client — FIXED 2026-12-02 (offline tests, not deployed)
 
 `userbot.py:41` handles every incoming private message (`e.is_private`), so service
 notifications from Telegram (user id 777000) go through `agent.handle_message`. On
@@ -1201,6 +1201,8 @@ be security alerts. Delete the stray `irina/777000` session row on the server.
 Side note: that notice reported a sign-in attempt from an unknown device at
 19:32:40 UTC on 2026-11-18, correct code but wrong 2FA password. If no one on the team
 was logging in then, check Irina's active sessions.
+
+**Applied:** `userbot.is_not_a_client()` drops messages from 777000 and from bots (`chat.bot`) before `agent.handle_message`, and also in the outgoing handler, so a manual reply there doesn't pause a session either. Only the chat id is logged, never the text (login codes). Service notices are not forwarded to admins: that would put login codes into the team chat. Tests: `tests/test_userbot_non_client_filter.py`. **Still to do on the server:** delete the stray `irina/777000` session row.
 
 ## 32. The chat model says it chose a "standard" originality when the client doesn't know — OPEN
 
@@ -1461,3 +1463,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #36 implemented 2026-12-01 (offline tests pass, not deployed): several parallel orders per client — needs a migration on a copy of the droplet DB, scripts/model_ab.py --only 15-20 on the real model and a live two-order chat before deploy.
 #36 deployed 2026-12-02 ~01:50 MSK (server tests 297/297, migration moved 1 live order; backup in /root/predeploy-36-20261202-0148). #37 open: real-model gaps in two-order attribution.
 #38 fixed 2026-12-02 (offline tests 304/304, not deployed): «Не напоминать мне» / «…всем админам» on escalation cards.
+#31 fixed 2026-12-02 (offline tests 310/310, not deployed): Telegram's service account (777000) and bots are ignored; the stray `irina/777000` session row still has to be deleted on the server.
