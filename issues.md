@@ -1259,7 +1259,7 @@ filter lambda, so it covers both personas and is testable
 admins (would be a new notification flow — owner's call); deleting the stray
 `irina/777000` session row on the server (owner, after deploy).
 
-## 32. The chat model says it chose a "standard" originality when the client doesn't know — OPEN
+## 32. The chat model says it chose a "standard" originality when the client doesn't know — FIXED 2026-12-15 (offline tests, not deployed)
 
 Client: «не знаю наверное не проверяют». Irina: «Хорошо, поставлю стандартный уровень
 оригинальности», then later «Стандартный уровень — 70-80%, подойдёт?» (the client never
@@ -1272,6 +1272,25 @@ client's behalf. Already listed as a #21 leftover; no fix yet.
 what's usually required at their kind of university and ask them to check with the
 supervisor or methodics; propose a value only as a question and wait for a yes. Add a
 `model_ab.py` scenario where the client never confirms.
+
+**Done.** `bot/agent.py`; no pricing, schema or Sheet change.
+- Prompt, collecting question 4: if the client doesn't know or hesitates, don't pick a
+  value or say a «standard» level is set; say the percentage is usually in the methodics
+  or named by the supervisor and ask them to check; a value may only be proposed as a
+  question («можем ориентироваться на …, подойдёт?») and recorded only after a clear yes.
+  No number is put in the prompt: what default to suggest is still the owner's call
+  (see #21 leftovers).
+- Code check (`_claims_default_originality`): while collecting, with no `originality`
+  recorded, a reply sentence that doesn't end in «?» and says in the first person that the
+  «стандартн…» level is chosen («поставлю / возьмём / укажу / ориентируемся … стандартный»)
+  gets one retry with a hint (`originality_nudge`). If the retry says it again, only
+  `originality_nudge_ignored` is logged and the reply goes out: rewriting it in code is
+  riskier than one wrong sentence. Questions («Стандартный уровень — 70-80%, подойдёт?»)
+  pass.
+- `model_ab.py` scenario 22: the client never confirms a value; checks that nothing is
+  recorded, no default is claimed and no price is quoted. Added, **not run** (paid API).
+  (Numbered 22 because the #35 branch adds scenario 21.)
+- Event labels in `scripts/usage_report.py`. Tests: `tests/test_default_originality.py`.
 
 ## 33. Volume is never asked; the price silently assumes the standard page count — FIXED 2026-12-15 (offline tests, not deployed)
 
@@ -1305,7 +1324,7 @@ the default, but the client now sees it next to the price. All in `bot/agent.py`
 - Tests: `tests/test_assumed_volume_quote.py`; `tests/test_price_guard.py`'s normal-quote
   reply now names the volume. Real-model behaviour not tested (no `model_ab.py` run).
 
-## 34. Every client file is filed as `methodics`, including unrelated ones — OPEN
+## 34. Every client file is filed as `methodics`, including unrelated ones — FIXED 2026-12-15 (offline tests, not deployed)
 
 The client sent the methodics, a classmate's example, a file with revisions and two
 files clearly unrelated to the topic (a business plan and a
@@ -1318,7 +1337,51 @@ writer can't tell the methodics from an example or a stray file.
 `methodics` (e.g. a `files_note` field, or a role per file), and show that on the
 writer's card.
 
-## 35. Draft request was refused instead of escalated; minor wording issues — OPEN
+**What `methodics` is for.** Writers already get every file of the order with the card
+(`control_bot.py` `_send_card`, grouped per order since #36), whatever `methodics` says, so
+sorting files for the writer is not the point. The field matters only for pricing: rules
+23-28 of the pricing spec say to check the methodics (and wishes) against the calculated
+price. The bot never reads the files; `calculate_price` only adds the comment «сверьте их
+требования … с расчётом вручную» when `methodics` is not empty (`pricing.py`).
+
+**Cause and effects.**
+- The chat prompt told the model to put every file in `methodics` («Если клиент присылает
+  файл … зафиксируй это через update_order в поле methodics»), and it did. So any file, even
+  a stray one, set off the "check the methodics" comment.
+- Once `methodics` had a value, the model treated question 6 as answered and stopped
+  asking whether real methodics exist, so their volume/originality never reached the price.
+- The "check by hand" comment went only to the model (which is told to mention comments to
+  the client). Nobody on the team saw it, so the manual check of rules 27-28 never happened.
+
+**Done.** No schema or pricing change (`config/pricing.json`, `bot/pricing.py` untouched).
+- Prompt, question 6: methodics are asked as a pricing question: if they state the volume or
+  originality, the client is asked to name them («Если там указан объём или оригинальность —
+  подскажите»), and they go to `page_count` / `originality`, which `calculate_price` already
+  uses. This does rules 25-26 through the client instead of reading files (see also #33).
+- Prompt, file rule: a file arriving is not an answer. `methodics` is recorded only from the
+  client's words («есть, в файле metod.pdf», a short description, or «нет»). If files came and
+  the methodics question is still open, one short line: is there methodics or a task among
+  them. The extractor rule and the `update_order` field description say the same.
+- Code check in `_value_problem` (both the chat model's `update_order` and the extractor): a
+  `methodics` value made only of file names («пример.pdf, бизнес-план.docx») is not saved;
+  the model gets the usual "not saved, ask the client" note. A value with words like «файл»,
+  «методич», «задани» («Методичка ВКР.pdf», «в файле task.docx») is kept.
+- Admin card (`control_bot._format_order`, admin only — writers never see prices): «⚠️ Есть
+  методичка — сверьте её требования (объём, оригинальность, структура) с ценой» and «⚠️ Есть
+  пожелания — проверьте, не влияют ли они на цену», on the same condition as the
+  `calculate_price` comments («Нет.» with a dot also counts as no).
+- Dropped from the earlier plan: asking about off-topic files («Это тоже к этой работе?»).
+  It doesn't affect pricing.
+- Limits: the admin line comes with the order card, usually after the client has seen the
+  price; the admin can still correct it before work starts. Automatic reading of the files
+  (rules 24-27 as written) is not done; it would need the owner's approval (paid LLM call per
+  file, direct effect on price).
+- Still open, not pricing: unrelated files (e.g. the client's own business plan) still go to
+  the writer and can carry the client's name or company, against #2 / #11.
+- Tests: `tests/test_methodics_for_pricing.py`; `tests/test_field_capture.py` now expects a
+  bare «ВКР.docx» to be dropped. Real-model behaviour not tested (no `model_ab.py` run).
+
+## 35. Draft request was refused instead of escalated; minor wording issues — FIXED 2026-12-15 (offline tests, not deployed)
 
 - After prepayment the client asked to see anything to show the supervisor, then «Почему».
   The prompt (`agent.py:904`, also in the code that was live) says such requests go to an
@@ -1328,6 +1391,51 @@ writer's card.
   draft/fragment requests in code (keyword check → `escalate`).
 - The deadline confirmation showed the ISO date: «Значит, ориентируемся на 2026-12-12,
   верно?». Client-facing dates should read «12 декабря».
+
+**Done.** All in `bot/agent.py`; no schema, pricing or Sheet change.
+- **Draft requests — code check, not only `model_ab.py`.** The live chat already showed the
+  model ignoring the rule, so a keyword check was added rather than waiting for an A/B
+  run. `_DRAFT_REQUEST_RE` matches «черновик», «фрагмент», «наработки», or a request verb
+  in imperative/infinitive form («скиньте», «пришлите», «показать», «отправьте»…)
+  followed within 60 characters by «научн…», «руководител…», «научрук», «часть», «глав…»,
+  «введени…», «что-нибудь», «хоть что». Past-tense verbs don't count («Отправил оплату,
+  что-то не так?»), and «показатели … во второй главе» doesn't match. Only in
+  `in_progress` / `awaiting_final_payment` (work paid for, not yet fully paid/delivered);
+  while collecting, «нужен черновик» is part of the order.
+  If `escalate_to_admin` wasn't called this turn and the chat isn't paused: one retry
+  with a hint (`draft_nudge` event). If it still isn't called, code escalates
+  (`_auto_escalate_on_draft_request`, reason starts with «Автоэскалация» and includes the
+  client's message and the model's reply) and the client gets `_SAFE_HANDOFF_REPLY` instead
+  of the refusal (`draft_escalation` event).
+  `model_ab.py` scenario 21 checks whether the model itself calls `escalate_to_admin` (a
+  code fallback doesn't count there).
+- **Dates.** Code rewrites every valid ГГГГ-ММ-ДД date in the outgoing reply as words
+  (`_humanize_iso_dates`: «12 декабря», with the year only if it isn't the current one:
+  «5 января 2027 года»). The stored history gets the same text the client saw. The
+  [Состояние заказа] block shows the deadline as «2026-12-12 (клиенту: «12 декабря»)», and
+  the static prompt says to write dates in words. The extractor prompt's example now uses
+  «на 12 декабря».
+- Limits: the keyword list can miss unusual phrasings (then it's the model's rule as
+  before) and can fire on a rare innocent one (one extra model call; escalation only if
+  the model also doesn't escalate). Real-model behaviour not tested: scenario 21 was added
+  but not run (paid API).
+- Tests: `tests/test_draft_request_and_dates.py`.
+
+**Narrowed after review (PR #4, 2026-12-15).** A false match pauses a live chat until an
+admin resumes it, and the first version matched too much: any «черновик» / «фрагмент» /
+«наработк» (including «черновик не нужен»), «могу отправить главу из прошлой работы» (the
+client offering their own material), and «посмотреть, какая часть оплачена». Now
+`_is_draft_request` checks each sentence separately:
+- a sentence with a negation («не нужен», «не надо», «не обязательно», «без черновика») or
+  the client offering their own material («могу/можем прислать», «скину», «пришлю»,
+  «прикладываю», «у меня есть наработки», «мой черновик») never counts;
+- «прислать / скинуть / отправить» in the infinitive count only after «можно / можете /
+  могли бы»; imperatives and «пришлёте / скинете / отправите» count as before;
+- «часть» counts only as «часть работы / текста / диплома / курсовой»;
+- the reverse order counts too: «А первую главу можете прислать?».
+Tests: 9 false-positive phrases, 3 new request phrases, and a flow test where «Черновик не
+нужен, просто к сроку» in `in_progress` gets no hint and no pause. The full suite passes
+(317 tests).
 
 ## 36. Feature: several open orders per client at once — DEPLOYED 2026-12-02 (live two-order chat pending; see #37)
 
