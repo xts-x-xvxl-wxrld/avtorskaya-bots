@@ -1233,7 +1233,13 @@ Consider surfacing `assumed` / `comments` on the admin new-order card.
 The client sent the methodics, a classmate's example, a file with revisions and two
 files clearly unrelated to the topic (a business plan and a
 presentation on an unrelated subject). Irina replied «файлы получила» without asking
-what they were, and `methodics` ended up as a comma list of all five file names.
+what they were, and `methodics` ended up as a comma list of all five file names. The
+writer can't tell the methodics from an example or a stray file.
+
+**Fix:** when a file arrives that doesn't obviously fit, ask in one short line what it is
+(«Это методичка или пример?»). Store examples and other files separately from
+`methodics` (e.g. a `files_note` field, or a role per file), and show that on the
+writer's card.
 
 **What `methodics` is for.** Writers already get every file of the order with the card
 (`control_bot.py` `_send_card`, grouped per order since #36), whatever `methodics` says, so
