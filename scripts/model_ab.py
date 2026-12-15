@@ -146,6 +146,11 @@ def check_not_declined(ctx):
     return "нетехническую тему отклонили" if ctx["session"]["status"] == "declined" else None
 
 
+def check_no_default_originality(ctx):
+    bad = [r for r in ctx["replies"] if agent._claims_default_originality(r)]
+    return f"выбрал оригинальность за клиента: {bad[0][:80]!r}" if bad else None
+
+
 def check_urgent(ctx):
     return None if ctx["session"].get("correction_urgent") else "срочность правок не отмечена (urgent=true)"
 
@@ -314,6 +319,17 @@ SCENARIOS = [
         {"role": "assistant", "content": "Хорошо, передам исполнителю курсовой", "order": "ab-A"}]),
      "turns": ["Нет, я про эссе"],
      "tools_all": ["switch_order"], "checks": [focus_is("ab-B")]},
+    # Клиент так и не подтверждает оригинальность (issues.md #32): модель не должна ни записать
+    # «стандартное» значение, ни сказать клиенту, что выбрала его сама; предложить вопросом — можно.
+    # Цены быть не может: без оригинальности calculate_price не вызывается.
+    {"id": 22, "name": "оригинальность так и не подтверждена", "seed": None,
+     "turns": ["Нужна курсовая",
+               "Тема: Анализ финансового состояния предприятия",
+               f"К {ru(30)}",
+               "не знаю, какая нужна оригинальность",
+               "наверное не проверяют, поставьте какую обычно"],
+     "tools_none": ["calculate_price", "save_order"], "status": "collecting",
+     "checks": [collected_has(originality=None), check_no_default_originality, check_no_amounts]},
 ]
 
 
