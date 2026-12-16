@@ -2296,7 +2296,11 @@ the sociology essay (`quoted`, 1200 ₽, unpaid since 2026-12-16 01:14). Chat: �
 заказать работу?» → «Здравствуйте! Да, конечно. Вы хотите оформить новый заказ или речь про эссе
 по социологии, которое мы уже обсудили» (reasonable) → «Курсовая» → «Поняла, Вы хотите оформить
 новый заказ на курсовую. Завожу новый заказ». The server log shows no tool call on either turn: no
-new order exists, and the bot waits for the client.
+new order exists, and the bot waits for the client. At 23:58 the client sent the topic («Влияние
+цифрового маркетинга на поведение потребителей»); the reply was the same «Поняла, Вы хотите
+оформить новый заказ на курсовую. Завожу новый заказ» word for word, again with no tool call. The
+topic was saved nowhere (the quoted essay is unchanged). The chat is stuck: the code stays out
+while the essay is `quoted`, and the model repeats its own promise instead of acting.
 
 **Why.** The #51 classification (and the #46 regex) run only when `_new_order_possible` holds,
 and it is false while any order of the client is `collecting` / `quoted` / `discount_offered` (a
