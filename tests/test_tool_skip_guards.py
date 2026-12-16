@@ -438,7 +438,10 @@ class ProcessMessageGuards(GuardHarness):
         event, session = await self.run_turn(PAID_MSG, text_resp(skipped), text_resp(skipped))
         self.assertEqual(len(self.calls), 2, "один повтор, не больше")
         self.assertEqual(session["status"], "awaiting_prepayment")
-        self.assertEqual(event.sent, [skipped])
+        # Раньше ложное «Работу передала исполнителю» уходило клиенту как есть; теперь оплата не
+        # записана — клиенту безопасная фраза, чат на проверку администратору (issues.md #44).
+        self.assertEqual(event.sent, [SAFE])
+        self.assertTrue(session["paused"])
 
     async def test_payment_retry_also_for_final_payment(self):
         self.seed("awaiting_final_payment")

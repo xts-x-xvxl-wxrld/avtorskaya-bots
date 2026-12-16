@@ -2014,7 +2014,7 @@ only).
 
 New issues from this test: #43–#50.
 
-## 43. Payment requisites went out but the order stayed «Названа цена»; payment claims never recorded — OPEN
+## 43. Payment requisites went out but the order stayed «Названа цена»; payment claims never recorded — FIXED 2026-12-16 (offline tests, not deployed)
 
 The most serious finding: a client who paid would wait for work that nobody was told about.
 
@@ -2037,7 +2037,20 @@ invariant «the model never decides money» was bypassed. **Check first:** the `
 `request_prepayment` / final-payment request succeeded this turn is not sent; retry with a hint
 or force the tool. Plus a test replaying this chat.
 
-## 44. After a failed `confirm_payment_sent` the reply told the client «Работа уже передана исполнителю» — OPEN
+**Done (2026-12-16):** a code-side guard in `_process_message`. If a reply contains the persona's
+real requisites (`_reply_has_requisites`: the payment phone in any format, compared by its last
+10 digits, or the recipient name from `.env`) while no open order of the client is in
+`awaiting_prepayment` / `awaiting_final_payment`, the reply is not sent. The model gets one retry:
+«call request_prepayment and take the requisites from its result, otherwise rewrite without
+them». If it writes the requisites again, the client gets `_SAFE_HANDOFF_REPLY` and the chat is
+auto-escalated (events `requisites_guard`, `requisites_guard_fallback`). Repeating the requisites
+while a payment is awaited is not affected. **Still unconfirmed** which way the live turn failed
+(no `request_prepayment` call vs. a call whose state was lost). The guard covers the first; the
+log check above still matters for the second.
+Tests: `tests/test_payment_guards.py` (4 of the 5 requisites tests fail without the fix; the
+fifth pins unchanged behaviour). Not verified on the real model.
+
+## 44. After a failed `confirm_payment_sent` the reply told the client «Работа уже передана исполнителю» — FIXED 2026-12-16 (offline tests, not deployed)
 
 At 23:19 the reply was «Принято. Чек пришлите, пожалуйста, позже… Работа уже передана
 исполнителю» although nothing was recorded (#43) — this wording is not a code template, the
@@ -2046,6 +2059,21 @@ state. Needs the log to confirm that the tool was called and returned an error o
 
 **Fix idea:** when `confirm_payment_sent` returns an error this turn, a reply that claims the
 work was handed over / payment recorded is not sent (same mechanism as the narration guard).
+
+**Done (2026-12-16):** a guard in `_process_message`. It fires when all of these hold: the focused
+order is still before payment (`collecting` / `quoted` / `discount_offered` /
+`awaiting_prepayment`), `confirm_payment_sent` did not succeed this turn, the client wrote that they
+paid (`_PAYMENT_SENT_RE`) or `confirm_payment_sent` was called, and the reply claims payment
+received / work handed to the writer (`_PAYMENT_DONE_CLAIM_RE`, past tense only; «будет передана
+после оплаты» is not caught). Then one retry: «payment NOT recorded; follow the tool's error, or
+call escalate_to_admin if the client says they already paid». The second time (or straight away
+if `payment_nudge` already used the turn's retry), the client gets `_SAFE_HANDOFF_REPLY` and the
+chat is auto-escalated with «Проверьте поступление» (events `payment_claim_guard`,
+`payment_claim_guard_fallback`). Behaviour change: `test_payment_retry_fires_once_even_if_model_keeps_skipping`
+used to pin that the false «Работу передала исполнителю» still went out after the payment nudge.
+It now expects the safe reply and a paused chat.
+Tests: `tests/test_payment_guards.py` (the live-test turn replayed; fails without the fix), plus
+the updated test above. Full suite 496/496. Not verified on the real model.
 
 ## 45. Irina never reads attached files and asks for what is in them — OPEN
 
@@ -2123,4 +2151,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #40 open (design agreed 2026-12-15): staff bot redesign — card pager, everything a button; build plan in six steps, design in `docs/staff-bot-redesign.md`. Step 1 (cards and pager) fixed 2026-12-15 (offline tests 324/324, not deployed). Step 2 (home screens, «Ждут решения» queue, in-place card updates, «✖ Отмена») fixed 2026-12-15 (offline tests 340/340, not deployed); payments in the queue need a schema change (owner's yes). Step 3 («🗂 Заказы» filters incl. «⚠️ Проблемные» and «💸 Выплаты исполнителям»; Передать / В свободные / Пауза / Исполнителю оплачено as buttons) fixed 2026-12-15 (offline tests 356/356, not deployed). Step 4 («👥 Команда» with add / remove / orders, «⚙️ Настройки» alerts toggle, typed duplicates dropped, `/help`) fixed 2026-12-15 (offline tests 379/379, not deployed).
 #41 fixed 2026-12-15 (offline tests 481/481, not deployed): paid amount after the final payment and «🏠 Меню» on the payment-check alert.
 #42 fixed 2026-12-15 (offline tests 485/485, not deployed): narration guard no longer overrides a reply after a successful tool call, and no longer asks to recalculate an existing price.
-#43–#50 open: found in the 2026-12-15 live test (Irina, production), which stopped at the prepayment. #43 (requisites sent but order stuck at «Названа цена», payment never recorded) is the one to look at first.
+#43–#50 found in the 2026-12-15 live test (Irina, production), which stopped at the prepayment. #43 and #44 fixed 2026-12-16 (offline tests 496/496, not deployed): requisites without an awaited payment and a false «оплата получена / передана исполнителю» are not sent (one retry, then safe reply and auto-escalation). The #43 log check is still worth doing. #45–#50 open.

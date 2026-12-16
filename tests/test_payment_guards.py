@@ -1,0 +1,150 @@
+"""Офлайн-тесты страховок оплаты из живого теста 2026-12-15 (issues.md #43, #44).
+
+#43 — реквизиты ушли клиенту текстом модели, а заказ остался «Названа цена»: оплату потом некуда
+записать. #44 — после незаписанной оплаты ответ «Работа уже передана исполнителю».
+
+Запуск:  python -m unittest discover -s tests -v
+"""
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from bot import agent  # noqa: E402
+from bot.pricing import calculate_price  # noqa: E402
+from test_tool_skip_guards import FULL, SAFE, GuardHarness, text_resp, tool_resp  # noqa: E402
+
+ENV = {"IRINA_PAYMENT_PHONE": "+79990001122", "IRINA_PAYMENT_BANK": "Тестбанк",
+       "IRINA_PAYMENT_RECIPIENT": "Тестова Т."}
+BASE = calculate_price(discount_type="none", **agent._price_kwargs(FULL))["price"]
+PREPAY = round(BASE * 0.5)
+
+# Форма сообщения из живого теста (23:14): реквизиты текстом модели, с меткой заказа из истории.
+SELF_WRITTEN_REQUISITES = (f"[курсовая] Предоплата за курсовую: {PREPAY} ₽\n"
+                           "Переведите по реквизитам:\nТестбанк\n+7 999 000-11-22\nТестова Т.")
+GOOD_REQUISITES = f"Предоплата за курсовую: {PREPAY} ₽\nТестбанк\n+7 999 000-11-22\nТестова Т."
+# Дословно из живого теста (23:18–23:19).
+CLIENT_PAID_NO_SCREEN = f"Скрин сейчас не могу сделать, но {PREPAY} уже перевёл"
+FALSE_HANDED_OVER = ("Принято. Чек пришлите, пожалуйста, позже для отчётности. "
+                     "Работа уже передана исполнителю")
+
+
+class RequisitesDetection(unittest.TestCase):
+    def test_phone_in_any_format_and_recipient_are_found(self):
+        with mock.patch.dict(os.environ, ENV):
+            for text in ["+7 999 000-11-22", "8 (999) 000 11 22", "79990001122", "получатель Тестова Т.",
+                         SELF_WRITTEN_REQUISITES]:
+                with self.subTest(text):
+                    self.assertTrue(agent._reply_has_requisites(text, "irina"))
+            for text in ["Предоплата 6000 ₽", "Позвоните на 8 800 555 35 35", "Пришлите скриншот перевода",
+                         "Реквизиты пришлю, когда работа будет готова"]:
+                with self.subTest(text):
+                    self.assertFalse(agent._reply_has_requisites(text, "irina"))
+
+    def test_without_configured_requisites_nothing_is_found(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(agent._reply_has_requisites(SELF_WRITTEN_REQUISITES, "irina"))
+
+
+class PaymentDoneClaim(unittest.TestCase):
+    def test_claims(self):
+        for text in [FALSE_HANDED_OVER, "Оплату получила, спасибо!", "Предоплата получена",
+                     "Передала заказ исполнителю", "Приняла заказ в работу", "Работа уже в работе",
+                     "Зафиксировала предоплату"]:
+            with self.subTest(text):
+                self.assertRegex(text, agent._PAYMENT_DONE_CLAIM_RE)
+
+    def test_not_claims(self):
+        for text in ["После оплаты работа будет передана исполнителю",
+                     "Как только оплатите, передам исполнителю",
+                     "Пришлите, пожалуйста, скриншот перевода",
+                     "Оплату пока не вижу, пришлите чек, пожалуйста"]:
+            with self.subTest(text):
+                self.assertNotRegex(text, agent._PAYMENT_DONE_CLAIM_RE)
+
+
+class RequisitesGuardFlow(GuardHarness):
+    async def run_turn(self, client_text, *responses):
+        with mock.patch.dict(os.environ, ENV):
+            return await super().run_turn(client_text, *responses)
+
+    async def test_self_written_requisites_are_retried_and_go_out_via_the_tool(self):
+        self.seed("quoted", price=BASE, prepaid_amount=None, order_id="irina-4242-1")
+        event, session = await self.run_turn(
+            "Да, подходит", text_resp(SELF_WRITTEN_REQUISITES), tool_resp("request_prepayment"),
+            text_resp(GOOD_REQUISITES))
+        self.assertIn("request_prepayment", self.calls[1]["last_user"])
+        self.assertEqual(event.sent, [GOOD_REQUISITES])
+        self.assertEqual(session["status"], "awaiting_prepayment", "оплату теперь есть куда записать")
+        self.assertEqual([e["event"] for e in self.events()], ["requisites_guard"])
+        self.assertFalse(session["paused"])
+
+    async def test_requisites_twice_without_payment_state_are_replaced_and_escalated(self):
+        self.seed("quoted", price=BASE, prepaid_amount=None, order_id="irina-4242-1")
+        event, session = await self.run_turn(
+            "Да, подходит", text_resp(SELF_WRITTEN_REQUISITES), text_resp(SELF_WRITTEN_REQUISITES))
+        self.assertEqual(len(self.calls), 2, "один повтор, не больше")
+        self.assertEqual(event.sent, [SAFE], "реквизиты без ожидания оплаты клиенту не уходят")
+        self.assertTrue(session["paused"])
+        self.assertTrue(session["escalation_reason"].startswith("Автоэскалация"))
+        self.assertIn("реквизиты", session["escalation_reason"])
+        self.assertEqual(session["status"], "quoted")
+        self.assertEqual([e["event"] for e in self.events()], ["requisites_guard", "requisites_guard_fallback"])
+
+    async def test_repeating_requisites_while_payment_is_awaited_is_fine(self):
+        self.seed("awaiting_prepayment", price=BASE, prepaid_amount=PREPAY, order_id="irina-4242-1")
+        event, session = await self.run_turn("Напомните, куда переводить?", text_resp(GOOD_REQUISITES))
+        self.assertEqual(event.sent, [GOOD_REQUISITES])
+        self.assertEqual(self.events(), [])
+
+
+class PaymentClaimGuardFlow(GuardHarness):
+    async def test_live_test_turn_false_handover_is_retried_and_escalated_by_the_model(self):
+        # 23:18–23:19: заказ «Названа цена», клиент пишет, что перевёл; модель — «работа уже передана»
+        self.seed("quoted", price=BASE, prepaid_amount=None, order_id="irina-4242-1")
+        honest = "Поняла, сейчас проверю поступление и вернусь к Вам"
+        event, session = await self.run_turn(
+            CLIENT_PAID_NO_SCREEN, text_resp(FALSE_HANDED_OVER),
+            tool_resp("escalate_to_admin", {"reason": "клиент пишет, что перевёл, а оплата не ожидается"}),
+            text_resp(honest))
+        self.assertIn("НЕ передана", self.calls[1]["last_user"])
+        self.assertEqual(event.sent, [honest], "ложное «передана исполнителю» клиенту не ушло")
+        self.assertTrue(session["paused"], "оплату, о которой пишет клиент, проверит человек")
+        self.assertEqual([e["event"] for e in self.events()], ["payment_claim_guard"])
+
+    async def test_claim_after_failed_confirm_twice_is_replaced_and_escalated(self):
+        self.seed("quoted", price=BASE, prepaid_amount=None, order_id="irina-4242-1")
+        event, session = await self.run_turn(
+            CLIENT_PAID_NO_SCREEN, tool_resp("confirm_payment_sent"), text_resp(FALSE_HANDED_OVER),
+            text_resp(FALSE_HANDED_OVER))
+        self.assertIn("оплата не ожидается", self.calls[1]["last_tool"])
+        self.assertEqual(event.sent, [SAFE])
+        self.assertTrue(session["paused"])
+        self.assertIn("Проверьте поступление", session["escalation_reason"])
+        self.assertEqual(session["status"], "quoted", "оплата не записана задним числом")
+        self.assertEqual([e["event"] for e in self.events()],
+                         ["payment_claim_guard", "payment_claim_guard_fallback"])
+
+    async def test_true_claim_after_successful_confirm_is_sent(self):
+        self.seed("awaiting_prepayment", price=BASE, prepaid_amount=PREPAY, order_id="irina-4242-1")
+        reply = "Оплату получила, спасибо! Передала заказ исполнителю"
+        event, session = await self.run_turn(
+            CLIENT_PAID_NO_SCREEN, tool_resp("confirm_payment_sent"), text_resp(reply))
+        self.assertEqual(session["status"], "in_progress")
+        self.assertEqual(event.sent, [reply])
+        self.assertEqual(self.events(), [])
+
+    async def test_already_paid_order_can_be_described_as_in_work(self):
+        self.seed("in_progress", price=BASE, prepaid_amount=PREPAY, order_id="irina-4242-1")
+        reply = "Да, предоплата получена, работа уже у исполнителя"
+        event, session = await self.run_turn("Я же перевёл вчера, всё в порядке?", text_resp(reply))
+        self.assertEqual(event.sent, [reply])
+        self.assertEqual(self.events(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

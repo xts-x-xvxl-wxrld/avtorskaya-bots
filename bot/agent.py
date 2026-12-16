@@ -103,6 +103,28 @@ _PAYMENT_SENT_RE = re.compile(
 )
 _AWAITING_PAYMENT_STATUSES = ("awaiting_prepayment", "awaiting_final_payment")
 
+# 5) Реквизиты в ответе модели, а ни один заказ клиента не ждёт оплаты (issues.md #43). Реквизиты
+#    клиенту законно уходят только из request_prepayment (заказ → awaiting_prepayment) и кодом
+#    планировщика при доплате. В живом тесте 2026-12-15 модель, судя по всему, переписала их из
+#    истории прошлого заказа: клиент перевёл деньги, а заказ так и остался «Названа цена» и до
+#    команды не дошёл. Ловим настоящие реквизиты (телефон или получателя из .env), а не слова.
+_PHONE_LIKE_RE = re.compile(r"\+?\d[\d\s()\-]{8,}\d")
+
+# 6) Ответ уверяет, что оплата получена / работа передана исполнителю, хотя оплата не записана
+#    (issues.md #44): «Принято… Работа уже передана исполнителю» при заказе в «Названа цена».
+#    Только утверждения о сделанном — «будет передана после оплаты» не ловится.
+_PAYMENT_DONE_CLAIM_RE = re.compile(
+    r"(?<!будет )(?<!будут )\bпередан[аоы]?\s+(?:\S+\s+)?исполнител"
+    r"|\bпередала\s+(?:\S+\s+){0,2}?исполнител"
+    r"|\bуже\s+(?:у\s+исполнител|в\s+работе)"
+    r"|\b(?:приняла|принят[аы]?|взяли|взяла|запустила|отправила)\s+(?:\S+\s+)?в\s+работу"
+    r"|\b(?:пред|до)?оплат[аеуы]\s+(?:\S+\s+)?(?:получен|получила|зафиксирован|записан|подтвержден|подтверждён|принят)"
+    r"|\b(?:получила|зафиксировала|записала|подтвердила)\s+(?:\S+\s+)?(?:пред|до)?оплат",
+    re.IGNORECASE,
+)
+# Стадии, на которых заявление «оплата получена / работа у исполнителя» про заказ в фокусе — неправда.
+_PRE_PAYMENT_STATUSES = ("collecting", "quoted", "discount_offered", "awaiting_prepayment")
+
 # 4) Клиент не знает, какая нужна оригинальность, а модель сообщает, что выбрала её сама: «Хорошо,
 #    поставлю стандартный уровень оригинальности» (issues.md #32). Экстрактор такое значение не
 #    запишет (#21), но клиенту уже пообещано решение за него. Ловим только утверждение от первого
@@ -668,6 +690,23 @@ def _unknown_rub_amounts(text: str, session: dict, working_messages: list[dict],
         return []
     known = _known_amounts(session, working_messages, history_end, other_orders)
     return [a for a in amounts if a not in known]
+
+
+def _reply_has_requisites(text: str, persona_key: str) -> bool:
+    """В ответе есть настоящие реквизиты персоны: её телефон для перевода (сравниваем последние
+    10 цифр, формат записи не важен) или имя получателя (issues.md #43). Реквизиты не настроены —
+    сравнивать не с чем, False."""
+    try:
+        requisites = _payment_requisites(persona_key)
+    except KeyError:
+        return False
+    phone = re.sub(r"\D", "", requisites["phone"])[-10:]
+    if len(phone) == 10:
+        for found in _PHONE_LIKE_RE.findall(text):
+            if re.sub(r"\D", "", found)[-10:] == phone:
+                return True
+    recipient = requisites["recipient"].strip().lower()
+    return len(recipient) >= 3 and recipient in text.lower()
 
 
 def _ends_with_question(text: str) -> bool:
@@ -2641,6 +2680,8 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     nudge_sent = False
     payment_nudge_sent = False
     price_guard_sent = False
+    requisites_guard_sent = False       # issues.md #43
+    payment_claim_guard_sent = False    # issues.md #44
     volume_nudge_sent = False
     assumed_volume = None   # (страниц, цена) из последнего calculate_price этого хода, если объём подставлен
     originality_nudge_sent = False
@@ -2677,7 +2718,8 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
             "persona": persona_key, "chat_id": chat_id, "turn": turn_id, "iteration": iteration,
             "status": session["status"], "tool_choice": tool_choice,
             "nudge": nudge_sent or payment_nudge_sent or price_guard_sent or volume_nudge_sent or originality_nudge_sent
-                     or draft_nudge_sent or correction_nudge_sent or stale_nudge_sent,
+                     or draft_nudge_sent or correction_nudge_sent or stale_nudge_sent
+                     or requisites_guard_sent or payment_claim_guard_sent,
             "history_msgs": len(working_messages) - 1,
         }
         try:
@@ -2950,6 +2992,95 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
             )
             await asyncio.to_thread(
                 _auto_escalate_on_draft_request, persona_name, chat_id, username, session, text, user_text,
+            )
+            text = _SAFE_HANDOFF_REPLY
+
+        # Реквизиты в ответе, а оплаты не ждёт ни один заказ клиента (после инструментов этого
+        # хода) — модель сама написала платёжное сообщение мимо request_prepayment, и перевод
+        # клиента потом некуда записать (issues.md #43). Один повтор с подсказкой; если опять —
+        # клиенту уходит безопасная фраза, чат — на разбор администратору.
+        if not session["paused"] and _reply_has_requisites(text, persona_key) and not any(
+            o.get("status") in _AWAITING_PAYMENT_STATUSES for o in _chat_orders(persona_key, chat_id, session)
+        ):
+            if not requisites_guard_sent:
+                requisites_guard_sent = True
+                usage.record_event("requisites_guard", usage_meta, snippet=text[:200])
+                logger.warning(
+                    "requisites_guard persona=%s chat=%s status=%s — реквизиты в ответе, а оплата не ожидается: %r",
+                    persona_key, chat_id, session["status"], text[:200],
+                )
+                working_messages.append({"role": "assistant", "content": text})
+                working_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "В твоём ответе реквизиты для оплаты, но ни один заказ клиента сейчас не ждёт "
+                            "оплаты — такой перевод нельзя будет записать. Реквизиты сама не пиши. Если "
+                            "клиент согласился с ценой — вызови request_prepayment прямо сейчас и бери "
+                            "реквизиты и сумму из его ответа. Иначе перепиши ответ без реквизитов."
+                        ),
+                    }
+                )
+                continue
+            usage.record_event("requisites_guard_fallback", usage_meta, snippet=text[:200])
+            logger.warning(
+                "requisites_guard_fallback persona=%s chat=%s — реквизиты без ожидания оплаты и после повтора, ответ заменён: %r",
+                persona_key, chat_id, text[:200],
+            )
+            await asyncio.to_thread(
+                _tool_escalate_to_admin, persona_name, chat_id, username, session,
+                "Автоэскалация: модель дважды подряд написала клиенту реквизиты для оплаты, хотя ни один его "
+                "заказ не ждёт оплаты (request_prepayment не сработал) — клиенту отправлено: "
+                f"«{_SAFE_HANDOFF_REPLY}». Ответ модели: «{text[:300]}». Сообщение клиента: «{user_text[:500]}»",
+            )
+            text = _SAFE_HANDOFF_REPLY
+
+        # Клиент пишет, что перевёл (или confirm_payment_sent вызывался), а оплата не записана —
+        # заказ в фокусе всё ещё до оплаты, — но ответ уверяет «оплата получена / работа передана
+        # исполнителю» (issues.md #44). Ложное обещание: команда о заказе не знает. Один повтор с
+        # подсказкой; если опять — безопасная фраза и разбор администратором (оплату, о которой
+        # пишет клиент, должен проверить человек).
+        if (
+            not session["paused"]
+            and session["status"] in _PRE_PAYMENT_STATUSES
+            and "confirm_payment_sent" not in tools_succeeded
+            and ("confirm_payment_sent" in tools_called or _PAYMENT_SENT_RE.search(user_text))
+            and _PAYMENT_DONE_CLAIM_RE.search(text)
+        ):
+            # Повтор с подсказкой про оплату в этом ходу уже был (payment_nudge) — второй не делаем.
+            if not payment_claim_guard_sent and not payment_nudge_sent:
+                payment_claim_guard_sent = True
+                usage.record_event("payment_claim_guard", usage_meta, snippet=text[:200])
+                logger.warning(
+                    "payment_claim_guard persona=%s chat=%s status=%s — ответ говорит, что оплата/передача "
+                    "исполнителю состоялась, а оплата не записана: %r",
+                    persona_key, chat_id, session["status"], text[:200],
+                )
+                working_messages.append({"role": "assistant", "content": text})
+                working_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Оплата по этому заказу НЕ записана, и работа исполнителю НЕ передана — не пиши "
+                            "клиенту, что оплата получена или что работа уже у исполнителя. Если "
+                            "confirm_payment_sent вернул ошибку с указанием, что сделать, — сделай это. "
+                            "Если клиент пишет, что уже перевёл деньги, а оплата сейчас не ожидается — "
+                            "вызови escalate_to_admin с кратким описанием и затем коротко ответь клиенту."
+                        ),
+                    }
+                )
+                continue
+            usage.record_event("payment_claim_guard_fallback", usage_meta, snippet=text[:200])
+            logger.warning(
+                "payment_claim_guard_fallback persona=%s chat=%s — ложное «оплата получена» и после повтора, ответ заменён: %r",
+                persona_key, chat_id, text[:200],
+            )
+            await asyncio.to_thread(
+                _tool_escalate_to_admin, persona_name, chat_id, username, session,
+                "Автоэскалация: клиент пишет об оплате, а она не записана (заказ ещё до оплаты), и модель "
+                "дважды подряд ответила, что оплата получена / работа передана исполнителю — клиенту "
+                f"отправлено: «{_SAFE_HANDOFF_REPLY}». Проверьте поступление. Ответ модели: «{text[:300]}». "
+                f"Сообщение клиента: «{user_text[:500]}»",
             )
             text = _SAFE_HANDOFF_REPLY
 
