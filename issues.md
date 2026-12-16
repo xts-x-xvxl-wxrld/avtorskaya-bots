@@ -2264,13 +2264,25 @@ then writes «Курсовая» into the new order in the same turn. `payment` 
 `message_intent`) to measure it on live traffic before code acts on it, which touches money
 (AGENTS.md rule 6). The system prompt of the call is static (cached); per-turn data is in the user
 message. Any failure (API error, no tool call, unknown label, malformed response) leaves the turn
-as before. Switch: `MESSAGE_INTENT=off` in `.env`. Cost: about $0.0007 per such turn (similar to
-the `extract` call), only after an order has left the details stage.
+as before. Switch: `MESSAGE_INTENT=off` in `.env`. Cost: about $0.0003 per such turn (measured below;
+cheaper than the `extract` call), only after an order has left the details stage.
 Tests: `tests/test_message_intent.py` (the live messages replayed; 16 of the checks fail without
 the change). The shared test harnesses switch the call off, like `FIELD_EXTRACTION`. Full suite
-526/526. **Not verified on the real model:** how often it says `new_order` wrongly (a spurious
-empty order in `collecting`) or misses one can only be seen in the `message_intent` /
-`auto_new_order` events on live traffic.
+526/526.
+
+**Real-model check (2026-12-16, `qwen/qwen3.7-plus` via OpenRouter, the production settings, run
+in a temp copy on the server, no Telegram, no live DB):** `_classify_intent` itself on 30 client
+messages with their chat context, 38 calls (the four live phrasings three times each). All 38
+labels were acceptable: the four live phrasings gave `new_order` every time; 8 other ways to ask
+for new work («А реферат по истории сделаете?», «Подруге нужна курсовая…», «новая» as an answer,
+«сколько будет стоить контрольная…», a new request after a delivered essay) → `new_order`; 8
+messages about the diploma (status, deadline, «вторая глава слабая», «Для диплома» as an answer,
+«А можно в дипломе ещё одну главу?») → `existing_order`; «скинула» and a receipt file after a
+payment request → `payment`; greetings, thanks, swearing and a bare file → `other`. The one
+ambiguous case, «мне ещё презентацию к диплому надо будет», gave `new_order` (defensible: a
+presentation is a separate work). Cost $0.0101 for 38 calls (≈ $0.00027 each), mean latency
+1.35 s. A small hand-written set, not live traffic: the false-positive rate still has to be
+watched in the `message_intent` / `auto_new_order` events after deploy.
 
 Not covered here (still open from the same test): the false «оформить второй параллельно нельзя»
 copied from the history; the file attached to the diploma before the client said it was separate
@@ -2301,4 +2313,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #41 fixed 2026-12-15 (offline tests 481/481, not deployed): paid amount after the final payment and «🏠 Меню» on the payment-check alert.
 #42 fixed 2026-12-15 (offline tests 485/485, not deployed): narration guard no longer overrides a reply after a successful tool call, and no longer asks to recalculate an existing price.
 #43–#50 found in the 2026-12-15 live test (Irina, production), which stopped at the prepayment. #43 and #44 fixed 2026-12-16 (offline tests 496/496, not deployed): requisites without an awaited payment and a false «оплата получена / передана исполнителю» are not sent (one retry, then safe reply and auto-escalation). The #43 log check is still worth doing. #48 and #49 fixed 2026-12-16 (offline tests 504/504, not deployed): leading «[label]» and tool talk («Вызываю …», tool names) are stripped from replies before sending. #47 fixed and #46 partly fixed 2026-12-16 (offline tests 513/513, not deployed): a clear request for new work opens the new order by code before the model, so early details are captured; whether a delivered order still counts as «open» during the guarantee has no fix yet (dropping it from the open set would break correction routing and payment naming; options A–C in #46). #45 open, design agreed 2026-12-16: read client files, ask the client on a mismatch with the methodics, no admin card. #50 open.
-#51 fixed 2026-12-16 (offline tests 526/526, not deployed): found in the 2026-12-16 live test; a short classification call opens the new order when the keyword pattern misses the request; payment labels are only logged.
+#51 fixed 2026-12-16 (offline tests 526/526, not deployed): found in the 2026-12-16 live test; a short classification call opens the new order when the keyword pattern misses the request; payment labels are only logged. Real-model check on 30 messages (38 calls): all labels acceptable, $0.01 in total.
