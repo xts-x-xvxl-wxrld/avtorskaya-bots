@@ -2579,8 +2579,12 @@ so that once real clients arrive the decisions can be reviewed.
   `start_new_order` blocked and deduplicated, collecting cases, when the call is skipped, fallback.
   Full suite 550/550.
 - Real-model check: `scripts/router_check.py` (31 scenarios × 3 runs, pass bar: no FALSE_OPEN, no
-  MISSED_OPEN). **Not run yet**: it costs ≈ $0.03 and needs the owner's go-ahead. It runs in a
-  temp copy on the server.
+  MISSED_OPEN). Run 2026-12-16 with the owner's go-ahead, in a temp copy on the server with the
+  production model (`qwen/qwen3.7-plus`), copy removed afterwards: **93/93 ok, PASS, $0.0281**.
+  Every label was the same in all 3 runs of each scenario. Where both answers were allowed, the model
+  chose: «мне ещё презентацию к диплому надо будет» → new order; «подруге тоже нужно эссе» while
+  collecting → new order; «не эссе, а курсовая» while collecting → `replace_work`, which the table
+  maps to no action there (field capture changes the work type).
 
 ## 54. The model repeats its own old replies, true or not — OPEN
 
