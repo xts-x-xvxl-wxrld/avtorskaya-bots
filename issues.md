@@ -2148,6 +2148,43 @@ history got `[эссе]` labels. Whether a delivered and fully paid order should
 «open» for the model and the card (and how corrections would then find it) is a lifecycle decision.
 Not changed here.
 
+**No fix yet for the first half (notes 2026-12-16).** Seen in the live chat; what is left after the
+#47 fix is mostly cosmetic (the card count, the `[эссе]` labels). The obvious fix, «a delivered
+order no longer counts as open», is **not safe**. `_live_orders` / `_is_multi` (`bot/agent.py`)
+feed more than the card:
+- `_remarks_target`: when two orders are open and one is delivered, a correction goes to the
+  delivered one. Drop the delivered order and «нужно исправить эссе» lands on the new order.
+- `_orders_block`: the model sees the delivered order only through this list, so it can
+  `switch_order` to it for a correction. Without it, the model can't route a correction there.
+- `request_prepayment` and `scheduler._work_label`: payment and scheduler messages name the work
+  («Предоплата за эссе…», «По заказу «эссе»: …») only while more than one order is open. In the
+  live test the old essay was delivered but its final payment was still unchecked, so it was not
+  «done».
+- `_stale_focus_options`: asks «по какой работе вопрос?» between open orders.
+
+**What a fix must keep:**
+- corrections still reach a delivered order during `guarantee_days`;
+- an order with money still due stays visible and named;
+- no extra model calls (cost);
+- no schema change without the owner.
+
+**Options so far, none chosen:**
+- **A. Card text only:** «🗂 Заказов у клиента: 2 (в работе: 1, сдан и на гарантии: 1)».
+  - Safe and costs nothing.
+  - Fixes only the admin's view, not the labels or the model.
+- **B. Two sets instead of one.** Keep `_live_orders` for routing: corrections, `switch_order`, and
+  orders with money due. Add a narrower «in progress» set for display: the card count, history
+  labels and «по какой работе?». An order that is delivered and fully paid moves to the routing set
+  only, shown in `_orders_block` as one short line («сдан, на гарантии»).
+  - No new model calls; slightly fewer prompt tokens.
+  - Every `_is_multi` call site has to be rechecked, with a test for each.
+- **C. Lifecycle:** a delivered and fully paid order leaves `active_orders`. A later correction
+  finds it some other way (e.g. by name in the client's message).
+  - The cleanest result, but it changes how orders close and how corrections are routed.
+  - Owner's call.
+
+B looks like the cheapest real fix; it needs the owner's view before coding.
+
 ## 47. Details given before the new order was opened were lost — FIXED 2026-12-16 (offline tests, not deployed)
 
 Volume and originality («6–7 страниц, не ниже 70%») were given at 23:08, before the new order
@@ -2221,4 +2258,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #40 open (design agreed 2026-12-15): staff bot redesign — card pager, everything a button; build plan in six steps, design in `docs/staff-bot-redesign.md`. Step 1 (cards and pager) fixed 2026-12-15 (offline tests 324/324, not deployed). Step 2 (home screens, «Ждут решения» queue, in-place card updates, «✖ Отмена») fixed 2026-12-15 (offline tests 340/340, not deployed); payments in the queue need a schema change (owner's yes). Step 3 («🗂 Заказы» filters incl. «⚠️ Проблемные» and «💸 Выплаты исполнителям»; Передать / В свободные / Пауза / Исполнителю оплачено as buttons) fixed 2026-12-15 (offline tests 356/356, not deployed). Step 4 («👥 Команда» with add / remove / orders, «⚙️ Настройки» alerts toggle, typed duplicates dropped, `/help`) fixed 2026-12-15 (offline tests 379/379, not deployed).
 #41 fixed 2026-12-15 (offline tests 481/481, not deployed): paid amount after the final payment and «🏠 Меню» on the payment-check alert.
 #42 fixed 2026-12-15 (offline tests 485/485, not deployed): narration guard no longer overrides a reply after a successful tool call, and no longer asks to recalculate an existing price.
-#43–#50 found in the 2026-12-15 live test (Irina, production), which stopped at the prepayment. #43 and #44 fixed 2026-12-16 (offline tests 496/496, not deployed): requisites without an awaited payment and a false «оплата получена / передана исполнителю» are not sent (one retry, then safe reply and auto-escalation). The #43 log check is still worth doing. #48 and #49 fixed 2026-12-16 (offline tests 504/504, not deployed): leading «[label]» and tool talk («Вызываю …», tool names) are stripped from replies before sending. #47 fixed and #46 partly fixed 2026-12-16 (offline tests 513/513, not deployed): a clear request for new work opens the new order by code before the model, so early details are captured; whether a delivered order still counts as «open» during the guarantee is the owner's call. #45 open, design agreed 2026-12-16: read client files, ask the client on a mismatch with the methodics, no admin card. #50 open.
+#43–#50 found in the 2026-12-15 live test (Irina, production), which stopped at the prepayment. #43 and #44 fixed 2026-12-16 (offline tests 496/496, not deployed): requisites without an awaited payment and a false «оплата получена / передана исполнителю» are not sent (one retry, then safe reply and auto-escalation). The #43 log check is still worth doing. #48 and #49 fixed 2026-12-16 (offline tests 504/504, not deployed): leading «[label]» and tool talk («Вызываю …», tool names) are stripped from replies before sending. #47 fixed and #46 partly fixed 2026-12-16 (offline tests 513/513, not deployed): a clear request for new work opens the new order by code before the model, so early details are captured; whether a delivered order still counts as «open» during the guarantee has no fix yet (dropping it from the open set would break correction routing and payment naming; options A–C in #46). #45 open, design agreed 2026-12-16: read client files, ask the client on a mismatch with the methodics, no admin card. #50 open.
