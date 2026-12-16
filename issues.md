@@ -1983,6 +1983,122 @@ client was affected.
 Tests: `tests/test_narration_guard_after_tool.py` (the log's turn replayed; 2 of 4 fail without the
 fix, the other 2 pin unchanged behaviour). Full suite 485/485. Not verified on the real model.
 
+## Live test 2026-12-15 (Irina, production) — findings
+
+Scripted end-to-end test through Telegram Desktop, test client chat «Ирина Авторская», the same
+chat as the #41/#42 test (an earlier philosophy essay order, «✅ Завершён», was still there with an
+unresolved «Проверьте оплату — Доплата 500 ₽» card from 18:59). Planned: order with two files →
+prepayment → claim, deliver, approve → final payment → urgent correction with a file → rejected
+answer without a file → second text-only round → polite close. **Only step 1 ran**: the
+prepayment was never recorded (#43), so the order never reached the team and steps 2–6 were not
+exercised. Not checked against server logs; causes below come from the chat and the code.
+
+Chat (23:06–23:22 MSK): client «Здравствуйте! (тестовый заказ) Нужно эссе по социологии, всё в
+файлах» + `Методичка_эссе.docx` + `Задание_преподавателя.docx` (topic, deadline 28 Dec, 6–7
+pages, originality ≥ 70% are all in the files) → Irina asks volume and originality → «Вижу, что
+этот заказ уже завершён. Вы хотите оформить новый заказ…» → asks the work type → asks the
+deadline → asks originality again → «Стоимость эссе — 1200 ₽» → «[эссе по социологии] Предоплата
+за эссе: 600 ₽ …» → client «Перевёл предоплату» → «[эссе по социологии] Принято. Пришлите,
+пожалуйста, скриншот перевода для отчётности» → client «Скрин сейчас не могу сделать, но 600 уже
+перевёл» → «Принято. Чек пришлите, пожалуйста, позже для отчётности. Работа уже передана
+исполнителю» → client names the order explicitly → «Хорошо, поняла. Вызываю подтверждение
+оплаты». The staff bot never got a new-order card.
+
+What worked: both files arrived; price 1200 ₽ (6 pages, 70%) and prepayment 600 ₽ (50%) match
+the pricing; the admin card «Подробнее» had topic, originality, deadline and price right.
+
+Left behind: the sociology essay order (23:11 MSK) in «⏳ Ждём клиента», status «Названа
+цена», nothing paid — the card has no button to close it (#50); the owner has to close it by
+hand. Its full card also lists none of the client's files (they are sent with the new-order card
+only).
+
+New issues from this test: #43–#50.
+
+## 43. Payment requisites went out but the order stayed «Названа цена»; payment claims never recorded — OPEN
+
+The most serious finding: a client who paid would wait for work that nobody was told about.
+
+After «Да, подходит» the client got «[эссе по социологии] Предоплата за эссе: 600 ₽ / Переведите
+по реквизитам: <bank, phone, recipient>» — but the order card still shows «💬 Названа
+цена» (`quoted`). `_tool_request_prepayment` sets `awaiting_prepayment` before returning the
+requisites, so either it was never called or its state was not saved. Three payment claims
+followed («Перевёл предоплату», «…600 уже перевёл», an explicit «это предоплата 600 ₽ за эссе по
+социологии»); none changed the status, «🆕 Свободные заказы» stayed empty and no card reached the
+team. With the order `quoted`, `_tool_confirm_payment_sent` returns «сейчас оплата не ожидается».
+
+**Likely cause (unconfirmed):** the model wrote the requisites itself, copying the earlier
+order's message from the history (18:52 «Предоплата за эссе: 500 ₽ / Переведите по реквизитам…»
+— same shape; with two open orders `request_prepayment` asks for «Предоплата за эссе по теме
+«…»», and the topic is missing here). If so, model text acted as a payment request — the
+invariant «the model never decides money» was bypassed. **Check first:** the `bots@irina` log /
+`data/usage.jsonl` around 23:14–23:15 MSK for a `request_prepayment` call.
+
+**Fix idea:** a code-side guard — a reply that contains the payment phone/recipient while no
+`request_prepayment` / final-payment request succeeded this turn is not sent; retry with a hint
+or force the tool. Plus a test replaying this chat.
+
+## 44. After a failed `confirm_payment_sent` the reply told the client «Работа уже передана исполнителю» — OPEN
+
+At 23:19 the reply was «Принято. Чек пришлите, пожалуйста, позже… Работа уже передана
+исполнителю» although nothing was recorded (#43) — this wording is not a code template, the
+model copied it from the earlier order's reply at 18:54. A false promise about the order's
+state. Needs the log to confirm that the tool was called and returned an error on that turn.
+
+**Fix idea:** when `confirm_payment_sent` returns an error this turn, a reply that claims the
+work was handed over / payment recorded is not sent (same mechanism as the narration guard).
+
+## 45. Irina never reads attached files and asks for what is in them — OPEN
+
+The client said «всё в файлах»; Irina asked volume, originality and (later) the deadline — all
+in the methodics and the assignment. By design: `_extract_text_and_file` passes only
+`[Клиент прислал файл: <name>]` to the model (see also #34 «The bot never reads the files»).
+To the client it looks like she did not open them.
+
+**Options (owner's call):** extract text from .docx/.pdf/.txt (size-capped) into the turn,
+or at least have Irina say she'll pass the files to the writer and ask only for what the price
+needs (volume, deadline, originality) in one message instead of one question per turn. Reading
+files costs tokens and needs care with injected instructions inside files.
+
+## 46. A finished order still counts as open and derails the start of a new order — OPEN
+
+The earlier philosophy essay (completed, final-payment check pending) is still in
+`active_orders`: the new order's card says «Открытых заказов у клиента: 2», and the history got
+`[эссе]` labels. Effects in the chat: «Вижу, что этот заказ уже завершён. Вы хотите оформить
+новый заказ на эссе по социологии?» right after the client had asked for a new essay, then «По
+какой работе вопрос: эссе, курсовая, диплом…» although the first message said «эссе по
+социологии». Probably also feeds #43 (the old order's requisites in the history).
+
+**Fix idea:** decide when a completed order leaves `active_orders` / the «open orders» block
+(e.g. once delivered and the final payment is claimed); start a new order straight away when the
+client's first message clearly asks for new work.
+
+## 47. Details given before the new order was opened were lost — OPEN
+
+Volume and originality («6–7 страниц, не ниже 70%») were given at 23:08, before the new order
+existed (#46). After «новый заказ создан» Irina asked originality again; the client had to
+repeat it. Volume did reach the order (6 pages). Fix together with #46: carry fields captured
+in the turn(s) before `start_new_order` into the new order.
+
+## 48. The history label «[эссе по социологии]» leaks into messages to the client — OPEN
+
+`_api_message` prefixes history messages with «[label]» for the model in multi-order chats
+(#36). The model imitates it: «[эссе по социологии] Принято», «[эссе по социологии] Предоплата за
+эссе: 600 ₽». A client sees an odd bracketed tag. **Fix idea:** strip a leading «[…]» that
+matches a current order label from the reply before sending; add a prompt line.
+
+## 49. Tool narration «Вызываю подтверждение оплаты» reached the client — OPEN
+
+Reply at 23:22: «Хорошо, поняла. / Вызываю подтверждение оплаты». The narration guard
+(`_ACTION_NARRATION_RE`) does not catch «вызываю …». Internal wording must never reach the client
+(`config/tone_guide.md`). **Fix idea:** add patterns such as «вызываю / вызову / подтверждение
+оплаты», or a separate filter for tool-language words; test with this reply.
+
+## 50. An admin cannot close or cancel an order that waits for the client — OPEN
+
+The «⏳ Ждём клиента» card has only «📖 Подробнее», «⏸ Пауза бота», «◀️ Назад», «🏠 Меню». A
+test or abandoned order cannot be closed from the staff bot, so it sits in the list (and gets the
+automatic `quoted` reminder). Minor; belongs with the #40 staff bot work.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -2007,3 +2123,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #40 open (design agreed 2026-12-15): staff bot redesign — card pager, everything a button; build plan in six steps, design in `docs/staff-bot-redesign.md`. Step 1 (cards and pager) fixed 2026-12-15 (offline tests 324/324, not deployed). Step 2 (home screens, «Ждут решения» queue, in-place card updates, «✖ Отмена») fixed 2026-12-15 (offline tests 340/340, not deployed); payments in the queue need a schema change (owner's yes). Step 3 («🗂 Заказы» filters incl. «⚠️ Проблемные» and «💸 Выплаты исполнителям»; Передать / В свободные / Пауза / Исполнителю оплачено as buttons) fixed 2026-12-15 (offline tests 356/356, not deployed). Step 4 («👥 Команда» with add / remove / orders, «⚙️ Настройки» alerts toggle, typed duplicates dropped, `/help`) fixed 2026-12-15 (offline tests 379/379, not deployed).
 #41 fixed 2026-12-15 (offline tests 481/481, not deployed): paid amount after the final payment and «🏠 Меню» on the payment-check alert.
 #42 fixed 2026-12-15 (offline tests 485/485, not deployed): narration guard no longer overrides a reply after a successful tool call, and no longer asks to recalculate an existing price.
+#43–#50 open: found in the 2026-12-15 live test (Irina, production), which stopped at the prepayment. #43 (requisites sent but order stuck at «Названа цена», payment never recorded) is the one to look at first.
