@@ -2308,6 +2308,13 @@ message there may be a change to that order, so the model decides). Here the mod
 opening the order and did not call `start_new_order`. The narration guard (`_ACTION_NARRATION_RE`)
 does not match «завожу» (nor «заведу», seen in #51).
 
+**Prompt cause (found after the test).** The per-turn stage instruction for `quoted` (in
+`_state_block`) says only «Уточни, подходит ли клиенту предложение. Если да — вызови
+request_prepayment. Если … отказывается — вызови offer_decline_discount». Unlike `completed` and
+`declined`, it never mentions `start_new_order`, and it sits right before the client's message,
+so it outweighs the general rule in the static prompt. The second turn then copied the first
+reply word for word (same state block, same situation).
+
 **Risk.** The client's next details (topic, deadline) can land in the quoted sociology essay:
 `update_order` still accepts changes at `quoted`, and field capture runs only on `collecting`.
 An abandoned quote is common, so this is not a test-only case.
