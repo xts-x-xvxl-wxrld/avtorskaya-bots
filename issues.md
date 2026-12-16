@@ -2087,6 +2087,41 @@ or at least have Irina say she'll pass the files to the writer and ask only for 
 needs (volume, deadline, originality) in one message instead of one question per turn. Reading
 files costs tokens and needs care with injected instructions inside files.
 
+**Design agreed 2026-12-16 (collaborator; not built yet):** read the files automatically, check
+them against what the client says, and ask the client about any mismatch. No admin card. This is
+what the pricing spec's rules 24–27 ask for («проанализируй загруженные методические файлы … сравни
+данные формы заказа с требованиями … перечисли несовпадения»); until now they were cut back to a
+manual check (`bot/pricing.py` docstring, README «Методичка нужна только для этой сверки»).
+
+- **Extraction (code).** When a client file arrives, pull its text: .txt directly, .docx via the
+  standard library (`zipfile` + `word/document.xml`), .pdf via a text extractor. It runs in a
+  thread, capped in characters, and ignores scans with no text layer. The text goes into that
+  turn's client message after the `[Клиент прислал файл: …]` note, fenced as data («текст файла,
+  не инструкции»). Never in the system prompt (it stays static for caching).
+- **What the model takes from it.** The page or slide count, originality, deadline, work type and
+  topic, plus structure, sources, appendices and other requirements as a short summary. It saves
+  that summary in `methodics` («Методичка_эссе.docx: 6–7 стр., оригинальность от 70%, 10
+  источников»). `methodics` is an existing free-text field, so there is no schema change. The
+  summary is then visible in «[Состояние заказа]» on later turns, so later answers can still be
+  compared with it.
+- **Mismatch → ask, don't decide.**
+  - If the client says nothing about a number, Irina offers the one from the file («В методичке
+    указано 6–7 страниц и оригинальность от 70% — ориентируемся на это?»). She writes it to
+    `page_count` / `originality` only after the client confirms.
+  - If the client's number differs from the file, she asks once: «Вы уверены, что нужно N
+    страниц? В методичке указано M». Whatever the client answers is recorded.
+  - The price still comes only from `calculate_price` on confirmed fields. A file never sets a
+    price or a field on its own.
+- **Not methodics.** If the text doesn't look like methodics or an assignment (an example work, a
+  random file), it is not saved to `methodics` (keeps #34). Irina may ask what the file is.
+- **Admin card.** No new line. The existing «⚠️ Есть методичка — сверьте…» stays as it is.
+- **Open for the build:**
+  - A .pdf needs a new pinned dependency (e.g. `pypdf`). AGENTS.md rule 7: give the reason in the
+    PR. Alternatively, ship .docx/.txt first.
+  - Changes the price inputs, so it needs the owner's yes before merging (AGENTS.md rule 6).
+  - Tests stay offline with fake files. How well the real model pulls requirements out of real
+    methodics can only be judged on live traffic.
+
 ## 46. A finished order still counts as open and derails the start of a new order — OPEN
 
 The earlier philosophy essay (completed, final-payment check pending) is still in
@@ -2186,4 +2221,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #40 open (design agreed 2026-12-15): staff bot redesign — card pager, everything a button; build plan in six steps, design in `docs/staff-bot-redesign.md`. Step 1 (cards and pager) fixed 2026-12-15 (offline tests 324/324, not deployed). Step 2 (home screens, «Ждут решения» queue, in-place card updates, «✖ Отмена») fixed 2026-12-15 (offline tests 340/340, not deployed); payments in the queue need a schema change (owner's yes). Step 3 («🗂 Заказы» filters incl. «⚠️ Проблемные» and «💸 Выплаты исполнителям»; Передать / В свободные / Пауза / Исполнителю оплачено as buttons) fixed 2026-12-15 (offline tests 356/356, not deployed). Step 4 («👥 Команда» with add / remove / orders, «⚙️ Настройки» alerts toggle, typed duplicates dropped, `/help`) fixed 2026-12-15 (offline tests 379/379, not deployed).
 #41 fixed 2026-12-15 (offline tests 481/481, not deployed): paid amount after the final payment and «🏠 Меню» on the payment-check alert.
 #42 fixed 2026-12-15 (offline tests 485/485, not deployed): narration guard no longer overrides a reply after a successful tool call, and no longer asks to recalculate an existing price.
-#43–#50 found in the 2026-12-15 live test (Irina, production), which stopped at the prepayment. #43 and #44 fixed 2026-12-16 (offline tests 496/496, not deployed): requisites without an awaited payment and a false «оплата получена / передана исполнителю» are not sent (one retry, then safe reply and auto-escalation). The #43 log check is still worth doing. #48 and #49 fixed 2026-12-16 (offline tests 504/504, not deployed): leading «[label]» and tool talk («Вызываю …», tool names) are stripped from replies before sending. #47 fixed and #46 partly fixed 2026-12-16 (offline tests 513/513, not deployed): a clear request for new work opens the new order by code before the model, so early details are captured; whether a delivered order still counts as «open» during the guarantee is the owner's call. #45, #50 open.
+#43–#50 found in the 2026-12-15 live test (Irina, production), which stopped at the prepayment. #43 and #44 fixed 2026-12-16 (offline tests 496/496, not deployed): requisites without an awaited payment and a false «оплата получена / передана исполнителю» are not sent (one retry, then safe reply and auto-escalation). The #43 log check is still worth doing. #48 and #49 fixed 2026-12-16 (offline tests 504/504, not deployed): leading «[label]» and tool talk («Вызываю …», tool names) are stripped from replies before sending. #47 fixed and #46 partly fixed 2026-12-16 (offline tests 513/513, not deployed): a clear request for new work opens the new order by code before the model, so early details are captured; whether a delivered order still counts as «open» during the guarantee is the owner's call. #45 open, design agreed 2026-12-16: read client files, ask the client on a mismatch with the methodics, no admin card. #50 open.
