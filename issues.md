@@ -2361,7 +2361,8 @@ the reply-to focus, before field capture and the chat model). Each turn has thre
 1. **Understand — one short classification call** (the #51 call, generalised; purpose `intent`).
    Static system prompt (cached); per-turn data in the user message: the client's open orders
    (label, topic, stage, amount due) and the last ~6 messages. Output through one tool:
-   - `intent`: `new_order` | `order_details` (data for an order being set up) | `price_answer`
+   - `intent`: `new_order` | `replace_work` (wants a different work *instead of* an open one) |
+     `order_details` (data for an order being set up) | `price_answer`
      (accepts / hesitates / refuses a quoted price) | `payment` | `correction` (remarks on a
      delivered work) | `question` (about an existing order) | `other`;
    - `target`: which open order it is about (label/id), `new`, or `unclear`;
@@ -2394,8 +2395,11 @@ the model actually did. Payment steps stay in `shadow` until the owner signs off
 |---|---|---|
 | new_order | none in `collecting` | open a new order (`_tool_start_new_order`) |
 | new_order | one in `collecting`, still empty | no action (it already is the new order) |
-| new_order | one in `collecting` with data | **open question 1** |
-| new_order | `quoted` / `discount_offered` | open a new order; the quote stays open (**open question 5**) |
+| new_order (clearly another work) | one in `collecting` with data | open a new order; the reply tells the client a separate order was opened (owner, question 1) |
+| new_order (unclear: another work or this one?) | one in `collecting` with data | no action; the model asks |
+| replace_work («вместо эссе курсовую») | `quoted` / `discount_offered` | no action; the model asks: change this order or a separate new one (owner, question 2) |
+| new_order | `quoted` / `discount_offered` | open a new order; the reply asks whether the old quote is still needed (owner, question 5) |
+| «old quote not needed» (answer to that question) | `quoted` / `discount_offered` | close the quote — **needs a new action**, see below |
 | question / correction / payment / price_answer about another open order | any | switch focus (`_switch_to_order`) |
 | target `unclear`, several orders fit | any | no action; the model asks «по какой работе?» (today's stale-focus rule, now from the table) |
 | price_answer accept | `quoted` / `discount_offered` | request prepayment (money: step 3) |
@@ -2439,17 +2443,20 @@ the model actually did. Payment steps stay in `shadow` until the owner signs off
   new_order»), the switches, and keeping payment in `shadow` until signed off.
 - No schema change and no change to the static system prompt in steps 1–2.
 
-### Open questions for the owner
+### Owner's answers (2026-12-16)
 
-1. A client asks for new work while another order is still `collecting` with some data («и ещё
-   реферат нужен»): open a second order straight away, or ask first?
-2. «А можно вместо эссе курсовую?» on a quoted order: change that order (today: the model
-   re-collects and re-quotes) or treat it as a new order and leave the quote?
-3. Is ≈ $0.0003 and ≈ 1.4 s extra on every client message acceptable?
-4. Step 3 (money): may the code request prepayment and record payment claims from the label, after a
-   shadow period?
-5. When a new order opens next to an unpaid quote, should the old quote stay open (with its
-   reminder) or be closed? Related: #50 (no button to close it).
+1. New work while another order is still `collecting` with data: **if it is obvious, open the new
+   order and say so to the client**; if not obvious, ask (table rows above).
+2. «А можно вместо эссе курсовую?» on a quoted order: **ask the client** whether to change that
+   order or open a separate one. Needs the `replace_work` label.
+3. Cost and latency (≈ $0.0003, ≈ 1.4 s per message): not answered yet.
+4. Step 3 (money): owner asked for a plain explanation; not decided yet.
+5. A new order next to an unpaid quote: **ask the client** whether the old quote is still needed.
+   If not, the quote has to be closed. No such action exists today: `decline_order` means «technical
+   topic, refused», and admins have no close button either (#50). A «client cancelled the quote»
+   action (a new status value or archiving the order) touches the data model, so it needs the
+   owner's yes before it is built (AGENTS.md rule 6). Until then the router only asks and passes
+   the answer to the admins.
 
 ---
 
