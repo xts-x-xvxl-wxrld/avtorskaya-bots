@@ -2381,13 +2381,20 @@ the reply-to focus, before field capture and the chat model). Each turn has thre
    once its step is switched on, so the model cannot call it twice or narrate it instead.
 
 **Fallback.** If the call fails or returns nothing usable, the turn runs exactly as today (old
-prompt rules and guards). The guards are deleted only after the router has owned that decision on
-live traffic for a while.
+prompt rules and guards). The guards are deleted only after the router has owned that decision
+through the pre-release checks below and a few live test chats.
 
-**Shadow mode first.** Each step gets a switch with three values: `off`, `shadow` (classify and log
-what the router *would* do, event `router_decision`, no action), `on`. A step runs in `shadow` on
-live traffic before `on`, and `scripts/usage_report.py` compares the router's decisions with what
-the model actually did. Payment steps stay in `shadow` until the owner signs off.
+**No shadow period (owner, 2026-12-16).** The only live traffic today is the two developers
+testing, so logging «what the router would do» on live chats would show nothing new. Instead, each
+step is proven before release:
+- the real-model scenario set (`scripts/router_check.py`, below) with a pass bar: every message run
+  3 times, **zero** wrong actions for money labels (`agreed`, `paid`) and for `new_order`; other
+  labels may only err towards «no action»;
+- a scripted live test by the developers after each deploy, from both test accounts.
+
+Each step still gets an on/off switch in `.env` (like `MESSAGE_INTENT`) for a one-line rollback, and
+every decision is logged (event `router_decision`: label, target, stage, action, client's words),
+so that once real clients arrive the decisions can be reviewed.
 
 ### Table (first cut, for review)
 
@@ -2422,7 +2429,20 @@ the model actually did. Payment steps stay in `shadow` until the owner signs off
 3. **Money** — `price_answer` and `payment` rows. Replaces `payment_nudge`, `_PAYMENT_SENT_RE`,
    and the model's `request_prepayment` / `offer_decline_discount` / `confirm_payment_sent` calls.
    The #43/#44 guards stay as a last-resort safety net. **Needs the owner's sign-off (AGENTS.md
-   rule 6)**; `shadow` until then. Pairs well with sending payment messages from a code template.
+   rule 6)** before it is switched on. Pairs well with sending payment messages from a code
+   template. Safeguards (agreed with the owner 2026-12-16):
+   - *agreed* — `price_answer` has four values: `accept` / `hesitate` / `refuse` / `unclear`. Only
+     `accept` sends the requisites; `unclear` («ну ок, а сроки успеете?», «дороговато, подумаю») is
+     no action and the model asks «Подходит ли Вам цена?» as today.
+   - *way back* — a new row: `hesitate` / `refuse` at `awaiting_prepayment` (requisites already
+     sent) returns the order to `quoted` and offers the decline discount, as if asked before.
+   - *paid* — only a past-tense claim counts («перевёл», «оплатила», «вот чек»); «сейчас оплачу»,
+     «завтра переведу», «как оплатить?» are `question`. Only acts when a payment is awaited; one
+     claim card per payment (as today, `payment_claim_notified`).
+   - *admin side* — the «Проверьте оплату» card shows the client's exact words next to the existing
+     screenshot auto-check, and gets a «Не заявка об оплате — закрыть» button that closes the card
+     without messaging the client (today «reject» would tell the client the payment was not found).
+     That button is a control-bot change for the same step.
 4. **Corrections** — `correction` rows; replaces the remarks nudge.
 5. **Clean-up** — once each step has been `on` without trouble: delete the replaced guards, regexes
    and stage-instruction lines; merge the classification with the field-capture call if the cost
@@ -2439,8 +2459,10 @@ the model actually did. Payment steps stay in `shadow` until the owner signs off
 ### Cost and risk
 
 - One extra call on every client message: ≈ $0.0003 and ≈ 1.4 s (measured for #51).
-- A wrong label now acts in code. Mitigated by shadow mode, conservative rules («when unsure, not
-  new_order»), the switches, and keeping payment in `shadow` until signed off.
+- A wrong label now acts in code. Mitigated by the pre-release pass bar (zero wrong money /
+  new-order actions), conservative rules («when unsure, no action»), the step-3 safeguards, the
+  switches, and the owner's sign-off before money is switched on. Without real traffic the error
+  rate on real clients stays unknown until they arrive; the `router_decision` log is for that.
 - No schema change and no change to the static system prompt in steps 1–2.
 
 ### Owner's answers (2026-12-16)
@@ -2485,4 +2507,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #43–#50 found in the 2026-12-15 live test (Irina, production), which stopped at the prepayment. #43 and #44 fixed 2026-12-16 (offline tests 496/496, not deployed): requisites without an awaited payment and a false «оплата получена / передана исполнителю» are not sent (one retry, then safe reply and auto-escalation). The #43 log check is still worth doing. #48 and #49 fixed 2026-12-16 (offline tests 504/504, not deployed): leading «[label]» and tool talk («Вызываю …», tool names) are stripped from replies before sending. #47 fixed and #46 partly fixed 2026-12-16 (offline tests 513/513, not deployed): a clear request for new work opens the new order by code before the model, so early details are captured; whether a delivered order still counts as «open» during the guarantee has no fix yet (dropping it from the open set would break correction routing and payment naming; options A–C in #46). #45 open, design agreed 2026-12-16: read client files, ask the client on a mismatch with the methodics, no admin card. #50 open.
 #51 fixed 2026-12-16 (offline tests 526/526, not deployed): found in the 2026-12-16 live test; a short classification call opens the new order when the keyword pattern misses the request; payment labels are only logged. Real-model check on 30 messages (38 calls): all labels acceptable, $0.01 in total.
 #52 open: found in the 2026-12-16 evening live test (after the #51 deploy): with a quoted order open, the classification does not run and the model narrates «Завожу новый заказ» without opening it. To be fixed as step 1 of #53.
-#53 open (design for review, not built): a code-side router — one classification call per message, a stage × intent table in code calls the existing actions, the model only writes the reply; built step by step (new orders, which order, money with owner sign-off, corrections, clean-up), each with a shadow mode.
+#53 open (design for review, not built): a code-side router — one classification call per message, a stage × intent table in code calls the existing actions, the model only writes the reply; built step by step (new orders, which order, money with owner sign-off, corrections, clean-up), each proven on a real-model scenario set with a zero-wrong-action bar before release (no shadow period: no live traffic yet).
