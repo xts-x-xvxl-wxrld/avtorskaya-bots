@@ -2331,6 +2331,126 @@ the label (#48 stripping).
 - tests replaying this chat; a real-model check with quoted-order context («А можно вместо эссе
   курсовую?» must stay `existing_order`).
 
+**Decision 2026-12-16 (owner):** not patched on its own. Fixed as step 1 of the router (#53),
+which covers this cell of the table and its neighbours.
+
+## 53. Code-side router: the code decides what happens to orders, the model only talks — OPEN (design, not built)
+
+**Problem.** The chat model drives the order process through tools, and what it may do at each
+stage is written as prose: the per-turn stage instruction in `_state_block` (e.g. `quoted` →
+«request_prepayment или offer_decline_discount»), plus general rules in the static prompt. Every
+combination «order stage × what the client wants» has to be covered by that prose. Where it is not,
+the model describes the action instead of doing it, and we find the gap in a live chat:
+#46 (delivered order + new work), #51 (in-progress order + new work, «заведу»), #52 (quoted order +
+new work, «завожу»), #43/#44 (payment: requisites and «оплата получена» written as text). Each fix
+so far added a prompt sentence, a regex guard (`_ACTION_NARRATION_RE`, `_NEW_WORK_REQUEST_RE`,
+`_PAYMENT_SENT_RE`, `_REMARKS_RE`, …) or a special case. They work, but the class of bug stays.
+
+**Why not a rewrite from scratch.** The rest of the system works: DB and migrations, pricing,
+Sheets, control bot, scheduler, and the `_tool_*` functions that perform the actions. `agent.py`
+holds ~50 issues' worth of fixes found on live traffic, and most of the 526 tests exercise it from
+the inside. A rewrite would lose both, drift from `master` while the collaborator keeps merging, and
+need a big-bang switch (only one Irina process can run). The problem is concentrated in one place:
+who decides what happens on a turn. Only that part is replaced, one decision at a time.
+
+### Design
+
+New module `bot/router.py`, called at the start of `_process_message` (after the pause check and
+the reply-to focus, before field capture and the chat model). Each turn has three steps:
+
+1. **Understand — one short classification call** (the #51 call, generalised; purpose `intent`).
+   Static system prompt (cached); per-turn data in the user message: the client's open orders
+   (label, topic, stage, amount due) and the last ~6 messages. Output through one tool:
+   - `intent`: `new_order` | `order_details` (data for an order being set up) | `price_answer`
+     (accepts / hesitates / refuses a quoted price) | `payment` | `correction` (remarks on a
+     delivered work) | `question` (about an existing order) | `other`;
+   - `target`: which open order it is about (label/id), `new`, or `unclear`;
+   - for `price_answer`: `accept` | `hesitate` | `refuse`.
+
+   The call runs on every client message (not only after the details stage, as #51 does now).
+2. **Decide — a table in code.** `(intent, target, stage of the target) → action`. Actions are the
+   existing functions, called by code: `_tool_start_new_order`, `_switch_to_order`,
+   `_tool_request_prepayment`, `_tool_offer_decline_discount`, `_tool_confirm_payment_sent`,
+   `_tool_request_correction`, `_tool_escalate_to_admin`, or «no action». The table is a plain
+   dict, readable in review; an unknown combination means «no action» (today's behaviour).
+3. **Reply — the chat model writes the message.** The result goes into the per-turn
+   «[Состояние заказа]» block as «Только что сделано: открыт новый заказ (курсовая); спроси тему»
+   (never into the static system prompt, which stays cached). The model has nothing left to
+   promise; the action has happened. A tool the router owns is dropped from the model's tool list
+   once its step is switched on, so the model cannot call it twice or narrate it instead.
+
+**Fallback.** If the call fails or returns nothing usable, the turn runs exactly as today (old
+prompt rules and guards). The guards are deleted only after the router has owned that decision on
+live traffic for a while.
+
+**Shadow mode first.** Each step gets a switch with three values: `off`, `shadow` (classify and log
+what the router *would* do, event `router_decision`, no action), `on`. A step runs in `shadow` on
+live traffic before `on`, and `scripts/usage_report.py` compares the router's decisions with what
+the model actually did. Payment steps stay in `shadow` until the owner signs off.
+
+### Table (first cut, for review)
+
+| Client wants | Target order's stage | Action |
+|---|---|---|
+| new_order | none in `collecting` | open a new order (`_tool_start_new_order`) |
+| new_order | one in `collecting`, still empty | no action (it already is the new order) |
+| new_order | one in `collecting` with data | **open question 1** |
+| new_order | `quoted` / `discount_offered` | open a new order; the quote stays open (**open question 5**) |
+| question / correction / payment / price_answer about another open order | any | switch focus (`_switch_to_order`) |
+| target `unclear`, several orders fit | any | no action; the model asks «по какой работе?» (today's stale-focus rule, now from the table) |
+| price_answer accept | `quoted` / `discount_offered` | request prepayment (money: step 3) |
+| price_answer hesitate / refuse | `quoted` | offer the decline discount (money: step 3) |
+| payment | `awaiting_prepayment` / `awaiting_final_payment` | record the claim (`_tool_confirm_payment_sent`) (money: step 3) |
+| payment | any other stage | no action; escalate if the client insists they paid |
+| correction | `completed` / `revision_*` | `_tool_request_correction` with the client's words (step 4) |
+| order_details | `collecting` | no action (field capture already writes them) |
+| order_details | `quoted` and later | no action; the model explains or escalates (today's rule) |
+| question / other | any | no action |
+
+### Steps (each a branch, offline tests, real-model check on the server copy, its own deploy)
+
+1. **New orders** — `new_order` rows of the table. Replaces the #51 gate (`_new_order_possible`)
+   and the regex `_NEW_WORK_REQUEST_RE`; fixes #52. Removes `start_new_order` from the model's
+   tools when `on`. No money involved.
+2. **Which order** — `target` and the switch-focus rows. Replaces `_reply_target_order` hints
+   (kept as an input), `_stale_focus_options`, `_remarks_target`; removes `switch_order` from the
+   model's tools when `on`. No money.
+3. **Money** — `price_answer` and `payment` rows. Replaces `payment_nudge`, `_PAYMENT_SENT_RE`,
+   and the model's `request_prepayment` / `offer_decline_discount` / `confirm_payment_sent` calls.
+   The #43/#44 guards stay as a last-resort safety net. **Needs the owner's sign-off (AGENTS.md
+   rule 6)**; `shadow` until then. Pairs well with sending payment messages from a code template.
+4. **Corrections** — `correction` rows; replaces the remarks nudge.
+5. **Clean-up** — once each step has been `on` without trouble: delete the replaced guards, regexes
+   and stage-instruction lines; merge the classification with the field-capture call if the cost
+   matters.
+
+### Tests
+
+- One table-driven test per row (stage × intent → action), so a missing cell is a failing test, not
+  a live chat.
+- The live chats from #43–#52 replayed as end-to-end tests.
+- A real-model scenario set (grown from the #51 check: 30 messages, 38 calls, $0.01) kept as
+  `scripts/router_check.py`, run in a temp copy on the server before every router deploy.
+
+### Cost and risk
+
+- One extra call on every client message: ≈ $0.0003 and ≈ 1.4 s (measured for #51).
+- A wrong label now acts in code. Mitigated by shadow mode, conservative rules («when unsure, not
+  new_order»), the switches, and keeping payment in `shadow` until signed off.
+- No schema change and no change to the static system prompt in steps 1–2.
+
+### Open questions for the owner
+
+1. A client asks for new work while another order is still `collecting` with some data («и ещё
+   реферат нужен»): open a second order straight away, or ask first?
+2. «А можно вместо эссе курсовую?» on a quoted order: change that order (today: the model
+   re-collects and re-quotes) or treat it as a new order and leave the quote?
+3. Is ≈ $0.0003 and ≈ 1.4 s extra on every client message acceptable?
+4. Step 3 (money): may the code request prepayment and record payment claims from the label, after a
+   shadow period?
+5. When a new order opens next to an unpaid quote, should the old quote stay open (with its
+   reminder) or be closed? Related: #50 (no button to close it).
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -2357,4 +2477,5 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #42 fixed 2026-12-15 (offline tests 485/485, not deployed): narration guard no longer overrides a reply after a successful tool call, and no longer asks to recalculate an existing price.
 #43–#50 found in the 2026-12-15 live test (Irina, production), which stopped at the prepayment. #43 and #44 fixed 2026-12-16 (offline tests 496/496, not deployed): requisites without an awaited payment and a false «оплата получена / передана исполнителю» are not sent (one retry, then safe reply and auto-escalation). The #43 log check is still worth doing. #48 and #49 fixed 2026-12-16 (offline tests 504/504, not deployed): leading «[label]» and tool talk («Вызываю …», tool names) are stripped from replies before sending. #47 fixed and #46 partly fixed 2026-12-16 (offline tests 513/513, not deployed): a clear request for new work opens the new order by code before the model, so early details are captured; whether a delivered order still counts as «open» during the guarantee has no fix yet (dropping it from the open set would break correction routing and payment naming; options A–C in #46). #45 open, design agreed 2026-12-16: read client files, ask the client on a mismatch with the methodics, no admin card. #50 open.
 #51 fixed 2026-12-16 (offline tests 526/526, not deployed): found in the 2026-12-16 live test; a short classification call opens the new order when the keyword pattern misses the request; payment labels are only logged. Real-model check on 30 messages (38 calls): all labels acceptable, $0.01 in total.
-#52 open: found in the 2026-12-16 evening live test (after the #51 deploy): with a quoted order open, the classification does not run and the model narrates «Завожу новый заказ» without opening it.
+#52 open: found in the 2026-12-16 evening live test (after the #51 deploy): with a quoted order open, the classification does not run and the model narrates «Завожу новый заказ» without opening it. To be fixed as step 1 of #53.
+#53 open (design for review, not built): a code-side router — one classification call per message, a stage × intent table in code calls the existing actions, the model only writes the reply; built step by step (new orders, which order, money with owner sign-off, corrections, clean-up), each with a shadow mode.
