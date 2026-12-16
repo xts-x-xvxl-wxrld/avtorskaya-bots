@@ -2348,7 +2348,7 @@ Not covered here (still open from the same test): the false «оформить �
 copied from the history; the file attached to the diploma before the client said it was separate
 work; messages an admin sends by hand from the persona account are not in the bot's history.
 
-## 52. With a quoted order open, «Завожу новый заказ» opens nothing — FIXED 2026-12-16 by #53 step 1 (offline tests, not deployed)
+## 52. With a quoted order open, «Завожу новый заказ» opens nothing — FIXED 2026-12-16 by #53 step 1; DEPLOYED 2026-12-17 ~02:11 MSK
 
 Live test 2026-12-16, 23:52–23:54 MSK, Irina, production on c10b367 (#43–#49 and #51 deployed),
 the chat from the 2026-12-15 test. Open orders: the philosophy essay (`completed`, delivered) and
@@ -2399,7 +2399,7 @@ which covers this cell of the table and its neighbours.
 order is already open and to ask whether the old quote is still needed. Replayed as
 `tests/test_router.py` (`Live52`).
 
-## 53. Code-side router: the code decides what happens to orders, the model only talks — OPEN (step 1 FIXED 2026-12-16, offline tests, not deployed)
+## 53. Code-side router: the code decides what happens to orders, the model only talks — OPEN (step 1 FIXED 2026-12-16; DEPLOYED 2026-12-17 ~02:11 MSK)
 
 **Problem.** The chat model drives the order process through tools, and what it may do at each
 stage is written as prose: the per-turn stage instruction in `_state_block` (e.g. `quoted` →
@@ -2545,7 +2545,12 @@ so that once real clients arrive the decisions can be reviewed.
    owner's yes before it is built (AGENTS.md rule 6). Until then the router only asks and passes
    the answer to the admins.
 
-### Step 1 — built 2026-12-16 (branch `router-step1-new-orders`, offline tests, not deployed)
+### Step 1 — built 2026-12-16 (branch `router-step1-new-orders`), deployed 2026-12-17 ~02:11 MSK
+
+Deployed as master 4ae60c9: tests 550/550 locally and in a server temp copy, backup
+`/root/predeploy-53s1-20261217-0210/`, `bots@irina` and `bots@control` restarted and started cleanly.
+`ROUTER_NEW_ORDERS` is not set in the server `.env`, so it is on.
+
 
 - `bot/router.py`: the `new_order` / `replace_work` rows as a pure function, `decide_new_order(intent,
   orders) → Decision` (`open`, `focus_empty`, `ask_replace`, `none`). No model and no DB inside.
