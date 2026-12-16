@@ -1993,6 +1993,13 @@ answer without a file → second text-only round → polite close. **Only step 1
 prepayment was never recorded (#43), so the order never reached the team and steps 2–6 were not
 exercised. Not checked against server logs; causes below come from the chat and the code.
 
+**Log check and time correction (added 2026-12-16).** The times in this write-up and in #43–#49
+(18:52, 23:06–23:22, …) are the tester's PC clock, which is 2 hours behind Moscow, not MSK. The
+server (`Europe/Moscow`) logged this chat on 2026-12-16 at 01:07–01:22 MSK (the earlier
+philosophy essay: 2026-12-15 20:50–20:59 MSK). The `bots@irina` log of that window, read on
+2026-12-16, confirms or corrects the causes guessed below: see the «Log check» notes in #43, #44
+and #46.
+
 Chat (23:06–23:22 MSK): client «Здравствуйте! (тестовый заказ) Нужно эссе по социологии, всё в
 файлах» + `Методичка_эссе.docx` + `Задание_преподавателя.docx` (topic, deadline 28 Dec, 6–7
 pages, originality ≥ 70% are all in the files) → Irina asks volume and originality → «Вижу, что
@@ -2014,7 +2021,7 @@ only).
 
 New issues from this test: #43–#50.
 
-## 43. Payment requisites went out but the order stayed «Названа цена»; payment claims never recorded — FIXED 2026-12-16 (offline tests, not deployed)
+## 43. Payment requisites went out but the order stayed «Названа цена»; payment claims never recorded — FIXED 2026-12-16; DEPLOYED 2026-12-16 ~23:25 MSK
 
 The most serious finding: a client who paid would wait for work that nobody was told about.
 
@@ -2050,7 +2057,14 @@ log check above still matters for the second.
 Tests: `tests/test_payment_guards.py` (4 of the 5 requisites tests fail without the fix; the
 fifth pins unchanged behaviour). Not verified on the real model.
 
-## 44. After a failed `confirm_payment_sent` the reply told the client «Работа уже передана исполнителю» — FIXED 2026-12-16 (offline tests, not deployed)
+**Log check (2026-12-16) — the likely cause is confirmed.** The turn that sent «Предоплата за эссе:
+600 ₽ / Переведите по реквизитам…» (01:15:26 MSK) is a single model call (`iter=0`,
+`plain_text_reply`) with no tool call at all: the model wrote the requisites itself, copying the
+earlier order's message. So it is the first case above (no `request_prepayment` call), not a call
+whose state was lost — exactly what the guard covers. The client's «Перевёл предоплату» (01:16)
+and «…600 уже перевёл» (01:19) turns were also plain text with no tool call.
+
+## 44. After a failed `confirm_payment_sent` the reply told the client «Работа уже передана исполнителю» — FIXED 2026-12-16; DEPLOYED 2026-12-16 ~23:25 MSK
 
 At 23:19 the reply was «Принято. Чек пришлите, пожалуйста, позже… Работа уже передана
 исполнителю» although nothing was recorded (#43) — this wording is not a code template, the
@@ -2074,6 +2088,14 @@ used to pin that the false «Работу передала исполнител�
 It now expects the safe reply and a paused chat.
 Tests: `tests/test_payment_guards.py` (the live-test turn replayed; fails without the fix), plus
 the updated test above. Full suite 496/496. Not verified on the real model.
+
+**Log check (2026-12-16) — the cause in the title is wrong.** `confirm_payment_sent` was not called
+and did not fail: the 01:19:20 MSK turn that sent «Принято. Чек пришлите… Работа уже передана
+исполнителю» is a single plain-text model call with no tool call, and the order was still `quoted`
+(no `payment_nudge` either, since that only fires at `awaiting_prepayment`). The false reply was
+model text copied from the earlier order (18:54 PC time = 20:54 MSK on 2026-12-15). The fix above
+still covers it: it fires when the client wrote that they paid (`_PAYMENT_SENT_RE` matches «…600
+уже перевёл»), not only after a failed tool call.
 
 ## 45. Irina never reads attached files and asks for what is in them — OPEN
 
@@ -2185,7 +2207,17 @@ feed more than the card:
 
 B looks like the cheapest real fix; it needs the owner's view before coding.
 
-## 47. Details given before the new order was opened were lost — FIXED 2026-12-16 (offline tests, not deployed)
+**Log check (2026-12-16) — where «этот заказ уже завершён» came from.** At 01:09:06 MSK the model
+called `update_order` with the new essay's details (7 pages, «70% по Антиплагиат.ВУЗ», methodics
+in the two files) while the delivered philosophy essay was still in focus. The tool refused («Менять
+данные заказа нельзя: заказ…»), and the next reply was «Вижу, что этот заказ уже завершён. Вы хотите
+оформить новый заказ на эссе по социологии?». At 01:11:35 the reply «Поняла, это новый заказ.
+Зафиксировала: эссе по социологии…» tripped the narration guard, and on the retry the model called
+`start_new_order`: the guard worked. **Gap in the fix above:** `_NEW_WORK_REQUEST_RE` misses common
+live phrasings («можно заказать работу», «еще» with «е», «один заказ», bare «Курсовая»); handled by
+the classification call in #51, and generally by #53.
+
+## 47. Details given before the new order was opened were lost — FIXED 2026-12-16; DEPLOYED 2026-12-16 ~23:25 MSK
 
 Volume and originality («6–7 страниц, не ниже 70%») were given at 23:08, before the new order
 existed (#46). After «новый заказ создан» Irina asked originality again; the client had to
@@ -2199,7 +2231,7 @@ straight into the new `collecting` order. Before, capture skipped them because t
 was the delivered one. Tests: `tests/test_auto_new_order.py` (the live messages replayed; they
 fail without the fix). Full suite 513/513. Not verified on the real model.
 
-## 48. The history label «[эссе по социологии]» leaks into messages to the client — FIXED 2026-12-16 (offline tests, not deployed)
+## 48. The history label «[эссе по социологии]» leaks into messages to the client — FIXED 2026-12-16; DEPLOYED 2026-12-16 ~23:25 MSK
 
 `_api_message` prefixes history messages with «[label]» for the model in multi-order chats
 (#36). The model imitates it: «[эссе по социологии] Принято», «[эссе по социологии] Предоплата за
@@ -2213,7 +2245,7 @@ had «[эссе по социологии]» while the history label was «[эс
 with a bracket. Brackets inside a sentence are kept. No prompt line was added; the system prompt
 stays unchanged. Tests: `tests/test_reply_leaks.py`. Not verified on the real model.
 
-## 49. Tool narration «Вызываю подтверждение оплаты» reached the client — FIXED 2026-12-16 (offline tests, not deployed)
+## 49. Tool narration «Вызываю подтверждение оплаты» reached the client — FIXED 2026-12-16; DEPLOYED 2026-12-16 ~23:25 MSK
 
 Reply at 23:22: «Хорошо, поняла. / Вызываю подтверждение оплаты». The narration guard
 (`_ACTION_NARRATION_RE`) does not catch «вызываю …». Internal wording must never reach the client
@@ -2234,7 +2266,35 @@ The «⏳ Ждём клиента» card has only «📖 Подробнее», �
 test or abandoned order cannot be closed from the staff bot, so it sits in the list (and gets the
 automatic `quoted` reminder). Minor; belongs with the #40 staff bot work.
 
-## 51. A request for new work is not recognised; Irina says «заведу новый заказ» and opens nothing — FIXED 2026-12-16 (offline tests, not deployed)
+## Live tests 2026-12-16 (Irina, production) — findings
+
+Two test sessions by the developers from their own Telegram accounts, plus a read of the server
+logs (`journalctl -u bots@irina / bots@control`, 48 h), the SQLite DB (read-only) and the persona
+chat in Telegram Desktop. All times MSK (the tester's PC is 2 h behind).
+
+- **13:48–13:55, chat with a diploma order in progress** (code ec04f53, i.e. before the evening
+  deploys). Request for a second work not recognised, «второй параллельно нельзя», «заведу новый
+  заказ» twice with no tool call, the .pptx tagged to the diploma → #51, #54, #55. A file and three
+  texts typed by hand from the persona account did not pause the chat → #56.
+- **23:25 and 23:46:** #43–#49 and then #51 deployed (see their entries).
+- **23:52–23:58, the chat from the 2026-12-15 test** (code c10b367), sociology essay still
+  `quoted`: «Завожу новый заказ» twice, word for word, no tool call, the chat stuck → #52; design
+  for the root cause → #53. Label stripping (#48) seen working live.
+- **Log checks of the 2026-12-15 test** answer the open questions in #43, #44 and #46 (notes
+  there), and correct its times (note under «Live test 2026-12-15»).
+- **Control bot, 2026-12-15 20:54:** the new-order card and the claim notice could not be sent to
+  one subscriber → #57.
+- **22:39:** a Telegram login code to the persona account was the developer logging Telegram Desktop
+  into it (not an intrusion).
+
+**Test data left in production** (to be cleaned by the owner; not bugs): in the diploma chat, the
+diploma order from 2026-11-18 still `in_progress` (31 000 ₽, 15 500 ₽ marked prepaid, claimed by
+the test account itself, deadline 2026-12-12 passed) with the .pptx tagged to it; in the other chat,
+the philosophy essay `completed` and the sociology essay `quoted` (1 200 ₽, unpaid, gets the quote
+reminder). The payment-proof image from the 2026-11-18 test (a QR code, flagged by the auto-check)
+is still on the diploma order.
+
+## 51. A request for new work is not recognised; Irina says «заведу новый заказ» and opens nothing — FIXED 2026-12-16; DEPLOYED 2026-12-16 ~23:46 MSK
 
 Live test 2026-12-16, 13:48–13:54 MSK, Irina, production on ec04f53 (before the #43–#49 deploy).
 The client's diploma was `in_progress`. Chat: «Здравствуйте / Можно заказать работу» → «У Вас уже
@@ -2480,6 +2540,77 @@ so that once real clients arrive the decisions can be reviewed.
    owner's yes before it is built (AGENTS.md rule 6). Until then the router only asks and passes
    the answer to the admins.
 
+## 54. The model repeats its own old replies, true or not — OPEN
+
+Seen across both live-test days. In the diploma chat «У Вас уже есть активный заказ в работе,
+поэтому оформить второй параллельно нельзя. Сейчас разберусь в этом вопросе и вернусь к Вам» went
+out on 2026-12-01 22:39 MSK and again on 2026-12-16 13:48, word for word (two weeks apart, the
+second copied from the first in the history). It is false since #36 (several orders at once), and
+its «разберусь и вернусь» triggered the auto-escalation both times. In the other chat «Поняла, Вы хотите оформить новый заказ на курсовую. Завожу новый заказ»
+went out twice in a row (#52). In #43 and #44 the requisites and «Работа уже передана исполнителю»
+were copied from the previous order's messages. #48 (the «[label]» prefix) is the same habit.
+
+**Why.** The chat history sent to the model holds the full text of earlier turns, including other
+orders and replies that were wrong. When the situation looks the same, the model reuses the old
+answer instead of reasoning from the current state block. A static system prompt does not outweigh
+a fresh example in the history.
+
+**Not covered by #53.** The router stops the copied text from *deciding* anything, but not from
+being *said*. Ideas (not designed yet): show a finished order to the model as one summary line
+instead of its full conversation; store messages the code sends (requisites, payment confirmations)
+in the history as short markers («[реквизиты на 600 ₽ отправлены]»), so there is nothing to copy;
+a guard against sending a reply identical to one of the last N replies.
+
+## 55. A client's file is attached to the order in focus before the client says which order it is for — OPEN
+
+2026-12-16 13:49 MSK, diploma chat: the client sent a presentation (.pptx); Irina
+asked «Это презентация для текущего диплома или отдельная работа?»; the client answered «Отдельная
+работа». `order_files` already had the file tagged to the diploma (13:49:54), and nothing moves it
+when the answer comes. A writer of the diploma could get an unrelated presentation; the new order
+(had it been opened) would not have it. `_tag_uploads` tags a turn's files to the order in focus at
+the end of that turn.
+
+**Fix idea:** hold files of a turn that asked «к какому заказу?» untagged (or tagged to «unclear»)
+and tag them when the client answers; or re-tag the files of the previous turn when a new order is
+opened right after them. Fits step 2 of #53 («which order»).
+
+## 56. A message typed by hand from the persona account does not pause the chat — OPEN (cause unconfirmed)
+
+By design (`bot/userbot.py` `_outgoing_handler` → `agent.handle_manual_admin_message`), when an
+admin writes to a client by hand from the persona account, the chat is paused and the admins get a
+card, so the bot does not talk over the admin. In the diploma chat this never happened, three times:
+- 2026-12-01 22:39 MSK: «Добрый вечер. Ирина!» typed by hand; the bot replied 57 s later;
+- 2026-12-16 13:49: `test_esse.txt` sent by hand; the bot kept answering (13:52, 13:54);
+- 2026-12-16 13:55: «Бля», «Пиздец», «Тупит» typed by hand.
+
+The DB shows `paused = 0` and no `escalation_source = "manual"` for that chat; the control-bot log
+has no card. None of these messages are in the bot's history either, so the model never knows an
+admin already answered or sent a file.
+
+**Likely cause (unconfirmed, needs a real Telethon session):** the bot tells its own sends apart
+from an admin's by a counter: `mark_bot_send()` adds 1 before each reply, `consume_bot_send()` in
+the outgoing handler takes 1 away. If Telethon does not deliver `NewMessage(outgoing=True)` for
+messages this same client sent (for a private chat the send returns `UpdateShortSentMessage`), the
+counter only grows, and every later admin message is taken for a bot send and ignored. Other
+possibilities: the outgoing updates from another device are not delivered to the bot's session at
+all. **Check first:** with a spare account, log the outgoing handler's calls and the counter while
+the bot replies and an admin types from a second device. AGENTS.md: not against the production
+accounts.
+
+**Why it matters:** an admin stepping into a real client's chat (the intended way to take over)
+gets talked over by the bot, and admins get no card.
+
+## 57. The control bot fails on every card to a subscriber who never started it — OPEN
+
+`bots@control` log, 2026-12-15 20:54:41 and 20:54:56 MSK: `Failed to broadcast order_id=… to
+subscriber=…` and `Failed to notify subscriber=… about claim`, both `PeerIdInvalidError` («bots
+cannot start conversations»). A subscriber that has never pressed Start in the control bot (or
+blocked it) is still in `subscribers`; every new-order card and claim notice to them fails, with a
+full traceback in the log each time. Others still get theirs (the loop continues). **Fix idea:** on
+`PeerIdInvalidError` / `UserIsBlockedError`, mark the subscriber as unreachable (log once, tell an
+admin «попросите … нажать Start»), and skip them until they write to the bot. Adding a column is a
+schema change (owner's yes); unsubscribing (`subscribed = 0`) needs none.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -2505,6 +2636,7 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #41 fixed 2026-12-15 (offline tests 481/481, not deployed): paid amount after the final payment and «🏠 Меню» on the payment-check alert.
 #42 fixed 2026-12-15 (offline tests 485/485, not deployed): narration guard no longer overrides a reply after a successful tool call, and no longer asks to recalculate an existing price.
 #43–#50 found in the 2026-12-15 live test (Irina, production), which stopped at the prepayment. #43 and #44 fixed 2026-12-16 (offline tests 496/496, not deployed): requisites without an awaited payment and a false «оплата получена / передана исполнителю» are not sent (one retry, then safe reply and auto-escalation). The #43 log check is still worth doing. #48 and #49 fixed 2026-12-16 (offline tests 504/504, not deployed): leading «[label]» and tool talk («Вызываю …», tool names) are stripped from replies before sending. #47 fixed and #46 partly fixed 2026-12-16 (offline tests 513/513, not deployed): a clear request for new work opens the new order by code before the model, so early details are captured; whether a delivered order still counts as «open» during the guarantee has no fix yet (dropping it from the open set would break correction routing and payment naming; options A–C in #46). #45 open, design agreed 2026-12-16: read client files, ask the client on a mismatch with the methodics, no admin card. #50 open.
-#51 fixed 2026-12-16 (offline tests 526/526, not deployed): found in the 2026-12-16 live test; a short classification call opens the new order when the keyword pattern misses the request; payment labels are only logged. Real-model check on 30 messages (38 calls): all labels acceptable, $0.01 in total.
+#43, #44, #46 (its partial fix), #47, #48 and #49 deployed 2026-12-16 ~23:25 MSK (master 3747b46, tests 513/513 locally and in a server copy; backup /root/predeploy-43-49-20261216-2323).
+#51 fixed 2026-12-16 (offline tests 526/526, not deployed): found in the 2026-12-16 live test; a short classification call opens the new order when the keyword pattern misses the request; payment labels are only logged. Real-model check on 30 messages (38 calls): all labels acceptable, $0.01 in total. Deployed 2026-12-16 ~23:46 MSK (master c10b367, tests 526/526; backup /root/predeploy-51-20261216-2344).
 #52 open: found in the 2026-12-16 evening live test (after the #51 deploy): with a quoted order open, the classification does not run and the model narrates «Завожу новый заказ» without opening it. To be fixed as step 1 of #53.
 #53 open (design for review, not built): a code-side router — one classification call per message, a stage × intent table in code calls the existing actions, the model only writes the reply; built step by step (new orders, which order, money with owner sign-off, corrections, clean-up), each proven on a real-model scenario set with a zero-wrong-action bar before release (no shadow period: no live traffic yet).
