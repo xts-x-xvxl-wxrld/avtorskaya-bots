@@ -1057,6 +1057,35 @@ _NO_REMARKS_RE = re.compile(
 )
 
 
+# Клиент явно просит новую работу («Нужно эссе по социологии, всё в файлах»), а все его заказы уже
+# дальше сбора данных и цены (оплачены, в работе, сданы). Модель в живом тесте 2026-12-15 в таком
+# случае не открыла новый заказ сразу, а переспрашивала («Вижу, что этот заказ уже завершён. Вы
+# хотите оформить новый заказ?»), и названные в первых сообщениях детали терялись: захват полей
+# работает только на заказе в стадии сбора (issues.md #46, #47). Поэтому новый заказ открывает код,
+# до модели. Узко: глагол просьбы рядом с видом работы или «новый заказ», и без слов про правки
+# (_REMARKS_RE) — «нужно исправить курсовую» сюда не попадает.
+_NEW_WORK_REQUEST_RE = re.compile(
+    r"\b(?:нужн[аоы]?|нужен|надо|требуется|закажу|заказать|напишите|сделайте|сделаете|помогите)\b"
+    r"[^.!?\n]{0,30}?"
+    r"\b(?:эссе|реферат\w*|курсов\w*|диплом\w*|вкр|контрольн\w*|доклад\w*|конспект\w*|тезис\w*|"
+    r"презентаци\w*|стать[яюи]|магистерск\w*|кандидатск\w*|диссертаци\w*|лабораторн\w*|"
+    r"отч[её]т\w*\s+по\s+практик\w*)"
+    r"|\bнов(?:ый|ую|ая|ое)\s+(?:заказ|работ)\w*"
+    r"|\bещё\s+(?:одн\w+\s+)?(?:работ|заказ)\w*",
+    re.IGNORECASE,
+)
+
+
+def _wants_new_order(user_text: str, session: dict, orders: list[dict]) -> bool:
+    """Открыть новый заказ кодом до модели: у клиента уже есть заказ, ни один не в сборе данных или
+    на стадии цены, а сообщение явно просит новую работу и не похоже на замечания."""
+    if not session.get("order_id") or session.get("paused"):
+        return False
+    if any(o.get("status") in _EDITABLE_STATUSES for o in orders):
+        return False
+    return bool(_NEW_WORK_REQUEST_RE.search(user_text)) and not _REMARKS_RE.search(user_text)
+
+
 def _work_stem(order: dict) -> str:
     """Начало названия вида работы для поиска в словах клиента: «курсо» ловит «курсовой»,
     «курсовую»; короткие («эссе», «вкр») — целиком."""
@@ -2700,6 +2729,20 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     if replied_order and replied_order != session.get("order_id"):
         if _switch_to_order(persona_key, chat_id, session, replied_order) is None:
             logger.info("focus_by_reply persona=%s chat=%s order=%s", persona_key, chat_id, replied_order)
+
+    # Явная просьба о новой работе, а все заказы клиента уже дальше сбора данных — новый заказ
+    # открываем кодом до модели, чтобы детали из этого же сообщения записались в него
+    # (issues.md #46, #47).
+    if _wants_new_order(user_text, session, _chat_orders(persona_key, chat_id, session)):
+        previous = session.get("order_id")
+        result = _tool_start_new_order(persona_key, chat_id, session)
+        if result.get("error"):
+            logger.warning("auto_new_order persona=%s chat=%s failed: %s", persona_key, chat_id, result["error"])
+        else:
+            logger.info("auto_new_order persona=%s chat=%s from=%s to=%s",
+                        persona_key, chat_id, previous, session.get("order_id"))
+            usage.record_event("auto_new_order", {"persona": persona_key, "chat_id": chat_id},
+                               previous=previous, snippet=user_text[:200])
 
     # Тишина клиента сбрасывается по всем его заказам: напоминание шлётся одно на чат.
     session["nudged_at"] = None

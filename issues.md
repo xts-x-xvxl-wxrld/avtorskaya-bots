@@ -2100,12 +2100,32 @@ The earlier philosophy essay (completed, final-payment check pending) is still i
 (e.g. once delivered and the final payment is claimed); start a new order straight away when the
 client's first message clearly asks for new work.
 
-## 47. Details given before the new order was opened were lost — OPEN
+**Partly done (2026-12-16, offline tests, not deployed): the second half.** Before the model runs,
+`_wants_new_order` checks the client's message. If the chat already has an order, none of the
+client's orders is still in `collecting` / `quoted` / `discount_offered`, and the message clearly
+asks for new work (`_NEW_WORK_REQUEST_RE`: «нужно / нужна / хочу заказать / напишите …» next to a
+work type, or «новый заказ», «ещё одну работу»; nothing that matches `_REMARKS_RE`), the code calls
+`_tool_start_new_order` itself (event `auto_new_order`). The model then sees the new order in focus,
+and a second `start_new_order` call from it is a harmless no-op. Tests: `tests/test_auto_new_order.py`.
+**Still open, owner's call:** a delivered order stays in `active_orders` for `guarantee_days` (so
+corrections can reach it, #36). That is why the card said «Открытых заказов у клиента: 2» and the
+history got `[эссе]` labels. Whether a delivered and fully paid order should stop counting as
+«open» for the model and the card (and how corrections would then find it) is a lifecycle decision.
+Not changed here.
+
+## 47. Details given before the new order was opened were lost — FIXED 2026-12-16 (offline tests, not deployed)
 
 Volume and originality («6–7 страниц, не ниже 70%») were given at 23:08, before the new order
 existed (#46). After «новый заказ создан» Irina asked originality again; the client had to
 repeat it. Volume did reach the order (6 pages). Fix together with #46: carry fields captured
 in the turn(s) before `start_new_order` into the new order.
+
+**Done (2026-12-16):** fixed at the source rather than by copying fields between orders. The new order
+is now opened by code on the client's first clear request (#46), before field capture runs. So
+the details in that message and in the next ones («6–7 страниц, не ниже 70%») are captured
+straight into the new `collecting` order. Before, capture skipped them because the order in focus
+was the delivered one. Tests: `tests/test_auto_new_order.py` (the live messages replayed; they
+fail without the fix). Full suite 513/513. Not verified on the real model.
 
 ## 48. The history label «[эссе по социологии]» leaks into messages to the client — FIXED 2026-12-16 (offline tests, not deployed)
 
@@ -2166,4 +2186,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #40 open (design agreed 2026-12-15): staff bot redesign — card pager, everything a button; build plan in six steps, design in `docs/staff-bot-redesign.md`. Step 1 (cards and pager) fixed 2026-12-15 (offline tests 324/324, not deployed). Step 2 (home screens, «Ждут решения» queue, in-place card updates, «✖ Отмена») fixed 2026-12-15 (offline tests 340/340, not deployed); payments in the queue need a schema change (owner's yes). Step 3 («🗂 Заказы» filters incl. «⚠️ Проблемные» and «💸 Выплаты исполнителям»; Передать / В свободные / Пауза / Исполнителю оплачено as buttons) fixed 2026-12-15 (offline tests 356/356, not deployed). Step 4 («👥 Команда» with add / remove / orders, «⚙️ Настройки» alerts toggle, typed duplicates dropped, `/help`) fixed 2026-12-15 (offline tests 379/379, not deployed).
 #41 fixed 2026-12-15 (offline tests 481/481, not deployed): paid amount after the final payment and «🏠 Меню» on the payment-check alert.
 #42 fixed 2026-12-15 (offline tests 485/485, not deployed): narration guard no longer overrides a reply after a successful tool call, and no longer asks to recalculate an existing price.
-#43–#50 found in the 2026-12-15 live test (Irina, production), which stopped at the prepayment. #43 and #44 fixed 2026-12-16 (offline tests 496/496, not deployed): requisites without an awaited payment and a false «оплата получена / передана исполнителю» are not sent (one retry, then safe reply and auto-escalation). The #43 log check is still worth doing. #48 and #49 fixed 2026-12-16 (offline tests 504/504, not deployed): leading «[label]» and tool talk («Вызываю …», tool names) are stripped from replies before sending. #45, #46, #47, #50 open.
+#43–#50 found in the 2026-12-15 live test (Irina, production), which stopped at the prepayment. #43 and #44 fixed 2026-12-16 (offline tests 496/496, not deployed): requisites without an awaited payment and a false «оплата получена / передана исполнителю» are not sent (one retry, then safe reply and auto-escalation). The #43 log check is still worth doing. #48 and #49 fixed 2026-12-16 (offline tests 504/504, not deployed): leading «[label]» and tool talk («Вызываю …», tool names) are stripped from replies before sending. #47 fixed and #46 partly fixed 2026-12-16 (offline tests 513/513, not deployed): a clear request for new work opens the new order by code before the model, so early details are captured; whether a delivered order still counts as «open» during the guarantee is the owner's call. #45, #50 open.
