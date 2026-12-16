@@ -55,6 +55,13 @@ class IntentHarness(MultiHarness):
     def setUp(self):
         super().setUp()
         agent.MESSAGE_INTENT = True          # GuardHarness выключает, tearDown вернёт прежнее значение
+        # Здесь — путь #51 (он же откат маршрутизатора: ROUTER_NEW_ORDERS=off); маршрутизатор — test_router.py
+        self._router = agent.ROUTER_NEW_ORDERS
+        agent.ROUTER_NEW_ORDERS = False
+
+    def tearDown(self):
+        agent.ROUTER_NEW_ORDERS = self._router
+        super().tearDown()
 
     def diploma(self, history=None):
         self.order("D", DIPLOMA, "in_progress", focus="D", price=31000, prepaid_amount=15500, claimed_by=11,

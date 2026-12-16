@@ -2348,7 +2348,7 @@ Not covered here (still open from the same test): the false «оформить �
 copied from the history; the file attached to the diploma before the client said it was separate
 work; messages an admin sends by hand from the persona account are not in the bot's history.
 
-## 52. With a quoted order open, «Завожу новый заказ» opens nothing — OPEN
+## 52. With a quoted order open, «Завожу новый заказ» opens nothing — FIXED 2026-12-16 by #53 step 1 (offline tests, not deployed)
 
 Live test 2026-12-16, 23:52–23:54 MSK, Irina, production on c10b367 (#43–#49 and #51 deployed),
 the chat from the 2026-12-15 test. Open orders: the philosophy essay (`completed`, delivered) and
@@ -2394,7 +2394,12 @@ the label (#48 stripping).
 **Decision 2026-12-16 (owner):** not patched on its own. Fixed as step 1 of the router (#53),
 which covers this cell of the table and its neighbours.
 
-## 53. Code-side router: the code decides what happens to orders, the model only talks — OPEN (design, not built)
+**Fixed (2026-12-16, #53 step 1).** The classification now runs next to a quoted order too, and on
+`new_order` the code opens the order before the model replies. The state block tells the model the
+order is already open and to ask whether the old quote is still needed. Replayed as
+`tests/test_router.py` (`Live52`).
+
+## 53. Code-side router: the code decides what happens to orders, the model only talks — OPEN (step 1 FIXED 2026-12-16, offline tests, not deployed)
 
 **Problem.** The chat model drives the order process through tools, and what it may do at each
 stage is written as prose: the per-turn stage instruction in `_state_block` (e.g. `quoted` →
@@ -2539,6 +2544,43 @@ so that once real clients arrive the decisions can be reviewed.
    action (a new status value or archiving the order) touches the data model, so it needs the
    owner's yes before it is built (AGENTS.md rule 6). Until then the router only asks and passes
    the answer to the admins.
+
+### Step 1 — built 2026-12-16 (branch `router-step1-new-orders`, offline tests, not deployed)
+
+- `bot/router.py`: the `new_order` / `replace_work` rows as a pure function, `decide_new_order(intent,
+  orders) → Decision` (`open`, `focus_empty`, `ask_replace`, `none`). No model and no DB inside.
+- `agent._process_message`: when `ROUTER_NEW_ORDERS` (default on, needs `MESSAGE_INTENT`) is on and
+  there is something to decide (`_router_should_classify`), the #51 classification runs first.
+  A label means the router decided the turn: `open` calls `_tool_start_new_order` before field
+  capture, so details in the same message land in the new order; `focus_empty` switches to an
+  already open empty order; `ask_replace` changes nothing. The result goes into the state block as
+  «Только что (решение системы, уже выполнено): …» (`_router_note`). The static prompt is unchanged.
+  Every decision is logged (`router_decision` event and log line).
+- Classification is skipped when: the client has no order yet, the order in focus is an empty
+  `collecting` one (nothing to decide), the message is a payment claim (`_PAYMENT_SENT_RE`), or it
+  has remark words (`_REMARKS_RE`) while the client has a delivered work. Unlike #51, remark words
+  no longer block it while collecting, because «добавьте…» there is a detail, not a remark.
+- Classifier: new label `replace_work`. `existing_order` now explicitly covers details of an order
+  being collected («Курсовая», «к пятнице»), so details are not taken for a new order.
+- **Deviation from the design:** `start_new_order` stays in the model's tool list. The tools are the
+  start of the cached prompt prefix, and a per-turn tool list would break the cache. Instead, on a
+  turn the router decided, the model's own `start_new_order` call is not run. If the router opened an
+  order, the model gets «уже открыт системой». Otherwise it gets an error telling it not to promise a
+  new order and to ask the client.
+- **Fallback:** if the classification fails or returns no known label, the turn runs as before
+  (regex `_NEW_WORK_REQUEST_RE`, the model's own `start_new_order`). `ROUTER_NEW_ORDERS=off` returns
+  exactly the #51 behaviour; the #51 tests run on that path.
+- Not covered by step 1: answering «старый расчёт не нужен» still goes through the model (no «client
+  cancelled the quote» action yet, owner's question 5); `_NEW_WORK_REQUEST_RE` and the #51 gate stay
+  as the fallback until step 5.
+- Cost: the classification now also runs on most turns while collecting and quoting. That is
+  ≈ $0.0003 and ≈ 1.4 s per client message (owner's question 3 is still open).
+- Tests: `tests/test_router.py`, 24 tests: one per table row, the #52 chat replayed, the model's own
+  `start_new_order` blocked and deduplicated, collecting cases, when the call is skipped, fallback.
+  Full suite 550/550.
+- Real-model check: `scripts/router_check.py` (31 scenarios × 3 runs, pass bar: no FALSE_OPEN, no
+  MISSED_OPEN). **Not run yet**: it costs ≈ $0.03 and needs the owner's go-ahead. It runs in a
+  temp copy on the server.
 
 ## 54. The model repeats its own old replies, true or not — OPEN
 
