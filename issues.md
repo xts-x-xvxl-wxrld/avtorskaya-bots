@@ -2234,6 +2234,48 @@ The «⏳ Ждём клиента» card has only «📖 Подробнее», �
 test or abandoned order cannot be closed from the staff bot, so it sits in the list (and gets the
 automatic `quoted` reminder). Minor; belongs with the #40 staff bot work.
 
+## 51. A request for new work is not recognised; Irina says «заведу новый заказ» and opens nothing — FIXED 2026-12-16 (offline tests, not deployed)
+
+Live test 2026-12-16, 13:48–13:54 MSK, Irina, production on ec04f53 (before the #43–#49 deploy).
+The client's diploma was `in_progress`. Chat: «Здравствуйте / Можно заказать работу» → «У Вас уже
+есть активный заказ в работе, поэтому оформить второй параллельно нельзя. Сейчас разберусь…»
+(false since #36, and word for word the 2026-12-01 reply in the same chat; auto-escalation fired)
+→ a .pptx → «Это презентация для текущего диплома или отдельная работа?» → «Отдельная работа» →
+«Хорошо, заведу новый заказ. По какой работе вопрос…?» → «Курсовая» → «Хорошо, заведу новый заказ
+для курсовой. Какая тема?» → «Привет» → «Вы пишете по поводу текущего диплома или новой
+курсовой?». The server log shows no tool call in any of these turns: no order was opened, the
+.pptx was tagged to the diploma.
+
+**Why the #46 fix would not have helped either.** `_NEW_WORK_REQUEST_RE` needs a verb next to a
+work type, or «новый заказ», or «ещё (одн…) работ/заказ». It misses «можно заказать работу»
+(«работу» is not a work type), «еще» written with «е», «один заказ» («одн\w+» does not match
+«один») and bare answers such as «Отдельная работа» / «Курсовая». Any keyword pattern stays one
+phrasing behind live clients. The narration guard did not fire on «заведу» (future tense).
+
+**Done (2026-12-16):** a short classification call before the reply (`_classify_intent`, usage
+purpose `intent`). It runs only when the code could open a new order itself
+(`_new_order_possible`: the chat has an order, is not paused, and no order is `collecting` /
+`quoted` / `discount_offered`), the regex did not decide, and the message is neither remarks
+(`_REMARKS_RE`) nor a payment claim (`_PAYMENT_SENT_RE`). The model sees the client's open orders
+and the last 6 messages and calls `classify_message` with one label: `new_order`,
+`existing_order`, `payment` or `other`. On `new_order` the code calls `_tool_start_new_order`, the
+same path as the regex (event `auto_new_order`, now with `by=regex|intent`); the field capture
+then writes «Курсовая» into the new order in the same turn. `payment` is only logged (event
+`message_intent`) to measure it on live traffic before code acts on it, which touches money
+(AGENTS.md rule 6). The system prompt of the call is static (cached); per-turn data is in the user
+message. Any failure (API error, no tool call, unknown label, malformed response) leaves the turn
+as before. Switch: `MESSAGE_INTENT=off` in `.env`. Cost: about $0.0007 per such turn (similar to
+the `extract` call), only after an order has left the details stage.
+Tests: `tests/test_message_intent.py` (the live messages replayed; 16 of the checks fail without
+the change). The shared test harnesses switch the call off, like `FIELD_EXTRACTION`. Full suite
+526/526. **Not verified on the real model:** how often it says `new_order` wrongly (a spurious
+empty order in `collecting`) or misses one can only be seen in the `message_intent` /
+`auto_new_order` events on live traffic.
+
+Not covered here (still open from the same test): the false «оформить второй параллельно нельзя»
+copied from the history; the file attached to the diploma before the client said it was separate
+work; messages an admin sends by hand from the persona account are not in the bot's history.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -2259,3 +2301,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #41 fixed 2026-12-15 (offline tests 481/481, not deployed): paid amount after the final payment and «🏠 Меню» on the payment-check alert.
 #42 fixed 2026-12-15 (offline tests 485/485, not deployed): narration guard no longer overrides a reply after a successful tool call, and no longer asks to recalculate an existing price.
 #43–#50 found in the 2026-12-15 live test (Irina, production), which stopped at the prepayment. #43 and #44 fixed 2026-12-16 (offline tests 496/496, not deployed): requisites without an awaited payment and a false «оплата получена / передана исполнителю» are not sent (one retry, then safe reply and auto-escalation). The #43 log check is still worth doing. #48 and #49 fixed 2026-12-16 (offline tests 504/504, not deployed): leading «[label]» and tool talk («Вызываю …», tool names) are stripped from replies before sending. #47 fixed and #46 partly fixed 2026-12-16 (offline tests 513/513, not deployed): a clear request for new work opens the new order by code before the model, so early details are captured; whether a delivered order still counts as «open» during the guarantee has no fix yet (dropping it from the open set would break correction routing and payment naming; options A–C in #46). #45 open, design agreed 2026-12-16: read client files, ask the client on a mismatch with the methodics, no admin card. #50 open.
+#51 fixed 2026-12-16 (offline tests 526/526, not deployed): found in the 2026-12-16 live test; a short classification call opens the new order when the keyword pattern misses the request; payment labels are only logged.

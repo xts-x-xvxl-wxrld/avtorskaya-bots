@@ -253,6 +253,8 @@ class GuardHarness(unittest.IsolatedAsyncioTestCase):
         agent.sync_order_to_sheet = lambda *a, **k: None   # не ходим в Google Таблицу
         self._extraction = agent.FIELD_EXTRACTION
         agent.FIELD_EXTRACTION = False     # здесь скриптуются только вызовы в ответ клиенту; захват полей — tests/test_field_capture.py
+        self._intent = agent.MESSAGE_INTENT
+        agent.MESSAGE_INTENT = False       # разбор сообщения (issues.md #51) — tests/test_message_intent.py
         self.calls = []        # что получила «модель»: (tool_choice, число сообщений, последний user-текст)
         self.script = []
 
@@ -270,6 +272,7 @@ class GuardHarness(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         db.DB_PATH, ai_client.chat, agent.sync_order_to_sheet, usage.USAGE_LOG_PATH = self._orig
         agent.FIELD_EXTRACTION = self._extraction
+        agent.MESSAGE_INTENT = self._intent
         self._tmp.cleanup()
 
     def events(self):

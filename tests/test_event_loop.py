@@ -58,10 +58,13 @@ class EventLoopStaysFree(unittest.IsolatedAsyncioTestCase):
         agent.sync_order_to_sheet = lambda *a, **k: None
         self._extraction = agent.FIELD_EXTRACTION
         agent.FIELD_EXTRACTION = False      # тесты скриптуют ровно те вызовы модели, что идут в ответ клиенту
+        self._intent = agent.MESSAGE_INTENT
+        agent.MESSAGE_INTENT = False
 
     def tearDown(self):
         (ai_client.chat, agent._RATE_LIMIT_BACKOFF_SECONDS, agent._run_tool, db.DB_PATH, agent.sync_order_to_sheet) = self._orig
         agent.FIELD_EXTRACTION = self._extraction
+        agent.MESSAGE_INTENT = self._intent
         self._tmp.cleanup()
 
     async def test_slow_model_call_does_not_block_the_loop(self):
