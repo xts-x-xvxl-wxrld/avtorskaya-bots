@@ -2288,6 +2288,38 @@ Not covered here (still open from the same test): the false «оформить �
 copied from the history; the file attached to the diploma before the client said it was separate
 work; messages an admin sends by hand from the persona account are not in the bot's history.
 
+## 52. With a quoted order open, «Завожу новый заказ» opens nothing — OPEN
+
+Live test 2026-12-16, 23:52–23:54 MSK, Irina, production on c10b367 (#43–#49 and #51 deployed),
+the chat from the 2026-12-15 test. Open orders: the philosophy essay (`completed`, delivered) and
+the sociology essay (`quoted`, 1200 ₽, unpaid since 2026-12-16 01:14). Chat: «Здравствуйте, можно
+заказать работу?» → «Здравствуйте! Да, конечно. Вы хотите оформить новый заказ или речь про эссе
+по социологии, которое мы уже обсудили» (reasonable) → «Курсовая» → «Поняла, Вы хотите оформить
+новый заказ на курсовую. Завожу новый заказ». The server log shows no tool call on either turn: no
+new order exists, and the bot waits for the client.
+
+**Why.** The #51 classification (and the #46 regex) run only when `_new_order_possible` holds,
+and it is false while any order of the client is `collecting` / `quoted` / `discount_offered` (a
+message there may be a change to that order, so the model decides). Here the model said it was
+opening the order and did not call `start_new_order`. The narration guard (`_ACTION_NARRATION_RE`)
+does not match «завожу» (nor «заведу», seen in #51).
+
+**Risk.** The client's next details (topic, deadline) can land in the quoted sociology essay:
+`update_order` still accepts changes at `quoted`, and field capture runs only on `collecting`.
+An abandoned quote is common, so this is not a test-only case.
+
+**What did work live:** the raw reply began with «[эссе по социологии]»; the client got it without
+the label (#48 stripping).
+
+**Fix idea (not built):**
+- run the #51 classification also when the client's other open orders are only `quoted` /
+  `discount_offered` (keep it off while one is `collecting`, where the model owns
+  `start_new_order`); `existing_order` then keeps today's behaviour;
+- add «завожу / заведу / открываю / оформляю (новый заказ)» to `_ACTION_NARRATION_RE`, so the
+  model is retried with the tool forced when it narrates instead of acting;
+- tests replaying this chat; a real-model check with quoted-order context («А можно вместо эссе
+  курсовую?» must stay `existing_order`).
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -2314,3 +2346,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #42 fixed 2026-12-15 (offline tests 485/485, not deployed): narration guard no longer overrides a reply after a successful tool call, and no longer asks to recalculate an existing price.
 #43–#50 found in the 2026-12-15 live test (Irina, production), which stopped at the prepayment. #43 and #44 fixed 2026-12-16 (offline tests 496/496, not deployed): requisites without an awaited payment and a false «оплата получена / передана исполнителю» are not sent (one retry, then safe reply and auto-escalation). The #43 log check is still worth doing. #48 and #49 fixed 2026-12-16 (offline tests 504/504, not deployed): leading «[label]» and tool talk («Вызываю …», tool names) are stripped from replies before sending. #47 fixed and #46 partly fixed 2026-12-16 (offline tests 513/513, not deployed): a clear request for new work opens the new order by code before the model, so early details are captured; whether a delivered order still counts as «open» during the guarantee has no fix yet (dropping it from the open set would break correction routing and payment naming; options A–C in #46). #45 open, design agreed 2026-12-16: read client files, ask the client on a mismatch with the methodics, no admin card. #50 open.
 #51 fixed 2026-12-16 (offline tests 526/526, not deployed): found in the 2026-12-16 live test; a short classification call opens the new order when the keyword pattern misses the request; payment labels are only logged. Real-model check on 30 messages (38 calls): all labels acceptable, $0.01 in total.
+#52 open: found in the 2026-12-16 evening live test (after the #51 deploy): with a quoted order open, the classification does not run and the model narrates «Завожу новый заказ» without opening it.
