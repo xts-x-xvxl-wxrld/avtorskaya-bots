@@ -2107,19 +2107,34 @@ existed (#46). After «новый заказ создан» Irina asked original
 repeat it. Volume did reach the order (6 pages). Fix together with #46: carry fields captured
 in the turn(s) before `start_new_order` into the new order.
 
-## 48. The history label «[эссе по социологии]» leaks into messages to the client — OPEN
+## 48. The history label «[эссе по социологии]» leaks into messages to the client — FIXED 2026-12-16 (offline tests, not deployed)
 
 `_api_message` prefixes history messages with «[label]» for the model in multi-order chats
 (#36). The model imitates it: «[эссе по социологии] Принято», «[эссе по социологии] Предоплата за
 эссе: 600 ₽». A client sees an odd bracketed tag. **Fix idea:** strip a leading «[…]» that
 matches a current order label from the reply before sending; add a prompt line.
 
-## 49. Tool narration «Вызываю подтверждение оплаты» reached the client — OPEN
+**Done (2026-12-16):** `_strip_order_labels` runs on every reply right before it is sent (and so
+before it is stored in the history). It removes a short «[…]» (up to 60 characters) at the start
+of the reply or of any line. It is deliberately not limited to the current labels: the live reply
+had «[эссе по социологии]» while the history label was «[эссе]», and a persona never starts a line
+with a bracket. Brackets inside a sentence are kept. No prompt line was added; the system prompt
+stays unchanged. Tests: `tests/test_reply_leaks.py`. Not verified on the real model.
+
+## 49. Tool narration «Вызываю подтверждение оплаты» reached the client — FIXED 2026-12-16 (offline tests, not deployed)
 
 Reply at 23:22: «Хорошо, поняла. / Вызываю подтверждение оплаты». The narration guard
 (`_ACTION_NARRATION_RE`) does not catch «вызываю …». Internal wording must never reach the client
 (`config/tone_guide.md`). **Fix idea:** add patterns such as «вызываю / вызову / подтверждение
 оплаты», or a separate filter for tool-language words; test with this reply.
+
+**Done (2026-12-16):** two layers. (1) `_ACTION_NARRATION_RE` now also matches «вызываю / вызываем /
+вызову / вызовем», so on the first such reply the model is retried with the tool forced (it should
+really call the tool). (2) `_strip_tool_talk` runs on every reply right before it is sent: any
+sentence with «вызываю / вызову …» or a raw tool name from `TOOLS` (`confirm_payment_sent`, …) is
+dropped; the rest of the reply is kept («Хорошо, поняла.»). If nothing is left, the client gets
+«Секунду, уточню детали и вернусь с ответом.» Tests: `tests/test_reply_leaks.py` (the live reply
+replayed). Full suite 504/504. Not verified on the real model.
 
 ## 50. An admin cannot close or cancel an order that waits for the client — OPEN
 
@@ -2151,4 +2166,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #40 open (design agreed 2026-12-15): staff bot redesign — card pager, everything a button; build plan in six steps, design in `docs/staff-bot-redesign.md`. Step 1 (cards and pager) fixed 2026-12-15 (offline tests 324/324, not deployed). Step 2 (home screens, «Ждут решения» queue, in-place card updates, «✖ Отмена») fixed 2026-12-15 (offline tests 340/340, not deployed); payments in the queue need a schema change (owner's yes). Step 3 («🗂 Заказы» filters incl. «⚠️ Проблемные» and «💸 Выплаты исполнителям»; Передать / В свободные / Пауза / Исполнителю оплачено as buttons) fixed 2026-12-15 (offline tests 356/356, not deployed). Step 4 («👥 Команда» with add / remove / orders, «⚙️ Настройки» alerts toggle, typed duplicates dropped, `/help`) fixed 2026-12-15 (offline tests 379/379, not deployed).
 #41 fixed 2026-12-15 (offline tests 481/481, not deployed): paid amount after the final payment and «🏠 Меню» on the payment-check alert.
 #42 fixed 2026-12-15 (offline tests 485/485, not deployed): narration guard no longer overrides a reply after a successful tool call, and no longer asks to recalculate an existing price.
-#43–#50 found in the 2026-12-15 live test (Irina, production), which stopped at the prepayment. #43 and #44 fixed 2026-12-16 (offline tests 496/496, not deployed): requisites without an awaited payment and a false «оплата получена / передана исполнителю» are not sent (one retry, then safe reply and auto-escalation). The #43 log check is still worth doing. #45–#50 open.
+#43–#50 found in the 2026-12-15 live test (Irina, production), which stopped at the prepayment. #43 and #44 fixed 2026-12-16 (offline tests 496/496, not deployed): requisites without an awaited payment and a false «оплата получена / передана исполнителю» are not sent (one retry, then safe reply and auto-escalation). The #43 log check is still worth doing. #48 and #49 fixed 2026-12-16 (offline tests 504/504, not deployed): leading «[label]» and tool talk («Вызываю …», tool names) are stripped from replies before sending. #45, #46, #47, #50 open.

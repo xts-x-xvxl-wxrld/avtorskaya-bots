@@ -58,7 +58,8 @@ MAX_TOOL_ITERATIONS = 7
 _ACTION_NARRATION_RE = re.compile(
     r"посчита|сосчита|вычисл|считаю|"    # calculate_price: "сейчас посчитаю"
     r"запиш|зафиксир|сохран|учл|отмет|"  # update_order: "записала", "учла"
-    r"оформля|оформлю",                  # save_order: "сейчас оформлю заказ"
+    r"оформля|оформлю|"                  # save_order: "сейчас оформлю заказ"
+    r"\bвызыва(?:ю|ем)\b|\bвызов(?:у|ем)\b",  # любой инструмент: «Вызываю подтверждение оплаты» (issues.md #49)
     re.IGNORECASE,
 )
 
@@ -789,6 +790,53 @@ def _human_date(iso: str) -> str | None:
         return None
     text = f"{t.tm_mday} {_RU_MONTHS[t.tm_mon]}"
     return text if t.tm_year == time.localtime().tm_year else f"{text} {t.tm_year} года"
+
+
+# Пометка работы «[курсовая] …» есть в истории для модели при нескольких заказах (_api_message,
+# issues.md #36), и модель копирует её в ответ клиенту: «[эссе по социологии] Принято»
+# (issues.md #48). Персона никогда не начинает строку с «[…]», поэтому короткую скобку в начале
+# строки убираем всегда, а не только совпадающую с текущей пометкой: в живом тесте в ответе была
+# «[эссе по социологии]», а в истории — «[эссе]».
+_LEADING_LABEL_RE = re.compile(r"^[ \t]*\[[^\]\n]{1,60}\][ \t]*", re.MULTILINE)
+
+
+def _strip_order_labels(text: str) -> str:
+    return _LEADING_LABEL_RE.sub("", text)
+
+
+# Внутренняя речь про инструменты в ответе клиенту: «Вызываю подтверждение оплаты», «вызову
+# calculate_price» (issues.md #49). Такое предложение клиенту не нужно ни при каком раскладе —
+# убираем его целиком. Имена инструментов — из TOOLS (snake_case латиницей).
+_TOOL_NAMES_RE = None
+
+
+def _tool_talk_re() -> re.Pattern:
+    global _TOOL_NAMES_RE
+    if _TOOL_NAMES_RE is None:
+        names = sorted((t["function"]["name"] for t in TOOLS), key=len, reverse=True)
+        _TOOL_NAMES_RE = re.compile(
+            r"\b(?:вызываю|вызываем|вызову|вызовем)\b|\b(?:" + "|".join(map(re.escape, names)) + r")\b",
+            re.IGNORECASE,
+        )
+    return _TOOL_NAMES_RE
+
+
+def _strip_tool_talk(text: str) -> str:
+    """Убирает из ответа предложения с речью про инструменты. Остальной текст и переносы строк
+    сохраняются; пустые после этого строки выпадают."""
+    pattern = _tool_talk_re()
+    out_lines = []
+    for line in text.split("\n"):
+        parts = re.split(r"(?<=[.!?…])(\s+)", line)   # предложения и пробелы между ними
+        sentences = parts[0::2]
+        spaces = parts[1::2] + [""]
+        if not any(pattern.search(s) for s in sentences):
+            out_lines.append(line)
+            continue
+        kept = "".join(s + sp for s, sp in zip(sentences, spaces) if not pattern.search(s)).strip()
+        if kept:
+            out_lines.append(kept)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out_lines)).strip()
 
 
 def _humanize_iso_dates(text: str) -> str:
@@ -3199,6 +3247,9 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     reply_msg = None
     if reply_text:
         reply_text = _humanize_iso_dates(reply_text)     # «2026-12-12» → «12 декабря» (issues.md #35)
+        reply_text = _strip_order_labels(reply_text)     # «[эссе] Принято» → «Принято» (issues.md #48)
+        # «Вызываю подтверждение оплаты» клиенту не уходит (issues.md #49)
+        reply_text = _strip_tool_talk(reply_text) or "Секунду, уточню детали и вернусь с ответом."
         mark_bot_send(persona_key, chat_id)
         sent = await event.respond(reply_text)
         reply_msg = {"role": "assistant", "content": reply_text}
