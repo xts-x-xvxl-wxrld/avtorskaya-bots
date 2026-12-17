@@ -9,12 +9,13 @@ import shutil
 import time
 import uuid
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 
 from openai import RateLimitError
 from telethon.events import NewMessage
 
-from . import ai_client, db, reader, router, sheets, usage
+from . import ai_client, collect, db, phrases, reader, router, sheets, usage
 from .pricing import calculate_price, load_pricing
 
 logger = logging.getLogger(__name__)
@@ -1467,9 +1468,9 @@ def _static_system_prompt() -> str:
 
 def _api_message(m: dict, labels: dict | None = None) -> dict:
     """Сообщение истории в том виде, в каком оно уходит модели: без служебных ключей (order —
-    к какому заказу отнесено, tg_id — id сообщения в Telegram) и, если у клиента несколько
+    к какому заказу отнесено, tg_id — id сообщения в Telegram, asked — какое поле спросил код, #60) и, если у клиента несколько
     открытых заказов, с пометкой работы впереди («[курсовая] …», issues.md #36)."""
-    out = {k: v for k, v in m.items() if k not in ("order", "tg_id")}
+    out = {k: v for k, v in m.items() if k not in ("order", "tg_id", "asked")}
     label = (labels or {}).get(m.get("order"))
     if label and m.get("role") in ("user", "assistant") and isinstance(out.get("content"), str):
         out["content"] = f"[{label}] {out['content']}"
@@ -2890,6 +2891,239 @@ def _router_note(decision: "router.Decision", labels: dict[str, str]) -> str:
     return ""
 
 
+# ---- Сбор данных: читает модель, решает код, обычные вопросы пишет код (issues.md #60, шаг 3) ---------
+# Живые тесты 2026-12-17 (#58, #59): модель, которая и решала, и писала клиенту, копировала свои прежние
+# «Завожу новый заказ» и путала заказы, сколько правил ни добавляй в промпт. Теперь на сборе данных:
+# разбор сообщения (_read_message) → решение кодом (bot/collect.py) → ответ из готовых фраз
+# (bot/phrases.py). Модель пишет только ответ на вопрос клиента или короткую реакцию не по делу
+# (_write_reply) и видит для этого лишь последние реплики; вопрос о следующем поле дописывает код.
+# Цену, оплату и всё после цены ведёт прежний цикл: код передаёт ему ход, уже записав поля и открыв
+# заказ. Разбор не удался — ход целиком по-старому.
+# Выключатель: COLLECT_HANDLER=on в .env + перезапуск. По умолчанию выключено — поведение прежнее.
+COLLECT_HANDLER = os.environ.get("COLLECT_HANDLER", "off").strip().lower() in ("on", "1", "true", "yes")
+WRITER_CONTEXT_MESSAGES = 3   # сколько последних реплик видит модель, когда пишет ответ на вопрос
+
+# Ответ модели о внутренних шагах — клиенту не уходит (правило владельца, #59)
+_INTERNAL_STEP_RE = re.compile(
+    r"завож|заведу|завед[её]н|открыва\w*\s+(?:новый\s+|отдельный\s+)?заказ|записал|запишу|зафиксир|"
+    r"фиксирую|оформля|оформлю|переключа",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class CollectOutcome:
+    done: bool = False            # ответ клиенту отправлен, ход закончен
+    read_ok: bool = False         # разбор удался: прежний цикл не зовёт ни свой разбор, ни экстрактор полей
+    opened_new: bool = False      # в этом ходу открыт новый заказ (start_new_order модели — «уже открыт»)
+    quote_question: str = ""      # вопрос про неоплаченный расчёт — прежний цикл допишет его к ответу
+
+
+def _writer_task(plan: "collect.Plan") -> str:
+    rules = ("Ничего не спрашивай: вопрос по заказу система допишет сама. Не здоровайся. Инструменты не "
+             "вызывай. Цены и суммы не называй — стоимость считается, когда известны все данные. Не пиши, "
+             "что записываешь, оформляешь или заводишь заказ. Точку в конце не ставь.")
+    if plan.step == collect.ANSWER:
+        return (f"[Задача] Ответь клиенту на его вопрос «{plan.question[:300]}» по условиям из инструкции — "
+                f"одно-два коротких предложения. {rules}")
+    return f"[Задача] Коротко, по-человечески ответь на последнее сообщение клиента — одно предложение. {rules}"
+
+
+def _writer_problem(text: str) -> str | None:
+    """Почему ответ модели нельзя отправить клиенту (тогда ход ведёт прежний цикл со своими страховками)."""
+    if not text.strip():
+        return "пустой ответ"
+    if _rub_amounts(text):
+        return "сумма в ответе"
+    if _ADMIN_WORD_RE.search(text) or _HANDOFF_CLAIM_RE.search(text):
+        return "передача или администратор"
+    if _INTERNAL_STEP_RE.search(text):
+        return "внутренние шаги"
+    return None
+
+
+async def _write_reply(persona_key: str, persona_name: str, chat_id: int, session: dict, orders: list[dict],
+                       plan: "collect.Plan", turn_id: str) -> str | None:
+    """Короткий ответ модели на вопрос клиента или реплику не по делу. None — не удалось или нельзя."""
+    labels = _order_labels(orders) if _is_multi(orders) else None
+    history = trim_history(session["messages"])[-WRITER_CONTEXT_MESSAGES:]
+    working = _build_working_messages(
+        persona_name, True, session["collected"], session["status"], persona_key, chat_id, history,
+        labels=labels, orders_block=_orders_block(session, orders, labels or {}),
+    )
+    working[-1] = {**working[-1], "content": working[-1]["content"] + "\n\n" + _writer_task(plan)}
+    meta = {
+        "persona": persona_key, "chat_id": chat_id, "turn": turn_id, "iteration": 0,
+        "status": session["status"], "tool_choice": None, "nudge": False, "history_msgs": len(working) - 1,
+    }
+    try:
+        response = await _chat_with_rate_limit_retry(working, TOOLS, None, [0], meta, purpose="write")
+        message = response.choices[0].message
+    except Exception:
+        logger.warning("write_reply persona=%s chat=%s — вызов модели не удался", persona_key, chat_id, exc_info=True)
+        return None
+    if message.tool_calls:
+        logger.warning("write_reply persona=%s chat=%s — модель вызвала инструмент вместо ответа", persona_key, chat_id)
+        return None
+    text = _strip_tool_talk(_strip_order_labels(message.content or "")).strip()
+    problem = _writer_problem(text)
+    if problem:
+        logger.warning("write_reply persona=%s chat=%s — ответ не отправлен (%s): %r",
+                       persona_key, chat_id, problem, text[:200])
+        usage.record_event("write_reply_rejected", {"persona": persona_key, "chat_id": chat_id, "turn": turn_id,
+                                                    "status": session["status"]},
+                           problem=problem, snippet=text[:200])
+        return None
+    return text.rstrip(".")
+
+
+def _with_lead(lead: str, text: str, mark: str = ".") -> str:
+    return f"{lead}{mark} {text}" if lead else text
+
+
+async def _collect_reply(persona_key: str, persona_name: str, chat_id: int, username: str | None, session: dict,
+                         plan: "collect.Plan", asked: dict, user_text: str, turn_id: str) -> tuple[str | None, str | None]:
+    """Текст ответа по плану и какое поле в нём спрошено (пометка {"asked": поле} для collect.asked_counts).
+    (None, None) — ответ не собрать: ход ведёт прежний цикл."""
+    collected = session["collected"]
+    work = collected.get("work_type")
+    greeting = "" if session.get("greeted") else f"Добрый день, меня зовут {persona_name}"
+    orders = _chat_orders(persona_key, chat_id, session)
+    by_id = {o["order_id"]: o for o in orders if o.get("order_id")}
+
+    if plan.step == collect.ESCALATE:
+        await asyncio.to_thread(
+            _tool_escalate_to_admin, persona_name, chat_id, username, session,
+            f"Сбор данных: {plan.reason}. Сообщение клиента: «{user_text[:500]}»",
+        )
+        return random.choice(_ESCALATION_REPLY_VARIANTS), None
+    if plan.step == collect.DECLINE:
+        await asyncio.to_thread(
+            _tool_decline_order, persona_name, chat_id, username, session,
+            f"Техническая тема: {collected.get('topic')} ({work or 'вид работы не назван'})",
+        )
+        return random.choice(_DECLINE_REPLY_VARIANTS), None
+    if plan.step == collect.ASK_WHICH:
+        works = [(by_id[oid].get("collected") or {}).get("work_type") for oid in plan.choices if oid in by_id]
+        return _with_lead(greeting, phrases.which_order(works)), None
+    if plan.step == collect.ASK_REPLACE:
+        old = (by_id.get(plan.order_id, {}).get("collected") or {}).get("work_type")
+        return _with_lead(greeting, phrases.replace_or_separate(old, (plan.open_new or {}).get("work_type"))), None
+    if plan.step == collect.CONFIRM_DEADLINE:
+        human = _human_date(collected.get("deadline") or "")
+        if human:
+            return _with_lead(greeting, phrases.confirm_deadline(human)), None
+        if not plan.field:
+            return None, None
+
+    question = phrases.ask(plan.field, work, asked.get(session.get("order_id"), Counter())[plan.field])
+    if plan.step == collect.ANSWER or (plan.step == collect.OTHER and not greeting):
+        answer = await _write_reply(persona_key, persona_name, chat_id, session, orders, plan, turn_id)
+        if answer is None:
+            return None, None
+        answer = _with_lead(greeting, answer)
+        if answer.endswith("?"):
+            return answer, None     # модель сама спросила — второй вопрос в одно сообщение не добавляем
+        return f"{answer}\n\n{question}", plan.field
+    if greeting:
+        lead, mark = greeting, "."
+    elif plan.same_work:
+        lead, mark = phrases.same_work_note(work), "."
+    elif plan.saved:
+        lead, mark = phrases.ack(len(session["messages"])), "!"
+    else:
+        lead, mark = "", ""
+    return _with_lead(lead, question, mark), plan.field
+
+
+def _reset_nudges(persona_key: str, chat_id: int, session: dict) -> None:
+    """Тишина клиента сбрасывается по всем его заказам: напоминание шлётся одно на чат."""
+    session["nudged_at"] = None
+    for other in _chat_orders(persona_key, chat_id, session):
+        if other is not session and other.get("nudged_at"):
+            db.save_order_state(other["order_id"], nudged_at=None)
+
+
+async def _collect_turn(persona_key: str, persona_name: str, event, session: dict, user_msg: dict,
+                        user_text: str, username: str | None, turn_id: str,
+                        attachment_paths: list[str] | None) -> CollectOutcome:
+    chat_id = event.chat_id
+    if not session.get("order_id") and session.get("status", "collecting") == "collecting":
+        # Первое обращение: id заказу выдал бы конец хода, а без id разбор и решение заказа не видят.
+        session["order_id"] = db.new_order_id(persona_key, chat_id)
+    orders = _chat_orders(persona_key, chat_id, session)
+    read = await _read_message(persona_key, chat_id, session, orders, turn_id)
+    if read is None:
+        return CollectOutcome()
+    messages = session["messages"]
+    asked = collect.asked_counts(messages)
+    plan = collect.decide(read, orders, session.get("order_id"), user_text, asked)
+    logger.info("collect_plan persona=%s chat=%s kind=%s order=%s fields=%s step=%s plan_order=%s field=%s reason=%s",
+                persona_key, chat_id, read.kind, read.order_id, sorted(read.fields), plan.step, plan.order_id,
+                plan.field, plan.reason)
+    meta = {"persona": persona_key, "chat_id": chat_id, "turn": turn_id, "status": session["status"]}
+    usage.record_event("collect_plan", meta, kind=read.kind, step=plan.step, order=plan.order_id,
+                       fields=sorted(read.fields), field=plan.field, reason=plan.reason, snippet=user_text[:200])
+    if plan.cancel_ids:
+        # Отмены заказа с названной ценой пока нет (решение владельца о статусе) — только в журнал.
+        logger.warning("client_cancel_request persona=%s chat=%s orders=%s", persona_key, chat_id, plan.cancel_ids)
+        usage.record_event("client_cancel_request", meta, orders=plan.cancel_ids, snippet=user_text[:200])
+
+    valid = {o["order_id"] for o in orders if o.get("order_id")}
+    if plan.step == collect.HAND_OVER:
+        if plan.order_id in valid and plan.order_id != session.get("order_id"):
+            _switch_to_order(persona_key, chat_id, session, plan.order_id)
+        return CollectOutcome(read_ok=True)
+
+    opened = False
+    if plan.order_id == collect.NEW_ORDER:
+        previous = session.get("order_id")
+        result = _tool_start_new_order(persona_key, chat_id, session)
+        if result.get("error"):
+            logger.warning("collect_new_order persona=%s chat=%s failed: %s", persona_key, chat_id, result["error"])
+            return CollectOutcome()
+        opened = True
+        session["collected"].update(plan.open_new or {})
+        logger.info("auto_new_order persona=%s chat=%s from=%s to=%s by=collect",
+                    persona_key, chat_id, previous, session.get("order_id"))
+        usage.record_event("auto_new_order", {"persona": persona_key, "chat_id": chat_id},
+                           previous=previous, by="collect", snippet=user_text[:200])
+    for oid, fields in plan.updates.items():
+        if oid != session.get("order_id") and _switch_to_order(persona_key, chat_id, session, oid) is not None:
+            continue
+        session["collected"].update(fields)
+    if plan.order_id in valid and plan.order_id != session.get("order_id"):
+        _switch_to_order(persona_key, chat_id, session, plan.order_id)
+
+    labels = _order_labels(_chat_orders(persona_key, chat_id, session))
+    quote_question = _quote_question(plan.unpaid_quotes, labels) if opened and plan.unpaid_quotes else ""
+    if plan.step == collect.PRICE or (plan.step == collect.ANSWER and not plan.field):
+        # Всё для цены известно — цену считает и называет прежний цикл (calculate_price → save_order).
+        return CollectOutcome(read_ok=True, opened_new=opened, quote_question=quote_question)
+
+    text, asked_field = await _collect_reply(persona_key, persona_name, chat_id, username, session, plan, asked,
+                                             user_text, turn_id)
+    if text is None:
+        return CollectOutcome(read_ok=True, opened_new=opened, quote_question=quote_question)
+    if quote_question:
+        text = f"{text}\n\n{quote_question}"
+    text = _humanize_iso_dates(text)
+
+    _reset_nudges(persona_key, chat_id, session)
+    mark_bot_send(persona_key, chat_id)
+    sent = await event.respond(text)
+    reply_msg = {"role": "assistant", "content": text}
+    if isinstance(getattr(sent, "id", None), int):
+        reply_msg["tg_id"] = sent.id
+    if asked_field:
+        reply_msg["asked"] = asked_field
+    messages.append(reply_msg)
+    _finish_turn_attribution(persona_key, chat_id, session, user_msg, reply_msg)
+    _persist(persona_key, chat_id, session)
+    _tag_uploads(persona_key, chat_id, session.get("order_id"), attachment_paths)
+    return CollectOutcome(done=True, read_ok=True, opened_new=opened)
+
+
 _CORE_SESSION_KEYS = {"messages", "collected", "greeted", "done", "persona", "chat_id"}
 
 
@@ -2986,18 +3220,31 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
 
     turn_id = uuid.uuid4().hex[:8]  # склеивает вызовы одного хода в data/usage.jsonl
 
+    # Сбор данных ведёт код (issues.md #60): ответ уже отправлен — ход закончен; разбор удался, но ход
+    # дальше прежний (цена, оплата, другие стадии) — прежний цикл без своего разбора и экстрактора полей.
+    collected_turn = None
+    if COLLECT_HANDLER and user_text.strip():
+        collected_turn = await _collect_turn(persona_key, persona_name, event, session, user_msg, user_text,
+                                             username, turn_id, attachment_paths)
+        if collected_turn.done:
+            return
+    read_ok = collected_turn is not None and collected_turn.read_ok
+
     # Просьба о новой работе, а все заказы клиента уже дальше сбора данных — новый заказ открываем
     # кодом до модели, чтобы детали из этого же сообщения записались в него (issues.md #46, #47).
     # Сначала регулярка (бесплатно); не решила — короткий разбор сообщения моделью (issues.md #51).
     # Замечания («нужно исправить…») новым заказом не бывают ни при каком ответе разбора.
     orders_now = _chat_orders(persona_key, chat_id, session)
-    open_new_by = None
+    open_new_by = "collect" if read_ok and collected_turn.opened_new else None
     # Маршрутизатор (issues.md #53, шаг 1): разбор дал метку — новые заказы этого хода решает таблица
     # bot/router.py, а не регулярка и не модель. Иначе (выключен, нечего решать, сбой разбора) — как раньше.
-    router_decided = False
+    # Разбор #60 уже решил, открывать ли заказ, — второй раз не решаем.
+    router_decided = read_ok
     router_note = ""
-    quote_question = ""   # дописывается к ответу, если маршрутизатор открыл заказ рядом с расчётом
-    if ROUTER_NEW_ORDERS and MESSAGE_INTENT and _router_should_classify(user_text, session, orders_now):
+    # дописывается к ответу, если маршрутизатор (или сбор данных, #60) открыл заказ рядом с расчётом
+    quote_question = collected_turn.quote_question if read_ok else ""
+    if (not read_ok and ROUTER_NEW_ORDERS and MESSAGE_INTENT
+            and _router_should_classify(user_text, session, orders_now)):
         intent = await _classify_intent(persona_key, chat_id, session, orders_now, turn_id)
         logger.info("message_intent persona=%s chat=%s intent=%s", persona_key, chat_id, intent)
         if intent is not None:
@@ -3031,7 +3278,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
                                intent=intent, snippet=user_text[:200])
         if intent == "new_order":
             open_new_by = "intent"
-    if open_new_by:
+    if open_new_by and open_new_by != "collect":
         previous = session.get("order_id")
         result = _tool_start_new_order(persona_key, chat_id, session)
         if result.get("error"):
@@ -3043,18 +3290,14 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
             usage.record_event("auto_new_order", {"persona": persona_key, "chat_id": chat_id},
                                previous=previous, by=open_new_by, snippet=user_text[:200])
 
-    # Тишина клиента сбрасывается по всем его заказам: напоминание шлётся одно на чат.
-    session["nudged_at"] = None
-    for other in _chat_orders(persona_key, chat_id, session):
-        if other is not session and other.get("nudged_at"):
-            db.save_order_state(other["order_id"], nudged_at=None)
+    _reset_nudges(persona_key, chat_id, session)
     collected = session["collected"]
     greeted = session["greeted"]
 
     # Поля заказа записываем кодом ДО ответа модели, а не надеемся на её вызов update_order
     # (см. коммент у FIELD_EXTRACTION). Только пока идёт сбор данных: дальше поля уже собраны.
     captured: dict = {}
-    if FIELD_EXTRACTION and session["status"] == "collecting" and user_text.strip():
+    if FIELD_EXTRACTION and session["status"] == "collecting" and user_text.strip() and not read_ok:
         captured = await _capture_fields(persona_key, chat_id, session, turn_id)
 
     orders = _chat_orders(persona_key, chat_id, session)
@@ -3150,7 +3393,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
                     # Новые заказы этого хода уже решил маршрутизатор (issues.md #53) — второй раз не
                     # открываем и без его решения не открываем.
                     result = ({"ok": True, "note": "новый заказ уже открыт системой и в фокусе — собирай по нему данные"}
-                              if open_new_by == "router" else
+                              if open_new_by in ("router", "collect") else
                               {"error": "Новые заказы открывает система, по этому сообщению она новый заказ не "
                                         "открыла. Не обещай клиенту завести заказ. Если непонятно, нужна ли "
                                         "отдельная работа, — спроси клиента."})

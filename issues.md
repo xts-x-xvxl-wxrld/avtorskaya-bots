@@ -2738,7 +2738,7 @@ Real questions stay (whether an old quoted order is still needed; «измени
 - Tests: `tests/test_router.py` (`Live17Evening` with the live message verbatim, `NoInternalSteps`);
   full suite 563/563.
 
-## 60. Order details handled by code: the model reads and writes, the code decides (replaces #53 for the details stage) — OPEN (design agreed 2026-12-17; step 1 in progress)
+## 60. Order details handled by code: the model reads and writes, the code decides (replaces #53 for the details stage) — OPEN (design agreed 2026-12-17; steps 1–3 built, offline tests, not deployed)
 
 **Why.** #52, #58 and #59 are one problem. One client message passes through about six steps: the
 keyword pattern, the classification call, the router table, a note in the state block, the main model
@@ -2840,12 +2840,55 @@ Real-model check 2026-12-17 (28 messages × 3 runs, server temp copy, production
   instead of a quoted order → ask «заменить … или оформить … отдельным заказом?». The client cancelling
   the order being collected → a person; cancelling a quoted order is carried in the plan.
 - Which questions were asked is read from the history: the code's own replies will carry
-  `{"asked": field}` in the stored message (step 4).
+  `{"asked": field}` in the stored message (step 3).
 - `bot/phrases.py`: ready-made questions per field, two wordings each, work names in the right case
   («сдать курсовую», «тема реферата», «пожелания к эссе»), «Подскажите, это по курсовой или по
   реферату?», «Подскажите, заменить эссе или оформить курсовую отдельным заказом?».
 - Tests: `tests/test_collect.py` (33), including the live messages of 2026-12-17 and a check that no
   ready-made phrase mentions internal steps or ends with a period.
+
+**Step 3 — wired into the dialogue behind a switch** (built 2026-12-17, offline tests 635/635, not deployed):
+- `COLLECT_HANDLER=on` in `.env` + restart turns it on; **off by default**, and off the turn is exactly as
+  before (test). On: every client message with text goes first through `_collect_turn` in `bot/agent.py`:
+  read call → `collect.decide` → the plan is carried out by code (new order via `_tool_start_new_order`,
+  fields straight into the order — the reader's fields are already cleaned by `_sanitize_extracted`, past or
+  malformed dates dropped; focus moves to the order the message is about).
+- Reply by step: `ask_field` — greeting on first contact («Добрый день, меня зовут Ирина. …»), «Хорошо! /
+  Отлично! / Принято!» when something was saved, then the ready-made question; `confirm_deadline` —
+  «Значит, ориентируемся на 31 декабря, верно?»; `ask_which`, `ask_replace` — ready-made; `escalate` — the
+  existing pause + one of the existing first-person phrases; `decline` — the existing decline + one of its
+  phrases. The old-quote question is appended when a new order opened next to an unpaid quote.
+  The stored reply carries `{"asked": field}`; `_api_message` strips it before anything goes to a model.
+- `answer` and `other` (a greeted client): a short model call (`_write_reply`, purpose `write`) with the same
+  static prompt (cache) and the full order state, but only the last 3 messages; the task is appended to the
+  client message: answer in one or two sentences, ask nothing, no prices, no internal steps. The code then
+  appends the next question. If the reply holds a ₽ amount, an administrator / hand-off phrase or an
+  internal step (`_INTERNAL_STEP_RE`), it is not sent: the turn goes to the current loop with its guards
+  (event `write_reply_rejected`). If the model ends with its own question, the code adds none.
+- Handed to the current loop, after the fields are saved: `price` (everything for the price is known —
+  the loop is forced into calculate_price → save_order and writes the price message with all its guards),
+  `answer` with nothing left to ask, `hand_over` (payment, quoted and later orders). On these turns the loop
+  runs neither its own classification call nor the field extractor, and the model's start_new_order is
+  answered «already open» or refused, as with the router. A failed read → the whole turn as before.
+- First contact: the order gets its id at the start of the turn (before, the end of the turn gave it), so the
+  read and the decision see it.
+- Changed from step 2: «Курсовую по этой теме мы уже оформляем» was internal-step wording; now «Да, как раз
+  уточняем детали по этой работе». The phrase test now rejects every form of «оформля».
+- Logs and `data/usage.jsonl`: `collect_plan` (kind, step, order, fields) on every turn, `client_cancel_request`,
+  `write_reply_rejected`, `auto_new_order by=collect`.
+- Tests: `tests/test_collect_turn.py` (19) — whole turns through `_process_message`: first contact, hello only,
+  exact and relative deadline, question answered by the model then the code asks, narration rejected →
+  old loop, ask-once fields, two unanswered asks → a person, technical topic, the `asked` tag never reaches a
+  model, last field → price loop, the 2026-12-17 evening case (a new реферат next to a quote and a course paper),
+  same work again, replace instead of a quote, every detail at once → only the referral question, payment
+  and failed read → old loop.
+- Not verified: the real model. Next: the whole-conversation check on the real model (scripted client
+  messages through the real handler on a server temp copy), then deploy with the switch off, turn it on,
+  reset the test chat (backup and the owner's yes) and test live.
+- Known gaps: `ask_which` does not keep the fields of that message (the client's next answer «по курсовой»
+  carries none); a client cancelling a quoted order is only logged (needs the owner's decision on a
+  «cancelled» status); replies of the old loop carry no `asked` tags, so in a chat started before the switch
+  the ask-once questions may be asked once more; technical topics are recognised by keywords only.
 
 ---
 
@@ -2879,4 +2922,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #53 step 1 (new orders) built 2026-12-16 and deployed 2026-12-17 ~02:11 MSK (master 4ae60c9; real-model check 93/93); this fixes #52. #54–#57 open.
 #58 fixed 2026-12-17 and deployed ~19:54 MSK (master 34e46cb, tests 558/558 locally and in a server copy; backup /root/predeploy-58-20261217-1951): found in the first live test of step 1 — an answer right after a router-opened order opened a duplicate, and the old-quote question was skipped. Real-model check 105 calls PASS, $0.04.
 #59 fixed 2026-12-17 and deployed ~20:40 MSK (master 3a6a9bb, tests 563/563 locally and in a server copy; backup /root/predeploy-59-20261217-2040): found in the 20:01 MSK live test — the #58 rule blocked a clear request for other work and Irina promised «Завожу новый заказ» without opening it; a clear request for a different kind of work now passes the rule, and the client is no longer told about internal steps (owner's decision).
-#60 open (design agreed 2026-12-17): order details handled by code — one read call returns structured data, code decides the next step, ready-made questions; replaces #53 for the details stage. Step 1 (the read call) built 2026-12-17, real-model check PASS 83/84 (1 soft); step 2 (decision rules, ready-made questions) built 2026-12-17, offline tests; neither is wired into the dialogue.
+#60 open (design agreed 2026-12-17): order details handled by code — one read call returns structured data, code decides the next step, ready-made questions; replaces #53 for the details stage. Step 1 (the read call) built 2026-12-17, real-model check PASS 83/84 (1 soft); step 2 (decision rules, ready-made questions) built 2026-12-17, offline tests; step 3 (wired behind `COLLECT_HANDLER`, off by default) built 2026-12-17, offline tests 635/635, real model not checked, not deployed.

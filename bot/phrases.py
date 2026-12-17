@@ -110,7 +110,7 @@ def replace_or_separate(old_work: str | None, new_work: str | None) -> str:
     return f"Подскажите, заменить {old_acc} или оформить {new_acc} отдельным заказом?"
 
 
-def same_work_note(work_type: str | None) -> str:
-    """Клиент снова просит работу, которая уже оформляется, — без «завожу», просто по делу."""
-    acc = forms(work_type)[0]
-    return f"{acc[:1].upper()}{acc[1:]} по этой теме мы уже оформляем"
+def same_work_note(work_type: str | None = None) -> str:
+    """Клиент снова просит работу, по которой уже идёт разговор, — без «оформляем/завожу» (#59), просто
+    по делу. Без рода и падежа, поэтому вид работы не нужен."""
+    return "Да, как раз уточняем детали по этой работе"

@@ -173,12 +173,21 @@ class FileOnly(ReadCall):
         self.assertEqual(r.fields, {"methodics": "есть, в файле metod.pdf"})
 
 
-class NotWiredYet(unittest.TestCase):
-    """Шаг 1 ничего не меняет в диалоге: чтение ещё не вызывается из _process_message."""
+class OnlyBehindTheSwitch(unittest.TestCase):
+    """Чтение встроено в ход только через сбор данных (#60, шаг 3), а он выключен по умолчанию;
+    сами ходы с включённым — tests/test_collect_turn.py."""
 
-    def test_process_message_does_not_read_yet(self):
+    def test_process_message_reads_only_through_the_collect_turn(self):
         import inspect
-        self.assertNotIn("_read_message(", inspect.getsource(agent._process_message))
+        source = inspect.getsource(agent._process_message)
+        self.assertNotIn("_read_message(", source)
+        self.assertIn("if COLLECT_HANDLER and", source)
+
+    def test_switch_is_off_unless_set(self):
+        import os
+        if "COLLECT_HANDLER" in os.environ:
+            self.skipTest("COLLECT_HANDLER задан в окружении")
+        self.assertFalse(agent.COLLECT_HANDLER)
 
 
 if __name__ == "__main__":

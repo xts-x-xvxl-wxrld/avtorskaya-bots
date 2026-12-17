@@ -201,7 +201,7 @@ class Cancel(unittest.TestCase):
 
 
 class Phrases(unittest.TestCase):
-    FORBIDDEN = re.compile(r"завож|заведу|завела|открыва|записал|оформляю|систем|\bбот|админ", re.IGNORECASE)
+    FORBIDDEN = re.compile(r"завож|заведу|завела|открыва|записал|оформля|систем|\bбот|админ", re.IGNORECASE)
 
     def all_texts(self):
         for name in phrases._ASK:
@@ -231,7 +231,7 @@ class Phrases(unittest.TestCase):
         self.assertEqual(phrases.which_order(["курсовая", "реферат"]), "Подскажите, это по курсовой или по реферату?")
         self.assertEqual(phrases.replace_or_separate("эссе", "курсовая"),
                          "Подскажите, заменить эссе или оформить курсовую отдельным заказом?")
-        self.assertEqual(phrases.same_work_note("курсовая"), "Курсовую по этой теме мы уже оформляем")
+        self.assertEqual(phrases.same_work_note("курсовая"), "Да, как раз уточняем детали по этой работе")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,285 @@
+"""Офлайн-тесты сбора данных через код (issues.md #60, шаг 3): целые ходы через настоящий
+_process_message с COLLECT_HANDLER=on. «Модель» — скрипт ответов: первым идёт разбор (read_message),
+дальше, если нужно, короткий ответ модели (_write_reply) или прежний цикл (цена, оплата).
+
+Запуск:  python -m unittest discover -s tests -v
+"""
+import json
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from bot import agent, db, phrases, reader  # noqa: E402
+from test_multi_order_agent import CHAT, MultiHarness  # noqa: E402
+from test_tool_skip_guards import FakeEvent, text_resp, tool_resp  # noqa: E402
+
+FAR = "2030-05-20"   # срок в будущем при любой дате прогона
+COURSE_DRAFT = {"work_type": "Курсовая", "topic": "Маркетинг в соцсетях"}
+SOCIOLOGY = {"work_type": "Эссе", "topic": "Социальные сети и одиночество", "deadline": "2030-01-12",
+             "originality": "60%", "page_count": 4, "wishes": "нет"}
+INTERNAL = ("завож", "заведу", "заведён", "открываю", "записал", "оформля", "переключ", "систем")
+
+
+def read(kind, fields=None, order_id="", question="", cancel=None):
+    return tool_resp(reader.TOOL_NAME, {"kind": kind, "order_id": order_id, "fields": fields or {},
+                                        "question": question, "cancel_order_ids": cancel or []})
+
+
+class CollectHarness(MultiHarness):
+    def setUp(self):
+        super().setUp()
+        self._collect = agent.COLLECT_HANDLER
+        agent.COLLECT_HANDLER = True
+        agent.MESSAGE_INTENT = True        # если прежний разбор позовут — тест увидит лишний вызов
+        self._router = agent.ROUTER_NEW_ORDERS
+        agent.ROUTER_NEW_ORDERS = True
+
+    def tearDown(self):
+        agent.COLLECT_HANDLER = self._collect
+        agent.ROUTER_NEW_ORDERS = self._router
+        super().tearDown()
+
+    def reply(self, event) -> str:
+        self.assertEqual(len(event.sent), 1)
+        text = event.sent[0]
+        for word in INTERNAL:
+            self.assertNotIn(word, text.lower(), "клиенту не рассказываем о внутренних шагах")
+        return text
+
+    def kinds(self):
+        """Какие вызовы получила «модель»: read, write или chat (прежний цикл)."""
+        out = []
+        for m in self.seen_messages:
+            if m[0]["content"] == reader.SYSTEM:
+                out.append("read")
+            elif m[0]["content"] == agent._INTENT_SYSTEM:
+                out.append("intent")
+            elif "[Задача]" in m[-1]["content"]:
+                out.append("write")
+            else:
+                out.append("chat")
+        return out
+
+    def plans(self):
+        return [(e["kind"], e["step"]) for e in self.events() if e["event"] == "collect_plan"]
+
+
+class SwitchedOff(MultiHarness):
+    async def test_off_by_default_turn_goes_the_old_way(self):
+        self.assertFalse(agent.COLLECT_HANDLER, "по умолчанию выключено")
+        event, _ = await self.run_turn("Здравствуйте, нужна курсовая", text_resp("Добрый день! Подскажите тему"))
+        self.assertEqual(event.sent, ["Добрый день! Подскажите тему"])
+        self.assertTrue(all(m[0]["content"] != reader.SYSTEM for m in self.seen_messages))
+
+
+class FirstContact(CollectHarness):
+    async def test_new_client_with_work_and_topic_is_greeted_and_asked_the_deadline(self):
+        event, session = await self.run_turn(
+            "Здравствуйте, нужна курсовая по маркетингу в соцсетях",
+            read(reader.NEW_WORK, COURSE_DRAFT))
+        self.assertEqual(self.kinds(), ["read"], "обычный вопрос — без второго вызова модели")
+        text = self.reply(event)
+        self.assertEqual(text, "Добрый день, меня зовут Ирина. " + phrases.ask("deadline", "Курсовая", 0))
+        self.assertEqual(session["collected"], COURSE_DRAFT)
+        self.assertEqual(len(db.list_chat_orders("irina", CHAT)), 1, "одна заявка — один заказ")
+        last = session["messages"][-1]
+        self.assertEqual((last["asked"], last["order"]), ("deadline", session["order_id"]))
+        self.assertEqual(session["messages"][-2]["order"], session["order_id"])
+
+    async def test_hello_only_gets_greeting_and_work_type_question(self):
+        event, session = await self.run_turn("Здравствуйте", read(reader.OTHER))
+        self.assertEqual(self.kinds(), ["read"])
+        self.assertEqual(self.reply(event), "Добрый день, меня зовут Ирина. " + phrases.ask("work_type", None, 0))
+        self.assertEqual(session["messages"][-1]["asked"], "work_type")
+
+
+class Details(CollectHarness):
+    def seed_course(self, collected=None, history=None):
+        self.order("C", collected or dict(COURSE_DRAFT), "collecting", focus="C", history=history or [
+            {"role": "user", "content": "Нужна курсовая по маркетингу в соцсетях", "order": "C"},
+            {"role": "assistant", "content": "Подскажите, к какому числу нужно сдать курсовую?", "order": "C",
+             "asked": "deadline"},
+        ])
+
+    async def test_exact_date_is_saved_and_next_question_asked(self):
+        self.seed_course()
+        event, session = await self.run_turn("к 20 мая", read(reader.DETAILS, {"deadline": FAR}, "C"))
+        text = self.reply(event)
+        self.assertIn(text.split("!")[0], phrases.ACKS)
+        self.assertTrue(text.endswith(phrases.ask("originality", "Курсовая", 0)))
+        self.assertEqual(session["collected"]["deadline"], FAR)
+        self.assertEqual(session["messages"][-1]["asked"], "originality")
+        self.assertEqual(self.kinds(), ["read"])
+
+    async def test_relative_deadline_is_confirmed_as_a_date(self):
+        self.seed_course()
+        event, session = await self.run_turn("через пару недель", read(reader.DETAILS, {"deadline": FAR}, "C"))
+        self.assertEqual(self.reply(event), phrases.confirm_deadline(agent._human_date(FAR)))
+        self.assertEqual(session["collected"]["deadline"], FAR)
+        self.assertNotIn("asked", session["messages"][-1])
+
+    async def test_question_is_answered_by_the_model_then_the_code_asks(self):
+        self.seed_course()
+        event, session = await self.run_turn(
+            "А сколько примерно стоит?",
+            read(reader.QUESTION, order_id="C", question="сколько стоит"),
+            text_resp("Стоимость скажу сразу, как будут известны все детали"))
+        self.assertEqual(self.kinds(), ["read", "write"])
+        self.assertEqual(self.reply(event), "Стоимость скажу сразу, как будут известны все детали\n\n"
+                         + phrases.ask("deadline", "Курсовая", 1))
+        writer = self.seen_messages[1]
+        self.assertLessEqual(len(writer), 1 + agent.WRITER_CONTEXT_MESSAGES, "пишущий видит только последние реплики")
+        self.assertIn("Маркетинг в соцсетях", writer[-1]["content"], "и всё состояние заказа")
+        self.assertEqual(session["messages"][-1]["asked"], "deadline")
+
+    async def test_model_narration_is_not_sent_turn_goes_the_old_way(self):
+        self.seed_course()
+        event, _ = await self.run_turn(
+            "А сколько стоит?",
+            read(reader.QUESTION, order_id="C", question="сколько стоит"),
+            text_resp("Записала, оформляю заказ"),
+            text_resp("Стоимость назову, когда узнаю срок. Подскажите, к какому числу нужна работа?"))
+        self.assertEqual(self.kinds(), ["read", "write", "chat"])
+        self.assertEqual(event.sent, ["Стоимость назову, когда узнаю срок. Подскажите, к какому числу нужна работа?"])
+        self.assertIn("write_reply_rejected", [e["event"] for e in self.events()])
+
+    async def test_ask_once_fields_are_not_asked_again(self):
+        collected = dict(COURSE_DRAFT, deadline=FAR, originality="70%")
+        self.seed_course(collected, history=[
+            {"role": "assistant", "content": phrases.ask("methodics", "Курсовая"), "order": "C", "asked": "methodics"},
+        ])
+        event, session = await self.run_turn("Не знаю пока", read(reader.DETAILS, {}, "C"))
+        self.assertEqual(self.reply(event), phrases.ask("wishes", "Курсовая", 0))
+
+    async def test_required_field_asked_twice_without_answer_goes_to_a_person(self):
+        asked = {"role": "assistant", "content": phrases.ask("deadline", "Курсовая"), "order": "C", "asked": "deadline"}
+        self.seed_course(history=[asked, {"role": "user", "content": "хм", "order": "C"}, dict(asked)])
+        event, session = await self.run_turn("ну не знаю", read(reader.OTHER, order_id="C"))
+        self.assertIn(self.reply(event), agent._ESCALATION_REPLY_VARIANTS)
+        self.assertTrue(session["paused"])
+
+    async def test_technical_topic_is_declined_at_once(self):
+        event, session = await self.run_turn(
+            "Нужна курсовая по сопромату, расчёт балки",
+            read(reader.NEW_WORK, {"work_type": "Курсовая", "topic": "Сопротивление материалов: расчёт балки"}))
+        self.assertIn(self.reply(event), agent._DECLINE_REPLY_VARIANTS)
+        self.assertEqual(session["status"], "declined")
+
+    async def test_asked_tag_never_reaches_the_model(self):
+        self.seed_course()
+        await self.run_turn("А сколько стоит?", read(reader.QUESTION, order_id="C", question="сколько стоит"),
+                            text_resp("Стоимость скажу, как будут известны детали"))
+        for call in self.seen_messages:
+            for m in call:
+                self.assertNotIn("asked", m)
+
+
+class Price(CollectHarness):
+    async def test_last_field_hands_the_turn_to_the_price_loop(self):
+        collected = dict(COURSE_DRAFT, deadline=FAR, methodics="нет", wishes="нет")
+        self.order("C", collected, "collecting", focus="C", history=[
+            {"role": "assistant", "content": phrases.ask("referral", "Курсовая"), "order": "C", "asked": "referral"},
+            {"role": "user", "content": "нет", "order": "C"},
+            {"role": "assistant", "content": phrases.ask("originality", "Курсовая"), "order": "C", "asked": "originality"},
+        ])
+        event, session = await self.run_turn(
+            "70%",
+            read(reader.DETAILS, {"originality": "70%"}, "C"),
+            tool_resp("calculate_price"), tool_resp("save_order"),
+            text_resp("Стоимость готова. Подходит?"))
+        self.assertEqual(self.kinds(), ["read", "chat", "chat", "chat"], "ни прежнего разбора, ни экстрактора")
+        self.assertEqual(self.calls[1]["tool_choice"], "required", "цену прежний цикл считает сразу")
+        self.assertEqual(session["collected"]["originality"], "70%")
+        self.assertEqual(session["status"], "quoted")
+        self.assertEqual(event.sent, ["Стоимость готова. Подходит?"])
+
+
+class NewWork(CollectHarness):
+    async def test_live_17_evening_new_work_next_to_quote_and_collecting_order(self):
+        """Живой тест 2026-12-17, 20:01 и 20:44: модель писала «Завожу новый заказ» и не открывала его."""
+        self.order("S", SOCIOLOGY, "quoted", price=1200)
+        self.order("C", dict(COURSE_DRAFT), "collecting", focus="C")
+        event, session = await self.run_turn(
+            "Ещё нужен реферат по истории России, отдельным заказом",
+            read(reader.NEW_WORK, {"work_type": "Реферат", "topic": "История России"}))
+        self.assertEqual(self.kinds(), ["read"])
+        text = self.reply(event)
+        first, _, quote = text.partition("\n\n")
+        self.assertTrue(first.endswith(phrases.ask("deadline", "Реферат", 0)))
+        self.assertIn("«эссе»", quote)
+        orders = db.list_chat_orders("irina", CHAT)
+        self.assertEqual(len(orders), 3)
+        self.assertNotIn(session["order_id"], ("S", "C"))
+        self.assertEqual(session["collected"], {"work_type": "Реферат", "topic": "История России"})
+        self.assertEqual(db.get_order("C")["collected"], COURSE_DRAFT, "курсовая не тронута")
+
+    async def test_same_work_again_stays_on_the_existing_order(self):
+        self.order("C", dict(COURSE_DRAFT), "collecting", focus="C")
+        event, session = await self.run_turn(
+            "нужна курсовая по маркетингу в соцсетях, отдельным заказом",
+            read(reader.NEW_WORK, COURSE_DRAFT))
+        self.assertTrue(self.reply(event).startswith(phrases.same_work_note("Курсовая") + ". "))
+        self.assertEqual(len(db.list_chat_orders("irina", CHAT)), 1)
+        self.assertEqual(session["order_id"], "C")
+
+    async def test_other_work_instead_of_a_quote_asks_replace_or_separate(self):
+        self.order("S", SOCIOLOGY, "quoted", focus="S", price=1200)
+        event, session = await self.run_turn(
+            "давайте вместо эссе курсовую",
+            read(reader.REPLACE_WORK, {"work_type": "Курсовая"}, "S"))
+        self.assertEqual(self.reply(event), phrases.replace_or_separate("Эссе", "Курсовая"))
+        self.assertEqual(len(db.list_chat_orders("irina", CHAT)), 1)
+        self.assertEqual(db.get_order("S")["status"], "quoted")
+
+
+class HandOver(CollectHarness):
+    async def test_payment_goes_to_the_old_loop_without_its_own_classifier(self):
+        self.order("S", SOCIOLOGY, "awaiting_prepayment", focus="S", price=1200, prepaid_amount=600)
+        event, _ = await self.run_turn(
+            "Перевела предоплату", read(reader.PAYMENT, order_id="S"),
+            tool_resp("confirm_payment_sent"), text_resp("Большое спасибо! Приступаем"))
+        self.assertEqual(self.kinds(), ["read", "chat", "chat"])
+        self.assertEqual(event.sent, ["Большое спасибо! Приступаем"])
+
+    async def test_reader_failure_means_the_old_way(self):
+        self.order("C", dict(COURSE_DRAFT), "collecting", focus="C")
+        event, _ = await self.run_turn(
+            "к 20 мая", text_resp("не понимаю"), tool_resp("classify_message", {"intent": "existing_order"}),
+            text_resp("Подскажите, какая нужна оригинальность?"))
+        self.assertEqual(self.kinds(), ["read", "intent", "chat"])
+        self.assertEqual(event.sent, ["Подскажите, какая нужна оригинальность?"])
+
+    async def test_new_work_with_every_detail_only_asks_about_referral(self):
+        self.order("S", SOCIOLOGY, "in_progress", focus="S", price=1200, prepaid_amount=600)
+        full = {"work_type": "Реферат", "topic": "История России", "deadline": FAR, "originality": "60%",
+                "page_count": 10, "methodics": "нет", "wishes": "нет"}
+        event, session = await self.run_turn(
+            "ещё реферат, история России, 10 страниц, 60%, к 20 мая, методички и пожеланий нет",
+            read(reader.NEW_WORK, full))
+        self.assertEqual(self.kinds(), ["read"])
+        self.assertTrue(self.reply(event).endswith(phrases.ask("referral", "Реферат", 0)))
+        self.assertEqual(len(db.list_chat_orders("irina", CHAT)), 2)
+        self.assertEqual(session["collected"], full)
+
+    async def test_model_start_new_order_after_collect_opened_one_is_not_repeated(self):
+        """Разбор решил, что новой работы нет, ход дальше у прежнего цикла (цена) — модель заказ сама не откроет."""
+        self.order("S", SOCIOLOGY, "in_progress", focus="S", price=1200, prepaid_amount=600)
+        self.order("C", dict(COURSE_DRAFT, deadline=FAR, originality="70%", methodics="нет", wishes="нет"),
+                   "collecting", history=[
+                       {"role": "assistant", "content": phrases.ask("referral", "Курсовая"), "order": "C",
+                        "asked": "referral"}])
+        event, session = await self.run_turn(
+            "по курсовой всё, сколько выйдет?",
+            read(reader.QUESTION, order_id="C", question="сколько выйдет"),
+            tool_resp("start_new_order"),
+            text_resp("Подскажите, по какой работе вопрос?"))
+        self.assertEqual(session["order_id"], "C", "фокус перешёл на заказ, о котором вопрос")
+        self.assertIn("error", self.calls[2]["last_tool"], "модель сама заказ не открывает")
+        self.assertEqual(len(db.list_chat_orders("irina", CHAT)), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
