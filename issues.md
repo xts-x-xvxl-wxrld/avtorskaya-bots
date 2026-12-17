@@ -2822,6 +2822,31 @@ Real-model check 2026-12-17 (28 messages × 3 runs, server temp copy, production
 - Seen for step 2: the reader often repeats fields from earlier messages (work type, topic), sometimes
   reworded («про Петра I»). Step 2 must not let a reworded repeat overwrite a known value.
 
+**Step 2 — the decision rules and ready-made questions** (built 2026-12-17, offline only, not wired):
+- `bot/collect.py`, `decide(read, orders, focus_id, client_text, asked) → Plan`: which fields go to which
+  order, whether a new order opens, and the next step — `ask_field`, `confirm_deadline`, `answer`
+  (client's question, then the next field), `ask_which`, `ask_replace`, `price`, `decline`, `escalate`,
+  `other` (short reply, then the next field), `hand_over` (not the details stage: payment, quoted and
+  later orders, failed read → the current loop).
+- Rules: questions in the persona's order (work type, topic, deadline, originality, volume — pages for
+  small works, slides for presentations, nothing for others — methodics, wishes, referral); methodics,
+  wishes and referral are asked once; a required field asked twice with no answer → a person.
+  New work of the same kind and topic as an order being collected stays on that order (no duplicate);
+  an empty order is used instead of opening another; otherwise a new order, with the old-quote question
+  if a quote is unpaid. Overwrite: a known text field (topic, work type…) is replaced only if most of
+  the new value is in this very message (the reader's reworded repeats do nothing); deadline, volume and
+  originality take the client's correction. A deadline given in words («через две недели») is confirmed
+  first; a date, month or weekday is not. Technical topic → the existing decline at once. Other work
+  instead of a quoted order → ask «заменить … или оформить … отдельным заказом?». The client cancelling
+  the order being collected → a person; cancelling a quoted order is carried in the plan.
+- Which questions were asked is read from the history: the code's own replies will carry
+  `{"asked": field}` in the stored message (step 4).
+- `bot/phrases.py`: ready-made questions per field, two wordings each, work names in the right case
+  («сдать курсовую», «тема реферата», «пожелания к эссе»), «Подскажите, это по курсовой или по
+  реферату?», «Подскажите, заменить эссе или оформить курсовую отдельным заказом?».
+- Tests: `tests/test_collect.py` (33), including the live messages of 2026-12-17 and a check that no
+  ready-made phrase mentions internal steps or ends with a period.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -2854,4 +2879,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #53 step 1 (new orders) built 2026-12-16 and deployed 2026-12-17 ~02:11 MSK (master 4ae60c9; real-model check 93/93); this fixes #52. #54–#57 open.
 #58 fixed 2026-12-17 and deployed ~19:54 MSK (master 34e46cb, tests 558/558 locally and in a server copy; backup /root/predeploy-58-20261217-1951): found in the first live test of step 1 — an answer right after a router-opened order opened a duplicate, and the old-quote question was skipped. Real-model check 105 calls PASS, $0.04.
 #59 fixed 2026-12-17 and deployed ~20:40 MSK (master 3a6a9bb, tests 563/563 locally and in a server copy; backup /root/predeploy-59-20261217-2040): found in the 20:01 MSK live test — the #58 rule blocked a clear request for other work and Irina promised «Завожу новый заказ» without opening it; a clear request for a different kind of work now passes the rule, and the client is no longer told about internal steps (owner's decision).
-#60 open (design agreed 2026-12-17): order details handled by code — one read call returns structured data, code decides the next step, ready-made questions; replaces #53 for the details stage. Step 1 (the read call) built 2026-12-17, real-model check PASS 83/84 (1 soft), not wired into the dialogue.
+#60 open (design agreed 2026-12-17): order details handled by code — one read call returns structured data, code decides the next step, ready-made questions; replaces #53 for the details stage. Step 1 (the read call) built 2026-12-17, real-model check PASS 83/84 (1 soft); step 2 (decision rules, ready-made questions) built 2026-12-17, offline tests; neither is wired into the dialogue.
