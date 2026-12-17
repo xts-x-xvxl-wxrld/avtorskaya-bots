@@ -2810,6 +2810,18 @@ switch on, reset the test chat, live test.
 Not wired into the dialogue yet: no behaviour change. Tests: `tests/test_reader.py`. Real-model
 check: `scripts/reader_check.py`.
 
+Real-model check 2026-12-17 (28 messages × 3 runs, server temp copy, production model):
+- First run 76/84, $0.064. Real miss: a message that is only «[Клиент прислал файл: metod.pdf]» filled
+  `methodics` in all 3 runs (once «нет»). Fixed in code (`reader.is_file_only`: methodics is dropped when the
+  message is only file marks) and in the instructions. Two «cancel the essay» runs left `order_id` empty but
+  named the essay in `cancel_order_ids` — a mistake in the check, fixed. «не нужна курсовая, отдельным
+  заказом…» (the owner's typo) was read as cancelling the course paper, a fair literal reading; step 2 asks
+  or escalates on a cancel, so it is counted as acceptable.
+- Second run: **PASS, 83 ok + 1 SOFT, $0.065.** No false or missed new work, no wrong order, no wrong
+  value. The soft miss: once «к 25 декабря» came back without the date (code would just ask again).
+- Seen for step 2: the reader often repeats fields from earlier messages (work type, topic), sometimes
+  reworded («про Петра I»). Step 2 must not let a reworded repeat overwrite a known value.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -2842,4 +2854,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #53 step 1 (new orders) built 2026-12-16 and deployed 2026-12-17 ~02:11 MSK (master 4ae60c9; real-model check 93/93); this fixes #52. #54–#57 open.
 #58 fixed 2026-12-17 and deployed ~19:54 MSK (master 34e46cb, tests 558/558 locally and in a server copy; backup /root/predeploy-58-20261217-1951): found in the first live test of step 1 — an answer right after a router-opened order opened a duplicate, and the old-quote question was skipped. Real-model check 105 calls PASS, $0.04.
 #59 fixed 2026-12-17 and deployed ~20:40 MSK (master 3a6a9bb, tests 563/563 locally and in a server copy; backup /root/predeploy-59-20261217-2040): found in the 20:01 MSK live test — the #58 rule blocked a clear request for other work and Irina promised «Завожу новый заказ» without opening it; a clear request for a different kind of work now passes the rule, and the client is no longer told about internal steps (owner's decision).
-#60 open (design agreed 2026-12-17): order details handled by code — one read call returns structured data, code decides the next step, ready-made questions; replaces #53 for the details stage. Step 1 (the read call) in progress.
+#60 open (design agreed 2026-12-17): order details handled by code — one read call returns structured data, code decides the next step, ready-made questions; replaces #53 for the details stage. Step 1 (the read call) built 2026-12-17, real-model check PASS 83/84 (1 soft), not wired into the dialogue.

@@ -97,7 +97,7 @@ CASES = [
      {"work_type": "реферат", "topic": "истори"}),
     ("live59: не нужна курсовая (та же)", [SOCIOLOGY, COURSE], "C", LIVE_TAIL,
      "не нужна курсовая, отдельным заказом. Тема: влияние цифрового маркетинга на поведение потребителей",
-     {"details", "other", "question"}, "any", {}),
+     {"details", "other", "question", "cancel"}, "any", {}),   # «не нужна» буквально — отмена; код переспросит
     ("live58: срок сразу после нового заказа", [SOCIOLOGY, COURSE_NEW], "C", LIVE_TAIL[:2],
      "к 25 декабря", {"details"}, "C", {"deadline": date_ahead(12, 25)}),
     ("ответ: 70%", [SOCIOLOGY, COURSE], "C", LIVE_TAIL, "70%", {"details"}, "C", {"originality": "70"}),
@@ -185,7 +185,10 @@ def verdict(result, kinds: set[str], want_order, want_fields: dict) -> tuple[str
         if kinds == {reader.NEW_WORK}:
             return "MISSED_NEW", ""
         return "SOFT", f"вид {result.kind}"
-    if want_order != "any" and result.kind != reader.NEW_WORK and result.order_id != want_order:
+    if result.kind == reader.CANCEL and want_order not in ("any", None):
+        if want_order not in result.cancel_order_ids:
+            return "WRONG_ORDER", f"отмена {result.cancel_order_ids}, нужно {want_order}"
+    elif want_order != "any" and result.kind != reader.NEW_WORK and result.order_id != want_order:
         return "WRONG_ORDER", f"заказ {result.order_id}, нужно {want_order}"
     problem = field_problem(result.fields, want_fields)
     return problem if problem else ("ok", "")

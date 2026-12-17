@@ -153,6 +153,26 @@ class ReadCall(unittest.TestCase):
             self.assertIsNone(self.run_read())
 
 
+class FileOnly(ReadCall):
+    """Реальная модель 2026-12-17 по голому файлу записывала methodics («нет», «прислан файл metod.pdf»)."""
+
+    def run_with(self, text, fields):
+        self.fake(read_resp(kind="details", order_id="C", question="", fields=fields))
+        session = {"order_id": "C", "status": "collecting", "messages": [{"role": "user", "content": text}]}
+        return asyncio.run(agent._read_message("irina", 4242, session, [COURSE], "t1"))
+
+    def test_file_alone_never_fills_methodics(self):
+        r = self.run_with("[Клиент прислал файл: metod.pdf]", {"methodics": "методичка в файле metod.pdf",
+                                                                "page_count": 20})
+        self.assertEqual(r.fields, {"page_count": 20})
+        r = self.run_with("[Клиент прислал файл: a.pdf]\n[Клиент прислал файл: b.docx]", {"methodics": "нет"})
+        self.assertEqual(r.fields, {})
+
+    def test_file_with_words_still_can(self):
+        r = self.run_with("вот методичка [Клиент прислал файл: metod.pdf]", {"methodics": "есть, в файле metod.pdf"})
+        self.assertEqual(r.fields, {"methodics": "есть, в файле metod.pdf"})
+
+
 class NotWiredYet(unittest.TestCase):
     """Шаг 1 ничего не меняет в диалоге: чтение ещё не вызывается из _process_message."""
 
