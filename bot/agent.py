@@ -2977,6 +2977,18 @@ async def _write_reply(persona_key: str, persona_name: str, chat_id: int, sessio
     return text.rstrip(".")
 
 
+def _drop_trailing_question(text: str) -> str:
+    """«Ответ. Подскажите срок?» → «Ответ»: о деталях спрашивает код, с пометкой asked (на живой модели
+    пишущий иногда добавляет свой вопрос, и счёт вопросов сбивался). Весь текст — вопрос → ""."""
+    text = text.strip()
+    while text.endswith("?"):
+        cut = max(text.rfind(ch, 0, len(text) - 1) for ch in ".!?…\n")
+        if cut < 0:
+            return ""
+        text = text[:cut + 1].strip()
+    return text.rstrip(".")
+
+
 def _with_lead(lead: str, text: str, mark: str = ".") -> str:
     return f"{lead}{mark} {text}" if lead else text
 
@@ -3021,10 +3033,10 @@ async def _collect_reply(persona_key: str, persona_name: str, chat_id: int, user
         answer = await _write_reply(persona_key, persona_name, chat_id, session, orders, plan, turn_id)
         if answer is None:
             return None, None
-        answer = _with_lead(greeting, answer)
-        if answer.endswith("?"):
-            return answer, None     # модель сама спросила — второй вопрос в одно сообщение не добавляем
-        return f"{answer}\n\n{question}", plan.field
+        statement = _drop_trailing_question(answer)
+        if not statement:
+            return _with_lead(greeting, answer), None   # весь ответ — встречный вопрос модели: второй не добавляем
+        return f"{_with_lead(greeting, statement)}\n\n{question}", plan.field
     if greeting:
         lead, mark = greeting, "."
     elif plan.same_work:

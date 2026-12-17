@@ -2738,7 +2738,7 @@ Real questions stay (whether an old quoted order is still needed; «измени
 - Tests: `tests/test_router.py` (`Live17Evening` with the live message verbatim, `NoInternalSteps`);
   full suite 563/563.
 
-## 60. Order details handled by code: the model reads and writes, the code decides (replaces #53 for the details stage) — OPEN (design agreed 2026-12-17; steps 1–3 built, offline tests, not deployed)
+## 60. Order details handled by code: the model reads and writes, the code decides (replaces #53 for the details stage) — OPEN (design agreed 2026-12-17; steps 1–3 built, real-model check PASS, not deployed)
 
 **Why.** #52, #58 and #59 are one problem. One client message passes through about six steps: the
 keyword pattern, the classification call, the router table, a note in the state block, the main model
@@ -2882,9 +2882,20 @@ Real-model check 2026-12-17 (28 messages × 3 runs, server temp copy, production
   model, last field → price loop, the 2026-12-17 evening case (a new реферат next to a quote and a course paper),
   same work again, replace instead of a quote, every detail at once → only the referral question, payment
   and failed read → old loop.
-- Not verified: the real model. Next: the whole-conversation check on the real model (scripted client
-  messages through the real handler on a server temp copy), then deploy with the switch off, turn it on,
-  reset the test chat (backup and the owner's yes) and test live.
+- Real-model check 2026-12-17 (`scripts/collect_check.py`, server temp copy, `qwen/qwen3.7-plus`): 8 scripted
+  conversations (full курсовая to the price, hello only, a price question mid-way, a deadline in words, every
+  detail at once, a technical topic, the evening case with a new реферат next to a quote, the same course
+  paper again). First run found one real problem: the model answering a question sometimes added its own
+  question («…пару деталей. Подскажите, к какому числу нужен реферат?»), so the code's tagged question was
+  left out and the ask count went wrong. Fix: `_drop_trailing_question` cuts the model's trailing question and
+  the code asks its own (test added). After the fix: 2 runs, 46/46 turns pass, no internal-step wording, no
+  amounts before the price, $0.055 in total. Not a bug: a курсовая is never asked its volume (the price list
+  assumes the standard 40 pages and the quote says so).
+- Seen in the check, not fixed: «реферат по истории нужен» saves the topic as «история» (a subject, not a
+  topic), so the topic question is skipped; when the client then names the topic it replaces or is merged
+  with it («история, реформы Петра I»). Needs a reader rule (a school subject alone is not a topic).
+- Next: deploy with the switch off, turn it on, reset the test chat (backup and the owner's yes) and test
+  live.
 - Known gaps: `ask_which` does not keep the fields of that message (the client's next answer «по курсовой»
   carries none); a client cancelling a quoted order is only logged (needs the owner's decision on a
   «cancelled» status); replies of the old loop carry no `asked` tags, so in a chat started before the switch

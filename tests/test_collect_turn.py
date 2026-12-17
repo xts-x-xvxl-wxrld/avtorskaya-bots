@@ -135,6 +135,25 @@ class Details(CollectHarness):
         self.assertIn("Маркетинг в соцсетях", writer[-1]["content"], "и всё состояние заказа")
         self.assertEqual(session["messages"][-1]["asked"], "deadline")
 
+    async def test_models_own_trailing_question_is_replaced_by_the_codes(self):
+        """Живая модель (проверка шага 3): «…пару деталей. Подскажите, к какому числу нужен реферат?» —
+        вопрос задаёт код, с пометкой, иначе счёт вопросов сбивается."""
+        self.seed_course()
+        event, session = await self.run_turn(
+            "А сколько примерно стоит?",
+            read(reader.QUESTION, order_id="C", question="сколько стоит"),
+            text_resp("Чтобы назвать стоимость, нужно узнать ещё пару деталей. Подскажите, к какому числу нужна работа?"))
+        self.assertEqual(self.reply(event), "Чтобы назвать стоимость, нужно узнать ещё пару деталей\n\n"
+                         + phrases.ask("deadline", "Курсовая", 1))
+        self.assertEqual(session["messages"][-1]["asked"], "deadline")
+
+    def test_drop_trailing_question(self):
+        self.assertEqual(agent._drop_trailing_question("Ответ. Вопрос?"), "Ответ")
+        self.assertEqual(agent._drop_trailing_question("Ответ! Да? Вопрос?"), "Ответ!")
+        self.assertEqual(agent._drop_trailing_question("Строка\nВопрос?"), "Строка")
+        self.assertEqual(agent._drop_trailing_question("Только вопрос?"), "")
+        self.assertEqual(agent._drop_trailing_question("Без вопроса."), "Без вопроса")
+
     async def test_model_narration_is_not_sent_turn_goes_the_old_way(self):
         self.seed_course()
         event, _ = await self.run_turn(
