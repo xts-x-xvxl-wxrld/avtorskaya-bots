@@ -2703,7 +2703,7 @@ question right after a new order had been opened.
   Тема — …» right after the order was opened is still `new_order` in all 3 runs; the code rule kept it
   from opening a second order (GUARDED).
 
-## 59. Live: a clear request for other work opened nothing (the #58 rule), Irina promised «Завожу новый заказ»; the client must not hear about internal steps — FIXED 2026-12-17 (offline tests, not deployed)
+## 59. Live: a clear request for other work opened nothing (the #58 rule), Irina promised «Завожу новый заказ»; the client must not hear about internal steps — FIXED 2026-12-17; DEPLOYED 2026-12-17 ~20:40 MSK
 
 Live test 2026-12-17 ~20:01 MSK, Irina, production on 34e46cb (#58), the same chat. The order in focus
 was the duplicate course-paper order from #58: `collecting`, one client message («к 25 декабря»)
@@ -2769,4 +2769,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #53 open (design for review, not built): a code-side router — one classification call per message, a stage × intent table in code calls the existing actions, the model only writes the reply; built step by step (new orders, which order, money with owner sign-off, corrections, clean-up), each proven on a real-model scenario set with a zero-wrong-action bar before release (no shadow period: no live traffic yet).
 #53 step 1 (new orders) built 2026-12-16 and deployed 2026-12-17 ~02:11 MSK (master 4ae60c9; real-model check 93/93); this fixes #52. #54–#57 open.
 #58 fixed 2026-12-17 and deployed ~19:54 MSK (master 34e46cb, tests 558/558 locally and in a server copy; backup /root/predeploy-58-20261217-1951): found in the first live test of step 1 — an answer right after a router-opened order opened a duplicate, and the old-quote question was skipped. Real-model check 105 calls PASS, $0.04.
-#59 fixed 2026-12-17 (offline tests 563/563, not deployed): found in the 20:01 MSK live test — the #58 rule blocked a clear request for other work and Irina promised «Завожу новый заказ» without opening it; a clear request for a different kind of work now passes the rule, and the client is no longer told about internal steps (owner's decision).
+#59 fixed 2026-12-17 and deployed ~20:40 MSK (master 3a6a9bb, tests 563/563 locally and in a server copy; backup /root/predeploy-59-20261217-2040): found in the 20:01 MSK live test — the #58 rule blocked a clear request for other work and Irina promised «Завожу новый заказ» without opening it; a clear request for a different kind of work now passes the rule, and the client is no longer told about internal steps (owner's decision).
