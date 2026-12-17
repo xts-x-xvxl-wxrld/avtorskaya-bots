@@ -2679,6 +2679,8 @@ _INTENT_SYSTEM = """Ты — модуль разбора сообщений в �
 - payment — клиент сообщает, что оплатил, или присылает чек об оплате.
 - other — приветствие без просьбы, благодарность, ругань, непонятное, всё остальное. Файл без пояснений — other.
 
+Метка — только для ПОСЛЕДНЕГО сообщения клиента; прежние реплики — лишь контекст. Просьба о новой работе, которую клиент написал раньше и менеджер уже принял («новый заказ заведён», «оформлю отдельным заказом»), второй раз не считается: следующий ответ клиента на вопрос менеджера по этому заказу (срок, тема, объём, оригинальность, требования — «к 25 декабря», «70%», «15 страниц») — existing_order. Заказ, о котором сейчас идёт разговор, помечен в списке «сейчас разговор о нём».
+
 Если сомневаешься, выбирать ли new_order, — не выбирай его: лишний пустой заказ хуже, чем уточняющий вопрос менеджера."""
 
 
@@ -2697,7 +2699,7 @@ def _intent_tools() -> list[dict]:
     }]
 
 
-def _intent_messages(history: list[dict], orders: list[dict]) -> list[dict]:
+def _intent_messages(history: list[dict], orders: list[dict], focus_id: str | None = None) -> list[dict]:
     """Запрос разбора: статичная инструкция (system, кешируется), в user — открытые заказы и последние
     реплики; последняя — новое сообщение клиента (оно уже дописано в history)."""
     labels = _order_labels(orders)
@@ -2706,7 +2708,8 @@ def _intent_messages(history: list[dict], orders: list[dict]) -> list[dict]:
         topic = (o.get("collected") or {}).get("topic")
         lines.append(f"- «{labels.get(o.get('order_id'), 'заказ')}»"
                      + (f", тема: {topic}" if topic else "")
-                     + f", стадия: {_STATUS_HUMAN.get(o.get('status'), o.get('status'))}")
+                     + f", стадия: {_STATUS_HUMAN.get(o.get('status'), o.get('status'))}"
+                     + (" — сейчас разговор о нём" if focus_id and o.get("order_id") == focus_id else ""))
     return [
         {"role": "system", "content": _INTENT_SYSTEM},
         {"role": "user", "content": (
@@ -2729,7 +2732,7 @@ async def _classify_intent(persona_key: str, chat_id: int, session: dict, orders
     try:
         # retries_left=[0]: при лимите запросов не ждём бэкофф ради разбора — ход идёт как есть
         response = await _chat_with_rate_limit_retry(
-            _intent_messages(session["messages"], orders), _intent_tools(), "required", [0], meta,
+            _intent_messages(session["messages"], orders, session.get("order_id")), _intent_tools(), "required", [0], meta,
             purpose="intent",
         )
         tool_calls = response.choices[0].message.tool_calls or []
@@ -2778,6 +2781,32 @@ def _router_should_classify(user_text: str, session: dict, orders: list[dict]) -
     return True
 
 
+# Сколько сообщений клиента заказ в фокусе ещё считается «только что открытым»: в живом тесте
+# 2026-12-17 ответ «к 25 декабря» сразу после «нужна курсовая, отдельным заказом» разбор принял за
+# новую работу, и код открыл второй заказ на ту же курсовую. Пока по свежему заказу идёт сбор
+# данных, новый заказ код не открывает; если клиенту правда нужна ещё работа, модель переспросит.
+FRESH_ORDER_CLIENT_MSGS = 2
+
+
+def _fresh_focus_order(session: dict) -> str | None:
+    """id заказа в фокусе, если он в сборе данных и к нему отнесено от 1 до FRESH_ORDER_CLIENT_MSGS
+    прежних сообщений клиента (последнее, ещё не помеченное, — текущее)."""
+    oid = session.get("order_id")
+    if not oid or session.get("status") != "collecting":
+        return None
+    n = sum(1 for m in session["messages"][:-1] if m.get("role") == "user" and m.get("order") == oid)
+    return oid if 1 <= n <= FRESH_ORDER_CLIENT_MSGS else None
+
+
+def _quote_question(order_ids: list[str], labels: dict[str, str]) -> str:
+    """Вопрос клиенту про неоплаченный расчёт после открытия нового заказа (вопрос 5 владельца, #53).
+    Дописывает код: в живом тесте 2026-12-17 модель просьбу из блока состояния пропустила."""
+    names = ", ".join(f"«{labels.get(oid, 'заказ')}»" for oid in order_ids)
+    if len(order_ids) == 1:
+        return f"Уточните, пожалуйста: заказ {names}, по которому уже названа цена, Вам ещё актуален?"
+    return f"Уточните, пожалуйста: заказы {names}, по которым уже названа цена, Вам ещё актуальны?"
+
+
 def _quoted_names(order_ids: list[str], labels: dict[str, str]) -> str:
     names = [f"«{labels.get(oid, 'заказ')}»" for oid in order_ids]
     return ("заказу " if len(names) == 1 else "заказам ") + ", ".join(names)
@@ -2793,8 +2822,8 @@ def _router_note(decision: "router.Decision", labels: dict[str, str]) -> str:
                      f"{_quoted_names(decision.in_collecting, labels)} "
                      "всё остаётся как было.")
         if decision.unpaid_quotes:
-            note += (f" По {_quoted_names(decision.unpaid_quotes, labels)} цена уже названа, но не оплачена — "
-                     "в этом же ответе коротко спроси, нужен ли он клиенту ещё.")
+            note += (f" По {_quoted_names(decision.unpaid_quotes, labels)} цена уже названа, но не оплачена: "
+                     "сам о нём не спрашивай — вопрос, нужен ли он ещё, система допишет к твоему ответу.")
         return note
     if decision.action == router.FOCUS_EMPTY:
         return "новый заказ у клиента уже открыт и в фокусе — собирай по нему данные."
@@ -2911,12 +2940,13 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     # bot/router.py, а не регулярка и не модель. Иначе (выключен, нечего решать, сбой разбора) — как раньше.
     router_decided = False
     router_note = ""
+    quote_question = ""   # дописывается к ответу, если маршрутизатор открыл заказ рядом с расчётом
     if ROUTER_NEW_ORDERS and MESSAGE_INTENT and _router_should_classify(user_text, session, orders_now):
         intent = await _classify_intent(persona_key, chat_id, session, orders_now, turn_id)
         logger.info("message_intent persona=%s chat=%s intent=%s", persona_key, chat_id, intent)
         if intent is not None:
             router_decided = True
-            decision = router.decide_new_order(intent, orders_now)
+            decision = router.decide_new_order(intent, orders_now, _fresh_focus_order(session))
             labels_now = _order_labels(orders_now)
             logger.info("router_decision persona=%s chat=%s intent=%s stage=%s action=%s",
                         persona_key, chat_id, intent, session["status"], decision.action)
@@ -2929,6 +2959,8 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
                 if _switch_to_order(persona_key, chat_id, session, decision.target) is not None:
                     decision = router.Decision(router.NONE)
             router_note = _router_note(decision, labels_now)
+            if decision.action == router.OPEN and decision.unpaid_quotes:
+                quote_question = _quote_question(decision.unpaid_quotes, labels_now)
     if not router_decided:
         open_new_by = "regex" if _wants_new_order(user_text, session, orders_now) else None
     if (open_new_by is None and not router_decided and not ROUTER_NEW_ORDERS
@@ -2948,7 +2980,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         result = _tool_start_new_order(persona_key, chat_id, session)
         if result.get("error"):
             logger.warning("auto_new_order persona=%s chat=%s failed: %s", persona_key, chat_id, result["error"])
-            router_decided, router_note = False, ""   # не открылся — пусть модель решает как раньше
+            router_decided, router_note, quote_question = False, "", ""   # не открылся — решает модель, как раньше
         else:
             logger.info("auto_new_order persona=%s chat=%s from=%s to=%s by=%s",
                         persona_key, chat_id, previous, session.get("order_id"), open_new_by)
@@ -3513,6 +3545,8 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         reply_text = _strip_order_labels(reply_text)     # «[эссе] Принято» → «Принято» (issues.md #48)
         # «Вызываю подтверждение оплаты» клиенту не уходит (issues.md #49)
         reply_text = _strip_tool_talk(reply_text) or "Секунду, уточню детали и вернусь с ответом."
+        if quote_question and not reply_text.startswith("Секунду"):
+            reply_text = f"{reply_text}\n\n{quote_question}"
         mark_bot_send(persona_key, chat_id)
         sent = await event.respond(reply_text)
         reply_msg = {"role": "assistant", "content": reply_text}

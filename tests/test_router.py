@@ -276,5 +276,90 @@ class RouterFallback(RouterHarness):
                 self.assertEqual(self.decisions(), [])
 
 
+class RouterTableFreshOrder(unittest.TestCase):
+    def test_new_order_while_a_fresh_order_is_collected_does_nothing(self):
+        d = router.decide_new_order("new_order", [o("S", "quoted", SOCIOLOGY), o("C", "collecting", COURSE_NEW)],
+                                    fresh_focus="C")
+        self.assertEqual(d.action, router.NONE)
+
+    def test_fresh_flag_only_counts_for_a_collecting_order(self):
+        d = router.decide_new_order("new_order", [o("S", "quoted", SOCIOLOGY)], fresh_focus="S")
+        self.assertEqual(d.action, router.OPEN)
+
+
+COURSE_NEW = {"work_type": "курсовая", "topic": "Влияние цифрового маркетинга на поведение потребителей"}
+# Дословно из живого теста 2026-12-17 (первый ход после выкладки шага 1)
+LIVE17_ASK = "Мне нужна курсовая, отдельным заказом. Тема: влияние цифрового маркетинга на поведение потребителей"
+LIVE17_REPLY = "Хорошо, новый заказ заведён\n\nПодскажите, к какому числу нужна курсовая"
+LIVE17_DEADLINE = "к 25 декабря"
+
+
+class Live17(RouterHarness):
+    """Живой тест 2026-12-17: на ответ «к 25 декабря» код открыл второй заказ на ту же курсовую, а
+    вопрос про неоплаченный расчёт модель пропустила."""
+
+    def chat_after_first_turn(self, extra_client_msgs=0):
+        self.order("P", PHILOSOPHY, "completed", price=1500, prepaid_amount=750)
+        self.order("S", SOCIOLOGY, "quoted", price=1200)
+        history = [{"role": "user", "content": LIVE_ASK, "order": "S"},
+                   {"role": "assistant", "content": LIVE_ASK_REPLY, "order": "S"},
+                   {"role": "user", "content": LIVE17_ASK, "order": "C"},
+                   {"role": "assistant", "content": LIVE17_REPLY, "order": "C"}]
+        for i in range(extra_client_msgs):
+            history += [{"role": "user", "content": f"ответ {i}", "order": "C"},
+                        {"role": "assistant", "content": "Записала. Что ещё?", "order": "C"}]
+        self.order("C", COURSE_NEW, "collecting", focus="C", history=history)
+
+    async def test_deadline_answer_does_not_open_a_second_order(self):
+        self.chat_after_first_turn()
+        event, session = await self.run_turn(LIVE17_DEADLINE, classify("new_order"), tool_resp("start_new_order"),
+                                             text_resp("Поняла, ориентируемся на 25 декабря"))
+        self.assertEqual(session["order_id"], "C")
+        self.assertEqual(len(db.list_chat_orders("irina", CHAT)), 3, "философия, расчёт и одна курсовая")
+        self.assertEqual(self.decisions(), [("new_order", "none")])
+        self.assertIn(REFUSED, self.calls[-1]["last_tool"], "и модель второй заказ не открыла")
+
+    async def test_after_the_fresh_window_clear_new_work_opens_again(self):
+        self.chat_after_first_turn(extra_client_msgs=agent.FRESH_ORDER_CLIENT_MSGS)
+        event, session = await self.run_turn("И ещё нужен реферат по истории, это отдельно", classify("new_order"),
+                                             text_resp("Хорошо, реферат оформлю отдельно. Какая тема?"))
+        self.assertNotIn(session["order_id"], ("P", "S", "C"))
+
+    async def test_request_marks_the_order_in_focus(self):
+        self.chat_after_first_turn()
+        await self.run_turn(LIVE17_DEADLINE, classify("existing_order"), text_resp("Поняла. Какая оригинальность?"))
+        request = self.intent_calls()[0][1]["content"]
+        self.assertRegex(request, r"«курсовая».*сейчас разговор о нём")
+        self.assertNotRegex(request, r"социальн[^\n]*сейчас разговор о нём")
+        self.assertIn("только для ПОСЛЕДНЕГО сообщения", agent._INTENT_SYSTEM)
+
+
+class QuoteQuestion(RouterHarness):
+    """Вопрос 5 владельца: про неоплаченный расчёт спрашивает код, а не модель по подсказке."""
+
+    async def test_question_is_added_to_the_reply_and_the_history(self):
+        self.chat_52()
+        event, session = await self.run_turn(LIVE17_ASK, classify("new_order"), text_resp(LIVE17_REPLY))
+        self.assertEqual(len(event.sent), 1, "одним сообщением")
+        sent = event.sent[0]
+        self.assertTrue(sent.startswith(LIVE17_REPLY))
+        self.assertTrue(sent.endswith("по которому уже названа цена, Вам ещё актуален?"))
+        self.assertIn("«эссе: Социальные сети и одиночество»", sent)
+        self.assertEqual(session["messages"][-1]["content"], sent)
+        self.assertIn("система допишет", self.chat_state(), "модель знает, что спрашивать не надо")
+
+    async def test_no_question_without_a_quote(self):
+        self.order("A", PHILOSOPHY, "in_progress", focus="A", price=1500, prepaid_amount=750)
+        event, session = await self.run_turn("Можно заказать ещё одну работу?", classify("new_order"),
+                                             text_resp("Конечно! Какая работа нужна?"))
+        self.assertEqual(event.sent, ["Конечно! Какая работа нужна?"])
+
+    async def test_no_question_when_the_router_opened_nothing(self):
+        self.chat_52()
+        event, session = await self.run_turn("Дороговато", classify("existing_order"),
+                                             tool_resp("offer_decline_discount"), text_resp("Могу предложить скидку"))
+        self.assertNotIn("актуален", event.sent[-1])
+
+
 if __name__ == "__main__":
     unittest.main()

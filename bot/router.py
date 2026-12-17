@@ -7,6 +7,8 @@
 | Метка разбора | Заказы клиента                              | Действие                                   |
 |---------------|---------------------------------------------|--------------------------------------------|
 | new_order     | есть пустой заказ в сборе данных            | focus_empty: перейти на него, новый не нужен |
+| new_order     | в фокусе заказ в сборе данных, открытый на  | none: клиент отвечает про него (живой тест    |
+|               | одном из двух прошлых сообщений клиента     | 2026-12-17: «к 25 декабря» открыло дубль)     |
 | new_order     | любые другие                                | open: открыть новый заказ; ответ говорит, что |
 |               |                                             | прежний в сборе остаётся (вопрос 1 владельца) |
 |               |                                             | и спрашивает, нужен ли неоплаченный расчёт   |
@@ -42,11 +44,14 @@ def _is_empty(order: dict) -> bool:
     return order.get("status") == COLLECTING and not any((order.get("collected") or {}).values())
 
 
-def decide_new_order(intent: str | None, orders: list[dict]) -> Decision:
-    """Строка таблицы для метки разбора и заказов клиента (см. docstring модуля)."""
+def decide_new_order(intent: str | None, orders: list[dict], fresh_focus: str | None = None) -> Decision:
+    """Строка таблицы для метки разбора и заказов клиента (см. docstring модуля). fresh_focus — id
+    заказа в фокусе, если он в сборе данных и открыт совсем недавно (agent._fresh_focus_order)."""
     ids = [o.get("order_id") for o in orders]
     quotes = [oid for o, oid in zip(orders, ids) if oid and o.get("status") in QUOTE_STATUSES]
     if intent == "new_order":
+        if fresh_focus and any(oid == fresh_focus and o.get("status") == COLLECTING for o, oid in zip(orders, ids)):
+            return Decision(NONE, target=fresh_focus)
         empty = next((oid for o, oid in zip(orders, ids) if oid and _is_empty(o)), None)
         if empty:
             return Decision(FOCUS_EMPTY, target=empty)

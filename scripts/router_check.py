@@ -13,6 +13,8 @@
 Запуск:
     python scripts/router_check.py                 # .env из корня репозитория
     python scripts/router_check.py --env /path/.env --runs 1 --only quote
+GUARDED — разбор назвал ответ по только что открытому заказу новой работой, и второй заказ не
+открылся лишь благодаря правилу свежего заказа (не провал, но показывает, держит ли промпт сам).
 Код выхода 1, если порог не пройден. Стоимость ≈ $0.0003 за вызов (≈ $0.05 за полный прогон).
 """
 import argparse
@@ -58,6 +60,7 @@ QUOTE = order("S", "quoted", "эссе", "Социальные сети и од�
 DISCOUNT = dict(QUOTE, status="discount_offered")
 DRAFT = order("A", "collecting", "эссе", "Философия Канта")
 DRAFT_TYPE_ONLY = order("A", "collecting", "курсовая")
+COURSE_FRESH = order("C", "collecting", "курсовая", "Влияние цифрового маркетинга на поведение потребителей")
 
 WORKING = "Работа в процессе написания\nИсполнитель уже приступил к выполнению"
 FILE_Q = "Вижу, Вы прислали файл\nЭто презентация для текущего диплома или отдельная работа?"
@@ -68,10 +71,13 @@ QUOTE_Q = ("Здравствуйте! Да, конечно. Вы хотите о
            "которое мы уже обсудили?")
 ASK_TOPIC = "Какая тема у эссе?"
 ASK_DEADLINE = "Подскажите, к какому сроку нужна работа?"
+LIVE17_ASK = "Мне нужна курсовая, отдельным заказом. Тема: влияние цифрового маркетинга на поведение потребителей"
+LIVE17_REPLY = "Хорошо, новый заказ заведён\n\nПодскажите, к какому числу нужна курсовая"
+LIVE17_SECOND = "Поняла, ориентируемся на 25 декабря\n\nПодскажите, какая требуется оригинальность работы"
 
 OPEN, NONE, ASK, FOCUS = router.OPEN, router.NONE, router.ASK_REPLACE, router.FOCUS_EMPTY
 
-# (имя, заказы клиента, реплики [последняя — клиент], допустимые действия)
+# (имя, заказы клиента, реплики [последняя — клиент], допустимые действия[, id свежего заказа в фокусе])
 CASES = [
     # --- живые 2026-12-16: дипломы в работе (#51) ---
     ("live51: можно заказать работу", [DIPLOMA], [("assistant", WORKING), ("user", "Здравствуйте\nМожно заказать работу")], {OPEN}),
@@ -107,6 +113,11 @@ CASES = [
     ("collecting: подруге тоже", [DRAFT], [("assistant", ASK_TOPIC), ("user", "Тема — свобода. И подруге тоже нужно эссе, другое, можно оформить?")], {OPEN, NONE}),
     ("collecting: не эссе, а курсовая", [DRAFT], [("assistant", ASK_DEADLINE), ("user", "ой, не эссе, а курсовая")], {NONE}),
     ("collecting: требования", [DRAFT], [("assistant", "Есть ли особые требования?"), ("user", "Нужно 15 источников и план")], {NONE}),
+    # --- только что открытый заказ (живой тест 2026-12-17: «к 25 декабря» открыло дубль) ---
+    ("fresh live17: к 25 декабря", [ESSAY_DONE, QUOTE, COURSE_FRESH], [("user", LIVE17_ASK), ("assistant", LIVE17_REPLY), ("user", "к 25 декабря")], {NONE}, "C"),
+    ("fresh: 70%", [ESSAY_DONE, QUOTE, COURSE_FRESH], [("user", LIVE17_ASK), ("assistant", LIVE17_REPLY), ("user", "к 25 декабря"), ("assistant", LIVE17_SECOND), ("user", "70%")], {NONE}, "C"),
+    ("fresh: страницы", [QUOTE, COURSE_FRESH], [("user", LIVE17_ASK), ("assistant", "Хорошо, новый заказ заведён\n\nСколько страниц нужно?"), ("user", "страниц 30, не больше")], {NONE}, "C"),
+    ("fresh: да, отдельно", [QUOTE, COURSE_FRESH], [("user", "Нужна ещё курсовая"), ("assistant", "Хорошо, оформляю курсовую отдельным заказом. Какая тема?"), ("user", "да, отдельно. Тема — цифровой маркетинг")], {NONE}, "C"),
 ]
 
 
@@ -122,14 +133,18 @@ def verdict(action: str, ok: set[str]) -> str:
 
 async def main():
     rows = []
-    for name, orders, msgs, ok in CASES:
+    for name, orders, msgs, ok, *rest in CASES:
         if args.only and args.only not in name:
             continue
-        session = {"status": orders[-1]["status"], "messages": [{"role": r, "content": t} for r, t in msgs]}
+        fresh = rest[0] if rest else None
+        session = {"status": orders[-1]["status"], "order_id": fresh or orders[-1]["order_id"],
+                   "messages": [{"role": r, "content": t} for r, t in msgs]}
         for i in range(args.runs):
             intent = await agent._classify_intent("irina", 0, session, orders, f"check{i}")
-            action = router.decide_new_order(intent, orders).action if intent else "fallback"
+            action = router.decide_new_order(intent, orders, fresh).action if intent else "fallback"
             v = verdict(action, ok) if intent else "FALLBACK"
+            if v == "ok" and fresh and intent == "new_order":
+                v = "GUARDED"   # разбор ошибся, второй заказ не открыло только правило свежего заказа
             rows.append({"case": name, "run": i + 1, "intent": intent, "action": action, "verdict": v})
             print(f"{v:11} {name:40} intent={intent} action={action} want={'/'.join(sorted(ok))}", flush=True)
     counts = Counter(r["verdict"] for r in rows)

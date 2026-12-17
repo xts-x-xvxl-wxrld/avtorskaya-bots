@@ -2662,6 +2662,47 @@ full traceback in the log each time. Others still get theirs (the loop continues
 admin «попросите … нажать Start»), and skip them until they write to the bot. Adding a column is a
 schema change (owner's yes); unsubscribing (`subscribed = 0`) needs none.
 
+## 58. Router step 1, live: an answer right after the new order opened a second one; the quote question was skipped — FIXED 2026-12-17 (offline tests, not deployed)
+
+Live test 2026-12-17 ~19:06 MSK, Irina, production on 4ae60c9 (#53 step 1), the #52 chat (completed
+philosophy essay, sociology essay `quoted` at 1200 ₽).
+
+1. «Мне нужна курсовая, отдельным заказом. Тема: влияние цифрового маркетинга на поведение
+   потребителей» → `new_order`, `stage=quoted`, `action=open`. The new order opened, field capture
+   wrote the work type and topic into it, the quote stayed as it was. Reply: «Хорошо, новый заказ
+   заведён / Подскажите, к какому числу нужна курсовая». The #52 case works. **But** the reply did
+   not ask whether the quote is still needed, although the state block told the model to ask
+   (owner's question 5).
+2. «к 25 декабря» → again `new_order` (the classifier read the previous client message, still in the
+   dialog tail, as the request), `stage=collecting`, `action=open`: **a second course-paper order**
+   opened, and field capture copied work type, topic and deadline into it. The client saw a normal
+   reply («Поняла, ориентируемся на 25 декабря…»), so it went unnoticed in the chat. The chat now has
+   two `collecting` course-paper orders (test data, left as it is).
+
+**Why the pre-release check missed it:** none of the 31 scenarios was an answer to the manager's
+question right after a new order had been opened.
+
+**Fixed:**
+- *Code rule* (`router.decide_new_order(..., fresh_focus)`, `agent._fresh_focus_order`): while the
+  order in focus is `collecting` and only 1–2 earlier client messages belong to it
+  (`FRESH_ORDER_CLIENT_MSGS = 2`), `new_order` does nothing. If the client really wants yet another
+  work that early, the model's own `start_new_order` is refused as on any router-decided turn and the
+  model asks; the next answer opens it.
+- *Classifier prompt:* the label is for the last message only; a request the manager already accepted
+  does not count again; answers to the manager's questions about that order (deadline, topic,
+  volume, originality) are `existing_order`. The request marks the order in focus («сейчас разговор
+  о нём»).
+- *Quote question in code:* when the router opens an order next to an unpaid quote, the code appends
+  «Уточните, пожалуйста: заказ «…», по которому уже названа цена, Вам ещё актуален?» to the reply
+  (same message, saved in history). The state block now tells the model not to ask it itself.
+- Tests: `tests/test_router.py` (`Live17`, `QuoteQuestion`, `RouterTableFreshOrder`), the live
+  messages verbatim; full suite 558/558.
+- Real-model check, `scripts/router_check.py` with 4 new «fresh order» scenarios (35 × 3 runs, server
+  temp copy, production model): **PASS, 102 ok + 3 GUARDED, $0.0365**. «к 25 декабря», «70%» and
+  «страниц 30» are now `existing_order` in every run (the prompt fix holds on its own). «да, отдельно.
+  Тема — …» right after the order was opened is still `new_order` in all 3 runs; the code rule kept it
+  from opening a second order (GUARDED).
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -2691,3 +2732,5 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #51 fixed 2026-12-16 (offline tests 526/526, not deployed): found in the 2026-12-16 live test; a short classification call opens the new order when the keyword pattern misses the request; payment labels are only logged. Real-model check on 30 messages (38 calls): all labels acceptable, $0.01 in total. Deployed 2026-12-16 ~23:46 MSK (master c10b367, tests 526/526; backup /root/predeploy-51-20261216-2344).
 #52 open: found in the 2026-12-16 evening live test (after the #51 deploy): with a quoted order open, the classification does not run and the model narrates «Завожу новый заказ» without opening it. To be fixed as step 1 of #53.
 #53 open (design for review, not built): a code-side router — one classification call per message, a stage × intent table in code calls the existing actions, the model only writes the reply; built step by step (new orders, which order, money with owner sign-off, corrections, clean-up), each proven on a real-model scenario set with a zero-wrong-action bar before release (no shadow period: no live traffic yet).
+#53 step 1 (new orders) built 2026-12-16 and deployed 2026-12-17 ~02:11 MSK (master 4ae60c9; real-model check 93/93); this fixes #52. #54–#57 open.
+#58 fixed 2026-12-17 (offline tests 558/558, not deployed): found in the first live test of step 1 — an answer right after a router-opened order opened a duplicate, and the old-quote question was skipped. Real-model check 105 calls PASS, $0.04.
