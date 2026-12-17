@@ -14,7 +14,7 @@ from pathlib import Path
 from openai import RateLimitError
 from telethon.events import NewMessage
 
-from . import ai_client, db, router, sheets, usage
+from . import ai_client, db, reader, router, sheets, usage
 from .pricing import calculate_price, load_pricing
 
 logger = logging.getLogger(__name__)
@@ -2752,6 +2752,52 @@ async def _classify_intent(persona_key: str, chat_id: int, session: dict, orders
             return intent
     logger.warning("message_intent persona=%s chat=%s — ответ без понятной метки", persona_key, chat_id)
     return None
+
+
+# ---- Чтение сообщения клиента в структуру (issues.md #60, шаг 1) -----------------------------------
+# Модель видит всю сохранённую переписку и всё состояние заказов и возвращает только данные
+# (bot/reader.py); решать по ним будет код (шаг 2). Пока в ход не встроено — поведение не меняется.
+_READ_MESSAGE_MAX_CHARS = 1500
+
+
+def _read_field_properties() -> dict:
+    props = copy.deepcopy(next(t for t in TOOLS if t["function"]["name"] == "update_order")
+                          ["function"]["parameters"]["properties"])
+    props.pop("order_id", None)
+    return props
+
+
+def _read_messages(session: dict, orders: list[dict]) -> list[dict]:
+    labels = _order_labels(orders)
+    orders_text = reader.format_orders(_live_orders(orders), labels, _STATUS_HUMAN, FIELD_LABELS,
+                                       REQUIRED_FIELDS, session.get("order_id"))
+    dialog_text = reader.format_dialog(session["messages"], labels, _READ_MESSAGE_MAX_CHARS)
+    return reader.build_messages(_today_human(), orders_text, dialog_text)
+
+
+async def _read_message(persona_key: str, chat_id: int, session: dict, orders: list[dict],
+                        turn_id: str) -> "reader.ReadResult | None":
+    """Разбор последнего сообщения клиента или None, если вызов не удался или ответ непонятен.
+    Никогда не ломает ход."""
+    meta = {
+        "persona": persona_key, "chat_id": chat_id, "turn": turn_id, "iteration": 0,
+        "status": session["status"], "tool_choice": "required", "nudge": False,
+        "history_msgs": len(session["messages"]),
+    }
+    try:
+        response = await _chat_with_rate_limit_retry(
+            _read_messages(session, orders), reader.tools(_read_field_properties()), "required", [0], meta,
+            purpose="read",
+        )
+        tool_calls = response.choices[0].message.tool_calls or []
+    except Exception:
+        logger.warning("read_message persona=%s chat=%s — вызов модели не удался", persona_key, chat_id, exc_info=True)
+        return None
+    valid_ids = {o["order_id"] for o in _live_orders(orders) if o.get("order_id")}
+    result = reader.parse(tool_calls, valid_ids, _sanitize_extracted)
+    if result is None:
+        logger.warning("read_message persona=%s chat=%s — ответ без понятного разбора", persona_key, chat_id)
+    return result
 
 
 # ---- Маршрутизатор, шаг 1: новые заказы решает код (issues.md #53, исправляет #52) -------------------

@@ -2738,6 +2738,78 @@ Real questions stay (whether an old quoted order is still needed; «измени
 - Tests: `tests/test_router.py` (`Live17Evening` with the live message verbatim, `NoInternalSteps`);
   full suite 563/563.
 
+## 60. Order details handled by code: the model reads and writes, the code decides (replaces #53 for the details stage) — OPEN (design agreed 2026-12-17; step 1 in progress)
+
+**Why.** #52, #58 and #59 are one problem. One client message passes through about six steps: the
+keyword pattern, the classification call, the router table, a note in the state block, the main model
+(long prompt + full history; it decides, calls tools and writes the reply) and clean-up code. The main
+model talks to the client but learns what happened only second-hand; when the note is missing or
+unclear it copies its own old replies («Завожу новый заказ» five times in the 2026-12-17 test chat
+won over a new rule in the system prompt). Each patch added a step, and the patches collide. Offline
+tests use scripted model replies, so they check the wiring, not what the real model does.
+
+**Owner's decisions (2026-12-17).**
+- The client never sees internal steps (#59). Their path: give the details, pay, receive the work,
+  send corrections, pay the balance.
+- Not a rewrite from zero: switch control for the details stage (from the first request until the
+  price is quoted). Payment, delivery and corrections stay on the current loop and move later.
+- The model sees the full conversation and full order state where it reads; the writing call gets the
+  full state but only the last few messages (its old phrasings are what it copied).
+
+**Design.** One client message:
+1. *Read* (`bot/reader.py`, one call, static cacheable instructions). Input: today's date, every open
+   order of the client (id, kind of work, stage, collected fields, what is missing, price), the whole
+   stored conversation with each message tagged by order, the last manager message. Output only
+   structured data through the tool `read_message`:
+   - `kind`: `details` (answers or details for an order) | `new_work` (one more, separate work) |
+     `replace_work` (other work instead of an open order) | `question` (only a question to the
+     manager) | `cancel` (an open order is no longer needed) | `payment` | `other`;
+   - `order_id`: which open order it is about (id from the list), empty if unclear;
+   - `fields`: the order fields the client named in this message (same names and rules as
+     `update_order`); for `new_work` they describe the new work;
+   - `question`: the client's question to the manager, if any (can come with details);
+   - `cancel_order_ids`: orders the client says are no longer needed.
+   Fields are cleaned by the existing `_sanitize_extracted` (real future date, sane volume, no
+   «да/ок» as a value).
+2. *Decide* (`bot/collect.py`, pure code). Applies the read: saves fields to the right order; new
+   work of a different kind than an order in collecting → open a new order with those fields; the
+   same kind and topic as an order in collecting → that order, no duplicate; unclear order → ask which.
+   Next step, fixed order: answer the client's question → ask the next missing detail (the order of
+   the current prompt: work type, topic, deadline, originality, volume where needed, methodics,
+   wishes, referral) → all known → price by `calculate_price` (code) → quote. Unpaid quote next to
+   a newly opened order → the existing old-quote question is added. `cancel` of a quoted order →
+   acknowledge and escalate to a person until the owner agrees a «cancelled» status (data model, rule 6).
+   Technical topic → the existing decline. Conflict, money or anything unclear → escalate.
+3. *Reply.* Routine questions come from ready-made phrasings (`bot/phrases.py`, tone guide, a few
+   variants each) at no model cost. A short model call writes only free text: an answer to the
+   client's question, the price message, an off-topic reply — with the full order state, exactly what
+   to say, and the last 2–3 messages.
+
+From the quote on (`quoted`, discount, payment, delivery, corrections) the current loop runs
+unchanged. For the details stage the keyword pattern, the classification call, the router notes,
+the separate field-capture call and the narration guards are no longer used. Switch:
+`COLLECT_HANDLER=off` in `.env` + restart returns to today's behaviour; if the read call fails, that
+message goes the old way. One log line per message: what was read, what the code decided, where the
+reply came from (ready-made or model). Expected cost about $0.0005–0.0015 per message (today about
+$0.004: three calls, one with an 8.9k-token prompt).
+
+**How it is proven before live.** Offline tests for every code rule. A real-model check of whole
+scripted conversations on the server (today's chats, several orders, questions in the middle, typos,
+«не нужна курсовая…»): every order and field right, no reply mentions internal steps, every reply ends
+with the right question (≈ $0.10 a run). Then the owner's test chat is reset (backup first, owner's
+yes) and tested live.
+
+**Steps.** (1) the read call, checked alone on the real model; (2) the decision rules and ready-made
+questions, offline tests; (3) the whole-conversation check on the real model; (4) deploy with the
+switch on, reset the test chat, live test.
+
+**Open for the owner:** a «client cancelled» status for a quoted order (data model, rule 6).
+
+**Step 1 — the read call.** `bot/reader.py`: instructions, the `read_message` tool, the request
+(orders + full conversation) and parsing into `ReadResult`; `agent._read_message` makes the call.
+Not wired into the dialogue yet: no behaviour change. Tests: `tests/test_reader.py`. Real-model
+check: `scripts/reader_check.py`.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -2770,3 +2842,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #53 step 1 (new orders) built 2026-12-16 and deployed 2026-12-17 ~02:11 MSK (master 4ae60c9; real-model check 93/93); this fixes #52. #54–#57 open.
 #58 fixed 2026-12-17 and deployed ~19:54 MSK (master 34e46cb, tests 558/558 locally and in a server copy; backup /root/predeploy-58-20261217-1951): found in the first live test of step 1 — an answer right after a router-opened order opened a duplicate, and the old-quote question was skipped. Real-model check 105 calls PASS, $0.04.
 #59 fixed 2026-12-17 and deployed ~20:40 MSK (master 3a6a9bb, tests 563/563 locally and in a server copy; backup /root/predeploy-59-20261217-2040): found in the 20:01 MSK live test — the #58 rule blocked a clear request for other work and Irina promised «Завожу новый заказ» without opening it; a clear request for a different kind of work now passes the rule, and the client is no longer told about internal steps (owner's decision).
+#60 open (design agreed 2026-12-17): order details handled by code — one read call returns structured data, code decides the next step, ready-made questions; replaces #53 for the details stage. Step 1 (the read call) in progress.
