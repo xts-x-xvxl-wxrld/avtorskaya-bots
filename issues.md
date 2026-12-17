@@ -2703,6 +2703,41 @@ question right after a new order had been opened.
   Тема — …» right after the order was opened is still `new_order` in all 3 runs; the code rule kept it
   from opening a second order (GUARDED).
 
+## 59. Live: a clear request for other work opened nothing (the #58 rule), Irina promised «Завожу новый заказ»; the client must not hear about internal steps — FIXED 2026-12-17 (offline tests, not deployed)
+
+Live test 2026-12-17 ~20:01 MSK, Irina, production on 34e46cb (#58), the same chat. The order in focus
+was the duplicate course-paper order from #58: `collecting`, one client message («к 25 декабря»)
+belonged to it, the last activity about 53 minutes earlier.
+
+- «Ещё нужен реферат по истории России, отдельным заказом» → `new_order` (correct), `stage=collecting`,
+  **`action=none`**. The #58 «fresh order» rule counts only the client's messages in the order (1 of 2),
+  not time, so it treated the hour-old order as just opened and blocked the request.
+- The model then wrote «Поняла, Вы хотите ещё один заказ — реферат по истории России / Завожу новый
+  заказ» as plain text and called nothing. The narration check (`_ACTION_NARRATION_RE`) has no
+  «завож/заведу», so the empty promise went to the client and the chat waited. No order opened, so the
+  old-quote question was not added either.
+
+**Owner's decision (2026-12-17):** the client never gets a peek inside. Their whole path is: give the
+details, pay, receive the work, send corrections, pay the balance. No «завожу/заведу заказ», «новый
+заказ заведён», «записала», «оформляю отдельным заказом» — only the next question about their work or
+an answer to theirs. This replaces the earlier answer to #53 question 1 («state this to the client»).
+Real questions stay (whether an old quoted order is still needed; «изменить этот заказ или оформить
+отдельно?» when it is unclear). A code check that rewrites such replies was offered and declined
+(extra tokens); to be added only if the rule in the prompt is not enough.
+
+**Fixed:**
+- *Fresh-order rule* (`agent._fresh_focus_order(session, user_text)`): it no longer applies when the
+  message plainly asks for work (`_NEW_WORK_REQUEST_RE`: «ещё нужен реферат», «нужна презентация»…)
+  of a different kind than the fresh order (its work-type stem is not in the message). «к 25 декабря»,
+  «70%» and «нужна курсовая на 30 страниц» on a fresh course-paper order are still kept on it.
+- *Router note:* «Коротко скажи клиенту, что оформляешь это отдельным заказом» removed; now «Клиенту
+  об этом не сообщай — сразу спроси, чего не хватает по новой работе».
+- *System prompt:* one rule in the style section — do not tell the client about internal steps, write
+  the next question about the work (after `start_new_order`, ask what is missing). The static prompt
+  changes once, so the provider cache is rebuilt once after the deploy.
+- Tests: `tests/test_router.py` (`Live17Evening` with the live message verbatim, `NoInternalSteps`);
+  full suite 563/563.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -2734,3 +2769,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #53 open (design for review, not built): a code-side router — one classification call per message, a stage × intent table in code calls the existing actions, the model only writes the reply; built step by step (new orders, which order, money with owner sign-off, corrections, clean-up), each proven on a real-model scenario set with a zero-wrong-action bar before release (no shadow period: no live traffic yet).
 #53 step 1 (new orders) built 2026-12-16 and deployed 2026-12-17 ~02:11 MSK (master 4ae60c9; real-model check 93/93); this fixes #52. #54–#57 open.
 #58 fixed 2026-12-17 and deployed ~19:54 MSK (master 34e46cb, tests 558/558 locally and in a server copy; backup /root/predeploy-58-20261217-1951): found in the first live test of step 1 — an answer right after a router-opened order opened a duplicate, and the old-quote question was skipped. Real-model check 105 calls PASS, $0.04.
+#59 fixed 2026-12-17 (offline tests 563/563, not deployed): found in the 20:01 MSK live test — the #58 rule blocked a clear request for other work and Irina promised «Завожу новый заказ» without opening it; a clear request for a different kind of work now passes the rule, and the client is no longer told about internal steps (owner's decision).

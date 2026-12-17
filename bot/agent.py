@@ -1291,6 +1291,7 @@ def _static_system_prompt() -> str:
 - Ты только передаёшь работу исполнителю, сама её не пишешь. Не говори «делаю», «пишу», «постаралась» — говори «передала исполнителю», «принято».
 - Не критикуй вуз, научного руководителя, деканат и не советуй клиенту, что им отвечать, спорить с ними или жаловаться. Если клиент недоволен или это спор — вызови escalate_to_admin: сам вызов и есть передача, а что сказать клиенту после него, придёт в ответе инструмента. Без оправданий и обещаний.
 - Для клиента ты — живой человек, менеджер. Никогда не упоминай администратора, «другого менеджера», бота, систему, автоответ и «передачу» чата кому-либо — даже когда вызываешь escalate_to_admin: это твоё внутреннее действие, клиент о нём не знает. В таких случаях говори от первого лица, в духе «Сейчас разберусь в этом вопросе и вернусь к Вам» — формулировку меняй, чтобы не звучать как шаблон.
+- Клиенту не рассказывай, что делаешь внутри: никаких «завожу/заведу/открываю заказ», «новый заказ заведён», «записала», «переключаюсь на …», «оформляю отдельным заказом». Клиенту нужно только своё: ответить на вопросы о работе, оплатить, получить работу, прислать правки, доплатить. Пиши следующий нужный вопрос по его работе или ответ на его вопрос — например, после start_new_order сразу спроси, чего не хватает по новой работе.
 - Про деньги, возврат и компенсацию ничего не обещай и не обсуждай — только эскалация.
 - На повторный вопрос отвечай так же спокойно, как в первый раз. Не отсылай к тому, что уже писала.
 - Голосовые сообщения ты прослушать не можешь — коротко попроси написать то же самое текстом.
@@ -2788,14 +2789,22 @@ def _router_should_classify(user_text: str, session: dict, orders: list[dict]) -
 FRESH_ORDER_CLIENT_MSGS = 2
 
 
-def _fresh_focus_order(session: dict) -> str | None:
+def _fresh_focus_order(session: dict, user_text: str = "") -> str | None:
     """id заказа в фокусе, если он в сборе данных и к нему отнесено от 1 до FRESH_ORDER_CLIENT_MSGS
-    прежних сообщений клиента (последнее, ещё не помеченное, — текущее)."""
+    прежних сообщений клиента (последнее, ещё не помеченное, — текущее).
+    Не действует, если клиент явно просит работу другого вида («ещё нужен реферат…»), чем у свежего
+    заказа (issues.md #59): живой тест 2026-12-17 — недособранный заказ с одним ответом клиента
+    час спустя заблокировал явную новую работу, и новый заказ так и не открылся."""
     oid = session.get("order_id")
     if not oid or session.get("status") != "collecting":
         return None
     n = sum(1 for m in session["messages"][:-1] if m.get("role") == "user" and m.get("order") == oid)
-    return oid if 1 <= n <= FRESH_ORDER_CLIENT_MSGS else None
+    if not 1 <= n <= FRESH_ORDER_CLIENT_MSGS:
+        return None
+    stem = _work_stem(session)
+    if stem and _NEW_WORK_REQUEST_RE.search(user_text) and stem not in user_text.lower():
+        return None
+    return oid
 
 
 def _quote_question(order_ids: list[str], labels: dict[str, str]) -> str:
@@ -2816,11 +2825,9 @@ def _router_note(decision: "router.Decision", labels: dict[str, str]) -> str:
     """Строка «Только что …» для блока состояния: что код сделал и что сказать клиенту."""
     if decision.action == router.OPEN:
         note = ("для клиента открыт новый, отдельный заказ, он в фокусе («Текущая стадия» ниже — его). "
-                "Заказ уже заведён: не пиши «завожу/заведу заказ», а сразу собирай по нему данные.")
+                "Клиенту об этом не сообщай — сразу спроси, чего не хватает по новой работе.")
         if decision.in_collecting:
-            note += (f" Коротко скажи клиенту, что оформляешь это отдельным заказом, а по "
-                     f"{_quoted_names(decision.in_collecting, labels)} "
-                     "всё остаётся как было.")
+            note += (f" По {_quoted_names(decision.in_collecting, labels)} всё остаётся как было.")
         if decision.unpaid_quotes:
             note += (f" По {_quoted_names(decision.unpaid_quotes, labels)} цена уже названа, но не оплачена: "
                      "сам о нём не спрашивай — вопрос, нужен ли он ещё, система допишет к твоему ответу.")
@@ -2946,7 +2953,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         logger.info("message_intent persona=%s chat=%s intent=%s", persona_key, chat_id, intent)
         if intent is not None:
             router_decided = True
-            decision = router.decide_new_order(intent, orders_now, _fresh_focus_order(session))
+            decision = router.decide_new_order(intent, orders_now, _fresh_focus_order(session, user_text))
             labels_now = _order_labels(orders_now)
             logger.info("router_decision persona=%s chat=%s intent=%s stage=%s action=%s",
                         persona_key, chat_id, intent, session["status"], decision.action)

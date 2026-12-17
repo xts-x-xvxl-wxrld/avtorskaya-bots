@@ -123,7 +123,7 @@ class Live52(RouterHarness):
         self.assertEqual((s["status"], s["price"], s["collected"]), ("quoted", 1200, SOCIOLOGY), "расчёт не тронут")
         state = self.chat_state()
         self.assertIn("Только что (решение системы, уже выполнено)", state)
-        self.assertIn("не пиши «завожу/заведу заказ»", state)
+        self.assertIn("Клиенту об этом не сообщай", state)
         self.assertIn("цена уже названа, но не оплачена", state)
         self.assertIn("Социальные сети", state, "вопрос — про конкретный расчёт")
         self.assertIn("Текущая стадия заказа: collecting", state, "инструкция стадии — нового заказа, не quoted")
@@ -195,16 +195,20 @@ class RouterKeepsTheOrder(RouterHarness):
 
 
 class RouterWhileCollecting(RouterHarness):
-    """Вопрос 1 владельца: явная новая работа при заказе в сборе данных — открыть и сказать клиенту."""
+    """Вопрос 1 владельца: явная новая работа при заказе в сборе данных — открыть. Клиенту об этом не
+    сообщать (решение владельца 2026-12-17, issues.md #59) — сразу спросить, чего не хватает."""
 
-    async def test_clear_new_work_opens_a_separate_order_and_says_so(self):
+    async def test_clear_new_work_opens_a_separate_order_without_announcing_it(self):
         self.order("A", ESSAY_DRAFT, "collecting", focus="A")
         event, session = await self.run_turn("И ещё нужен реферат по истории", classify("new_order"),
                                              text_resp("Хорошо, реферат оформлю отдельным заказом. Какая тема?"))
         self.assertNotEqual(session["order_id"], "A")
         a = db.get_order("A")
         self.assertEqual((a["status"], a["collected"]), ("collecting", ESSAY_DRAFT), "эссе сохранено как было")
-        self.assertIn("оформляешь это отдельным заказом", self.chat_state())
+        state = self.chat_state()
+        self.assertIn("Клиенту об этом не сообщай", state)
+        self.assertNotIn("скажи клиенту", state)
+        self.assertIn("остаётся как было", state, "модель знает, что эссе не трогали")
 
     async def test_details_of_the_order_being_collected_open_nothing(self):
         self.order("A", ESSAY_DRAFT, "collecting", focus="A")
@@ -332,6 +336,62 @@ class Live17(RouterHarness):
         self.assertRegex(request, r"«курсовая».*сейчас разговор о нём")
         self.assertNotRegex(request, r"социальн[^\n]*сейчас разговор о нём")
         self.assertIn("только для ПОСЛЕДНЕГО сообщения", agent._INTENT_SYSTEM)
+
+
+class Live17Evening(RouterHarness):
+    """Живой тест 2026-12-17, 20:01 МСК (issues.md #59): заказ на курсовую с одним ответом клиента
+    час спустя всё ещё считался «только что открытым», и явная просьба о реферате ничего не открыла —
+    модель написала «Завожу новый заказ», и чат встал."""
+
+    LIVE59_ASK = "Ещё нужен реферат по истории России, отдельным заказом"
+
+    def chat_with_course_in_collecting(self):
+        self.order("S", SOCIOLOGY, "quoted", price=1200)
+        history = [{"role": "user", "content": LIVE_ASK, "order": "S"},
+                   {"role": "assistant", "content": LIVE_ASK_REPLY, "order": "S"},
+                   {"role": "user", "content": LIVE17_DEADLINE, "order": "C"},
+                   {"role": "assistant", "content": "Поняла, ориентируемся на 25 декабря\n\n"
+                                                     "Подскажите, какая требуется оригинальность работы", "order": "C"}]
+        self.order("C", COURSE_NEW, "collecting", focus="C", history=history)
+
+    async def test_clear_request_for_other_work_opens_an_order(self):
+        self.chat_with_course_in_collecting()
+        event, session = await self.run_turn(self.LIVE59_ASK, classify("new_order"),
+                                             text_resp("Подскажите, к какому числу нужен реферат"))
+        self.assertNotIn(session["order_id"], ("S", "C"))
+        self.assertEqual(self.decisions(), [("new_order", "open")])
+        self.assertEqual(db.get_order("C")["collected"], COURSE_NEW, "курсовая как была")
+        self.assertTrue(event.sent[0].endswith("Вам ещё актуален?"), "и вопрос про расчёт эссе")
+
+    async def test_same_kind_of_work_still_stays_on_the_fresh_order(self):
+        self.chat_with_course_in_collecting()
+        event, session = await self.run_turn("Нужна курсовая на 30 страниц", classify("new_order"),
+                                             text_resp("Хорошо. Какая оригинальность нужна?"))
+        self.assertEqual(session["order_id"], "C")
+        self.assertEqual(self.decisions(), [("new_order", "none")])
+
+    async def test_short_answer_still_stays_on_the_fresh_order(self):
+        self.chat_with_course_in_collecting()
+        event, session = await self.run_turn("70%", classify("new_order"), text_resp("Хорошо. Какой объём?"))
+        self.assertEqual(session["order_id"], "C")
+        self.assertEqual(self.decisions(), [("new_order", "none")])
+
+
+class NoInternalSteps(unittest.TestCase):
+    """Решение владельца 2026-12-17 (issues.md #59): клиенту не рассказывать о внутренних шагах."""
+
+    def test_system_prompt_forbids_narrating_internal_steps(self):
+        prompt = agent._static_system_prompt()
+        self.assertIn("Клиенту не рассказывай, что делаешь внутри", prompt)
+        self.assertIn("«завожу/заведу/открываю заказ»", prompt)
+
+    def test_router_notes_never_ask_to_tell_the_client(self):
+        labels = {"A": "эссе", "S": "эссе: соцсети"}
+        for d in (router.Decision(router.OPEN, unpaid_quotes=["S"], in_collecting=["A"]),
+                  router.Decision(router.OPEN), router.Decision(router.FOCUS_EMPTY, target="A")):
+            note = agent._router_note(d, labels)
+            self.assertNotIn("скажи клиенту", note)
+            self.assertNotIn("оформляешь", note)
 
 
 class QuoteQuestion(RouterHarness):
