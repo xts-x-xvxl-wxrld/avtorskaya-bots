@@ -2900,8 +2900,10 @@ Real-model check 2026-12-17 (28 messages × 3 runs, server temp copy, production
   stay («Маркетинг в соцсетях», «Петр I», a topic the client called «тема»). Tests added; the 2026-12-17
   evening test now expects the topic question for «реферат по истории России». Real model: reader check PASS
   (28 ok, 1 soft, $0.022, new case «предмет без темы» ok); conversation check — «реферат по истории нужен» →
-  «Подскажите, какая тема у реферата?», the full курсовая flow fine up to the price turn, then the OpenRouter
-  credits ran out (402) and the rest of the run did not happen. To re-run after a top-up.
+  «Подскажите, какая тема у реферата?»; the first run stopped when the OpenRouter credits ran out (402).
+  Re-run 2026-12-18 after the top-up: 8 conversations, 23/23 turns pass, $0.030 — the subject stays in the
+  work type («реферат по истории России»), the topic is asked and saved as the client named it, topics with
+  «тема» or in quotes are kept as before.
 - Next: deploy with the switch off, turn it on, reset the test chat (backup and the owner's yes) and test
   live.
 - Known gaps: `ask_which` does not keep the fields of that message (the client's next answer «по курсовой»
