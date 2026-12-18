@@ -2738,7 +2738,7 @@ Real questions stay (whether an old quoted order is still needed; «измени
 - Tests: `tests/test_router.py` (`Live17Evening` with the live message verbatim, `NoInternalSteps`);
   full suite 563/563.
 
-## 60. Order details handled by code: the model reads and writes, the code decides (replaces #53 for the details stage) — OPEN (design agreed 2026-12-17; steps 1–3 built, real-model check PASS; DEPLOYED 2026-12-18 switched off)
+## 60. Order details handled by code: the model reads and writes, the code decides (replaces #53 for the details stage) — OPEN (design agreed 2026-12-17; steps 1–3 built, real-model check PASS; DEPLOYED 2026-12-18, switched ON 14:34 MSK, live test pending)
 
 **Why.** #52, #58 and #59 are one problem. One client message passes through about six steps: the
 keyword pattern, the classification call, the router table, a note in the state block, the main model
@@ -2908,13 +2908,16 @@ Real-model check 2026-12-17 (28 messages × 3 runs, server temp copy, production
   before. Server tests 644/644 in a temp copy; backup `/root/predeploy-60-20261218-1423/`; irina and control
   restarted. Next: `COLLECT_HANDLER=on` in the server `.env` + restart, reset the test chat (backup and the
   owner's yes), live test; rollback is `COLLECT_HANDLER=off` + restart.
+- Switched on 2026-12-18: `COLLECT_HANDLER=on` added to the server `.env` (previous `.env` kept as
+  `/root/predeploy-60-20261218-1423/env.before-on`). The first restart had no effect because of #61; after the #61
+  fix (14:34 MSK) it is on. Test chat not reset; live test pending.
 - Known gaps: `ask_which` does not keep the fields of that message (the client's next answer «по курсовой»
   carries none); a client cancelling a quoted order is only logged (needs the owner's decision on a
   «cancelled» status); replies of the old loop carry no `asked` tags, so in a chat started before the switch
   the ask-once questions may be asked once more; technical topics are recognised by keywords only.
 
 
-## 61. Switches in .env had no effect: agent was imported before .env was loaded — FIXED 2026-12-18 (offline tests, not deployed)
+## 61. Switches in .env had no effect: agent was imported before .env was loaded — DEPLOYED 2026-12-18
 
 **What was wrong.** `bot/agent.py` reads its switches (`COLLECT_HANDLER`, `MESSAGE_INTENT`, `ROUTER_NEW_ORDERS`,
 `FIELD_EXTRACTION`) from the environment when the module is imported. `bot/userbot.py` and `bot/control_bot.py`
@@ -2927,6 +2930,10 @@ first check loaded `.env` by hand and so looked fine). It also means the rollbac
 **Fix.** Both modules call `load_dotenv` before importing the bot's own modules. Test
 `tests/test_env_switches.py` imports each module in a separate process with a stand-in `.env` and checks the
 switches follow it (fails without the fix).
+
+Deployed 2026-12-18 ~14:34 MSK (master 97fef0f): server tests 646/646 in a temp copy; backup
+`/root/predeploy-61-20261218-1434/`; irina and control restarted. Checked on the server with an empty
+environment through the real import path: `COLLECT_HANDLER` follows `.env` for both processes.
 
 ---
 
