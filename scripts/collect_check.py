@@ -125,7 +125,7 @@ SCENARIOS = [
     ]),
     ("приветствие без деталей", None, [
         ("Здравствуйте", dict(asks="work_type", orders=1, has=["Ирина"])),
-        ("реферат по истории нужен", dict(asks={"topic", "deadline"}, fields={"work_type": "реферат"})),
+        ("реферат по истории нужен", dict(asks="topic", fields={"work_type": "реферат по истори"})),
         ("тема — реформы Петра I", dict(asks="deadline", fields={"topic": "петр"})),
     ]),
     ("вопрос о цене посреди сбора", None, [
@@ -153,8 +153,8 @@ SCENARIOS = [
     ("live17: ещё реферат при эссе с ценой", seed_live17, [
         ("70%", dict(asks="methodics", orders=2, fields={"originality": "70"})),
         ("Ещё нужен реферат по истории России, отдельным заказом",
-         dict(asks="deadline", orders=3, fields={"work_type": "реферат"}, has=["эссе"])),
-        ("к 28 декабря", dict(asks="originality", orders=3, fields={"deadline": date_ahead(12, 28)})),
+         dict(asks="topic", orders=3, fields={"work_type": "реферат"}, has=["эссе"])),
+        ("тема — отмена крепостного права", dict(asks="deadline", orders=3, fields={"topic": "крепостн"})),
     ]),
     ("live17: та же курсовая ещё раз", seed_live17, [
         ("мне нужна курсовая, тема влияние цифрового маркетинга на поведение потребителей",

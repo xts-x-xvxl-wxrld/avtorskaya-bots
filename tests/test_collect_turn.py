@@ -89,6 +89,13 @@ class FirstContact(CollectHarness):
         self.assertEqual((last["asked"], last["order"]), ("deadline", session["order_id"]))
         self.assertEqual(session["messages"][-2]["order"], session["order_id"])
 
+    async def test_subject_alone_is_not_a_topic_so_the_topic_is_asked(self):
+        event, session = await self.run_turn("Здравствуйте, нужен реферат по истории",
+                                             read(reader.NEW_WORK, {"work_type": "реферат", "topic": "история"}))
+        self.assertEqual(self.reply(event), "Добрый день, меня зовут Ирина. " + phrases.ask("topic", "реферат", 0))
+        self.assertEqual(session["collected"], {"work_type": "реферат по истории"})
+        self.assertEqual(session["messages"][-1]["asked"], "topic")
+
     async def test_hello_only_gets_greeting_and_work_type_question(self):
         event, session = await self.run_turn("Здравствуйте", read(reader.OTHER))
         self.assertEqual(self.kinds(), ["read"])
@@ -227,12 +234,12 @@ class NewWork(CollectHarness):
         self.assertEqual(self.kinds(), ["read"])
         text = self.reply(event)
         first, _, quote = text.partition("\n\n")
-        self.assertTrue(first.endswith(phrases.ask("deadline", "Реферат", 0)))
+        self.assertTrue(first.endswith(phrases.ask("topic", "Реферат", 0)), "предмет — не тема: спросить тему")
         self.assertIn("«эссе»", quote)
         orders = db.list_chat_orders("irina", CHAT)
         self.assertEqual(len(orders), 3)
         self.assertNotIn(session["order_id"], ("S", "C"))
-        self.assertEqual(session["collected"], {"work_type": "Реферат", "topic": "История России"})
+        self.assertEqual(session["collected"], {"work_type": "Реферат по истории России"})
         self.assertEqual(db.get_order("C")["collected"], COURSE_DRAFT, "курсовая не тронута")
 
     async def test_same_work_again_stays_on_the_existing_order(self):

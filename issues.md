@@ -2891,9 +2891,17 @@ Real-model check 2026-12-17 (28 messages × 3 runs, server temp copy, production
   the code asks its own (test added). After the fix: 2 runs, 46/46 turns pass, no internal-step wording, no
   amounts before the price, $0.055 in total. Not a bug: a курсовая is never asked its volume (the price list
   assumes the standard 40 pages and the quote says so).
-- Seen in the check, not fixed: «реферат по истории нужен» saves the topic as «история» (a subject, not a
-  topic), so the topic question is skipped; when the client then names the topic it replaces or is merged
-  with it («история, реформы Петра I»). Needs a reader rule (a school subject alone is not a topic).
+- Seen in the check: «реферат по истории нужен» saved the topic as «история» (a subject, not a topic), so
+  the topic question was skipped and the real topic later replaced it or was merged with it («история,
+  реформы Петра I»). The reader prompt itself said «если назван предмет — добавь его» to the topic. Fixed
+  2026-12-18: the reader puts the subject into the work type («реферат по истории») and leaves the topic
+  empty; a code safety net (`reader.move_subject_from_topic`) does the same when the model still saves only
+  discipline words («история», «история России») taken from a «по …» in a message without «тема». Real topics
+  stay («Маркетинг в соцсетях», «Петр I», a topic the client called «тема»). Tests added; the 2026-12-17
+  evening test now expects the topic question for «реферат по истории России». Real model: reader check PASS
+  (28 ok, 1 soft, $0.022, new case «предмет без темы» ok); conversation check — «реферат по истории нужен» →
+  «Подскажите, какая тема у реферата?», the full курсовая flow fine up to the price turn, then the OpenRouter
+  credits ran out (402) and the rest of the run did not happen. To re-run after a top-up.
 - Next: deploy with the switch off, turn it on, reset the test chat (backup and the owner's yes) and test
   live.
 - Known gaps: `ask_which` does not keep the fields of that message (the client's next answer «по курсовой»

@@ -2799,6 +2799,8 @@ async def _read_message(persona_key: str, chat_id: int, session: dict, orders: l
     last = session["messages"][-1].get("content") if session["messages"] else ""
     if result is not None and reader.is_file_only(last if isinstance(last, str) else ""):
         result.fields.pop("methodics", None)   # голый файл — не ответ про методичку (issues.md #34, #60)
+    if result is not None and isinstance(last, str):
+        reader.move_subject_from_topic(result.fields, last)   # предмет — не тема (issues.md #60)
     if result is None:
         logger.warning("read_message persona=%s chat=%s — ответ без понятного разбора", persona_key, chat_id)
     return result

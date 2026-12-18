@@ -173,6 +173,34 @@ class FileOnly(ReadCall):
         self.assertEqual(r.fields, {"methodics": "есть, в файле metod.pdf"})
 
 
+class SubjectIsNotTopic(FileOnly):
+    """Реальная модель 2026-12-17: «реферат по истории нужен» → topic «история», вопрос о теме пропускался."""
+
+    def test_subject_alone_moves_to_work_type(self):
+        r = self.run_with("реферат по истории нужен", {"work_type": "реферат", "topic": "история"})
+        self.assertEqual(r.fields, {"work_type": "реферат по истории"})
+        r = self.run_with("Ещё нужен реферат по истории России, отдельным заказом",
+                          {"work_type": "реферат", "topic": "история России"})
+        self.assertEqual(r.fields, {"work_type": "реферат по истории России"})
+        r = self.run_with("курсовая по маркетингу", {"work_type": "курсовая по маркетингу", "topic": "Маркетинг"})
+        self.assertEqual(r.fields, {"work_type": "курсовая по маркетингу"}, "предмет уже в виде работы — не дублируем")
+
+    def test_real_topics_stay(self):
+        cases = [
+            ("курсовая по маркетингу, тема «Продвижение бренда в социальных сетях»",
+             "Продвижение бренда в социальных сетях"),
+            ("нужна курсовая по маркетингу в соцсетях", "Маркетинг в соцсетях"),
+            ("реферат по истории, тема история России", "история России"),     # клиент сам назвал это темой
+            ("реферат по Петру I", "Петр I"),
+            ("история", "история"),                                          # ответ на вопрос о теме, без «по …»
+            ("тема — реформы Петра I, по истории", "реформы Петра I"),
+        ]
+        for text, topic in cases:
+            with self.subTest(text=text):
+                r = self.run_with(text, {"topic": topic})
+                self.assertEqual(r.fields.get("topic"), topic)
+
+
 class OnlyBehindTheSwitch(unittest.TestCase):
     """Чтение встроено в ход только через сбор данных (#60, шаг 3), а он выключен по умолчанию;
     сами ходы с включённым — tests/test_collect_turn.py."""
