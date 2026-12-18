@@ -2910,7 +2910,9 @@ Real-model check 2026-12-17 (28 messages × 3 runs, server temp copy, production
   owner's yes), live test; rollback is `COLLECT_HANDLER=off` + restart.
 - Switched on 2026-12-18: `COLLECT_HANDLER=on` added to the server `.env` (previous `.env` kept as
   `/root/predeploy-60-20261218-1423/env.before-on`). The first restart had no effect because of #61; after the #61
-  fix (14:34 MSK) it is on. Test chat not reset; live test pending.
+  fix (14:34 MSK) it is on. The owner's test chat was reset at 14:39 MSK with the owner's yes (its session, 4
+  orders and 2 file records deleted; other chats untouched; backup `/root/prereset-testchat-20261218-1439/`;
+  Google Sheet rows of those orders left as they were). Live test pending.
 - Known gaps: `ask_which` does not keep the fields of that message (the client's next answer «по курсовой»
   carries none); a client cancelling a quoted order is only logged (needs the owner's decision on a
   «cancelled» status); replies of the old loop carry no `asked` tags, so in a chat started before the switch
