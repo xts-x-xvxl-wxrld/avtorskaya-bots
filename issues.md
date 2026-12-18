@@ -2738,7 +2738,7 @@ Real questions stay (whether an old quoted order is still needed; «измени
 - Tests: `tests/test_router.py` (`Live17Evening` with the live message verbatim, `NoInternalSteps`);
   full suite 563/563.
 
-## 60. Order details handled by code: the model reads and writes, the code decides (replaces #53 for the details stage) — OPEN (design agreed 2026-12-17; steps 1–3 built, real-model check PASS, not deployed)
+## 60. Order details handled by code: the model reads and writes, the code decides (replaces #53 for the details stage) — OPEN (design agreed 2026-12-17; steps 1–3 built, real-model check PASS; DEPLOYED 2026-12-18 switched off)
 
 **Why.** #52, #58 and #59 are one problem. One client message passes through about six steps: the
 keyword pattern, the classification call, the router table, a note in the state block, the main model
@@ -2904,8 +2904,10 @@ Real-model check 2026-12-17 (28 messages × 3 runs, server temp copy, production
   Re-run 2026-12-18 after the top-up: 8 conversations, 23/23 turns pass, $0.030 — the subject stays in the
   work type («реферат по истории России»), the topic is asked and saved as the client named it, topics with
   «тема» or in quotes are kept as before.
-- Next: deploy with the switch off, turn it on, reset the test chat (backup and the owner's yes) and test
-  live.
+- Deployed 2026-12-18 ~14:23 MSK (master 568b46c) with `COLLECT_HANDLER` unset, i.e. off: production behaves as
+  before. Server tests 644/644 in a temp copy; backup `/root/predeploy-60-20261218-1423/`; irina and control
+  restarted. Next: `COLLECT_HANDLER=on` in the server `.env` + restart, reset the test chat (backup and the
+  owner's yes), live test; rollback is `COLLECT_HANDLER=off` + restart.
 - Known gaps: `ask_which` does not keep the fields of that message (the client's next answer «по курсовой»
   carries none); a client cancelling a quoted order is only logged (needs the owner's decision on a
   «cancelled» status); replies of the old loop carry no `asked` tags, so in a chat started before the switch
