@@ -9,13 +9,14 @@ from pathlib import Path
 from dotenv import load_dotenv
 from telethon import Button, TelegramClient, events
 
+# .env — до импорта модулей бота: переключатели agent (COLLECT_HANDLER и др.) читаются при импорте (issues.md #61)
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
 from . import agent, db, sheets
 from .scheduler import (CLIENT_DELIVERY_TEXT_LIMIT, DEFAULT_COMPLETION_TEXT, DEFAULT_REVISION_REPLY_TEXT,
                         MANUAL_NUDGE_AFTER_HOURS, completion_text, manual_nudge_blocker, manual_nudge_text)
 from .pricing import _EMPTY_TEXT_MARKERS, writer_payout
 from .tg_limits import send_long_message
-
-load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)

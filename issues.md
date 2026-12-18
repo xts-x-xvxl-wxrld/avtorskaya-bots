@@ -2913,6 +2913,21 @@ Real-model check 2026-12-17 (28 messages × 3 runs, server temp copy, production
   «cancelled» status); replies of the old loop carry no `asked` tags, so in a chat started before the switch
   the ask-once questions may be asked once more; technical topics are recognised by keywords only.
 
+
+## 61. Switches in .env had no effect: agent was imported before .env was loaded — FIXED 2026-12-18 (offline tests, not deployed)
+
+**What was wrong.** `bot/agent.py` reads its switches (`COLLECT_HANDLER`, `MESSAGE_INTENT`, `ROUTER_NEW_ORDERS`,
+`FIELD_EXTRACTION`) from the environment when the module is imported. `bot/userbot.py` and `bot/control_bot.py`
+imported `agent` first and called `load_dotenv` after it, and the systemd unit has no `EnvironmentFile`, so
+those values in `.env` were never seen: every switch stayed at its default. Found on 2026-12-18 when
+`COLLECT_HANDLER=on` was added to the server `.env`: after the restart the running bot still had it off (the
+first check loaded `.env` by hand and so looked fine). It also means the rollbacks noted for #51 and #53
+(`MESSAGE_INTENT=off`, `ROUTER_NEW_ORDERS=off` + restart) would not have worked; neither was ever used.
+
+**Fix.** Both modules call `load_dotenv` before importing the bot's own modules. Test
+`tests/test_env_switches.py` imports each module in a separate process with a stand-in `.env` and checks the
+switches follow it (fails without the fix).
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and

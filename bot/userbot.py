@@ -7,9 +7,10 @@ from pathlib import Path
 from dotenv import load_dotenv
 from telethon import TelegramClient, events
 
-from . import agent, scheduler
-
+# .env — до импорта модулей бота: переключатели agent (COLLECT_HANDLER и др.) читаются при импорте (issues.md #61)
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
+from . import agent, scheduler
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
