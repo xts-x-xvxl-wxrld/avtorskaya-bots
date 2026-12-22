@@ -128,7 +128,15 @@ def _other_orders_lines(session: dict, role: str) -> list[str]:
         return []
     labels = agent._order_labels(orders)
     live = agent._live_orders(orders)
-    lines = [f"🗂 Открытых заказов у клиента: {len(live)} — это «{labels.get(session['order_id'], '?')}»"]
+    shown = agent._display_orders(orders)
+    lines = []
+    # Сданный и оплаченный заказ на гарантии в счётчик «в работе» не входит (issues.md #46);
+    # админ всё равно видит его ниже строкой со стадией «✅ Завершён».
+    if len(shown) > 1 and any(o["order_id"] == session["order_id"] for o in shown):
+        what = "Открытых заказов" if not agent._on_guarantee(shown[0]) else "Сданных заказов на гарантии"
+        lines.append(f"🗂 {what} у клиента: {len(shown)} — это «{labels.get(session['order_id'], '?')}»")
+    elif role == "admin":
+        lines.append("🗂 Другие заказы клиента:")
     if role == "admin":
         for o in live:
             if o["order_id"] == session["order_id"]:
