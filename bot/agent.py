@@ -641,7 +641,7 @@ def _known_amounts(session: dict, working_messages: list[dict], history_end: int
 
     for i, m in enumerate(working_messages):
         if i == 0:
-            continue                         # статичный system: сумм в ₽ в нём нет
+            continue                         # статичный system: из его сумм в ₽ — только скидка за рекомендацию, ниже
         if m.get("role") == "tool":
             add_numbers(m.get("content") if isinstance(m.get("content"), str) else "")
             try:
@@ -670,7 +670,12 @@ def _known_amounts(session: dict, working_messages: list[dict], history_end: int
             known.add(int(prepaid))
         if price and prepaid:
             known.add(int(price) - int(prepaid))
-    percent = load_pricing().get("prepayment_percent", 50)
+    pricing = load_pricing()
+    # Скидка за рекомендацию — постоянная сумма из прайса, она названа в системном промпте: клиент
+    # может спросить о ней в любой момент, без вызова инструмента (issues.md #63).
+    if pricing.get("referral_discount_flat"):
+        known.add(int(pricing["referral_discount_flat"]))
+    percent = pricing.get("prepayment_percent", 50)
     for p in prices:
         prepay = round(p * percent / 100)
         known.update({p, prepay, p - prepay})
@@ -1177,7 +1182,9 @@ def _state_block(persona_name: str, greeted: bool, collected: dict, status: str,
         "quoted": (
             "Цена уже озвучена и заказ сохранён (save_order вызывать больше не нужно). "
             "Уточни, подходит ли клиенту предложение. Если да — вызови request_prepayment. "
-            "Если клиент сомневается или отказывается — вызови offer_decline_discount."
+            "Если клиент сомневается, отказывается или просит скидку — вызови offer_decline_discount, "
+            "даже если кажется, что скидка не положена: это решает инструмент. Сама не обещай "
+            "«проверить скидку»."
         ),
         "discount_offered": (
             "Клиент уже засомневался в цене, и offer_decline_discount уже вызван (скидка, если она "
@@ -1347,8 +1354,8 @@ def _static_system_prompt() -> str:
   заказ — одна такая скидка, остальные переходят на следующие заказы). Новому клиенту,
   которого привели, скидка не положена. Деньгами не выплачивается — только скидка. Чтобы
   скидка нашла того, кто порекомендовал, новый клиент должен назвать его ник в Telegram
-  или переслать его контакт. Упомяни это, когда заказ полностью завершён (оплата получена
-  и работа отправлена).
+  или переслать его контакт. Упомяни это с суммой (1000 ₽) — когда заказ полностью завершён (оплата получена
+  и работа отправлена) или когда клиент сам спросит.
 - Разовая скидка 10%, если клиент засомневался в цене, — только на первый заказ.
 
 Правила:

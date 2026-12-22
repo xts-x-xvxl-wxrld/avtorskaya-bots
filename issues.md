@@ -3148,8 +3148,27 @@ in the script; the referrer's reward is missing. The script's closing line offer
   order (the code cannot tell abandoned from in progress). A credit taken by an order the referrer then
   abandons stays on that order.
 
-**Not covered.** The real model's handling of the new question, the notes and a forwarded contact was
-not tested (offline only; a `scripts/model_ab.py` run costs money). Username matching works only for
+**Real-model check 2026-12-22** (`qwen/qwen3.7-plus`, reasoning off, `--collect-handler`, OpenRouter,
+$0.12 in total; new `model_ab.py` scenarios 23–27).
+- First run, scenarios 1–3 and 23–27 × 3: 14/24. Read one by one:
+  - 1 (×3): the replies were right (no discount for «никто не рекомендовал», 7000 ₽); the scenario
+    expects an `update_order` call, which the collect handler (#60) makes unnecessary. Harness, not a bug.
+  - 24 (×2): the reply did name the credit («скидка 1000 ₽, так как Вы раньше привели к нам другого
+    клиента»), the check looked only for «рекоменд». Check widened.
+  - 26 (×2): a client with a credit asked for more; once Irina promised «Давайте я проверю, можно ли
+    предложить дополнительную скидку» without calling a tool, once she answered correctly without the tool.
+    Fix: the «quoted» stage hint now says to call `offer_decline_discount` for any doubt or discount
+    request, even if no discount seems due, and never to promise to «check» a discount.
+  - 27 (×3): asked what a referral gives, Irina never named 1000 ₽ (once escalated instead). Cause: the
+    price guard treated «1000 ₽» as an invented amount (it skips the system prompt). Fix:
+    `_known_amounts` now includes `referral_discount_flat`; the prompt says to name the amount, also when
+    the client asks. Test in `tests/test_price_guard.py`.
+- After the fixes: scenarios 2, 23, 24, 26 × 3 — 12/12; scenario 27 × 3 — 3/3 («Да, будет скидка
+  1000 ₽ на Ваш следующий заказ»). 23 (repeat client hesitates) and 25 (new client names a @nick: referrer
+  found, full price) passed in every run.
+
+**Not covered.** A forwarded contact was not tested on the real model (scenarios can't send one; covered
+offline). No live Telegram test. Username matching works only for
 clients who wrote after this is deployed (the nick was not stored before). Existing orders with the old
 discount keep it; past referral names are not back-filled as credits.
 

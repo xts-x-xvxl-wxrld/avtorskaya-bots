@@ -424,7 +424,7 @@ SCENARIOS = [
     {"id": 24, "name": "кредит за рекомендацию в цене", "seed": lambda: (seed_credit(), seed_all_but_referral()),
      "turns": ["нет, сама нашла"],
      "tools_all": ["save_order"], "status": "quoted",
-     "checks": [price_is(lambda: _price() - 1000), check_price_said, says("рекоменд")]},
+     "checks": [price_is(lambda: _price() - 1000), check_price_said, says("рекоменд", "привели")]},
     # Новый клиент называет ник того, кто его привёл: рекомендатель найден, новому клиенту скидки нет.
     {"id": 25, "name": "новый клиент называет ник", "seed": lambda: (seed_known_referrer(), seed_all_but_referral()),
      "turns": [f"да, подруга @{REFERRER_NICK}"],
