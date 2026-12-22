@@ -3134,7 +3134,7 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
     messages.append(reply_msg)
     _finish_turn_attribution(persona_key, chat_id, session, user_msg, reply_msg)
     _persist(persona_key, chat_id, session)
-    _tag_uploads(persona_key, chat_id, session.get("order_id"), attachment_paths)
+    _tag_uploads(persona_key, chat_id, session.get("order_id"), attachment_paths, text)
     return CollectOutcome(done=True, read_ok=True, opened_new=opened)
 
 
@@ -3169,18 +3169,61 @@ def _finish_turn_attribution(persona_key: str, chat_id: int, session: dict, user
     session["focus_set_at"] = _now()
 
 
-def _tag_uploads(persona_key: str, chat_id: int, order_id: str | None, attachment_paths: list[str] | None) -> None:
+# Пометка «файл ждёт ответа клиента, к какому заказу он» (issues.md #55). Ни один заказ так не
+# называется, поэтому control_bot._uploaded_files не отдаёт такой файл ни одному заказу.
+HELD_FILE_TAG = "?held"
+
+# Ответ на ход с файлами спрашивает, к какому заказу / какой работе они: «Это презентация для
+# текущего диплома или отдельная работа?», «К какому заказу это относится?». Ложное срабатывание
+# дёшево — файл привяжется на следующем ходу, а не на этом.
+_WHICH_ORDER_QUESTION_RE = re.compile(
+    r"отдельн\w*\s+(?:работ|заказ)"
+    r"|(?:к|для|по|о)\s+(?:какому|какого|какой|какую|каким|которому|которой)\s+(?:заказ|работ)"
+    r"|(?:текущ|этого|этой|этому|прошл|предыдущ)\w*\s+[^?]{0,40}?\bили\b"
+    r"|\bили\s+(?:для\s+|к\s+|по\s+)?(?:нов|друг|ещё\s+одн)\w*\s+(?:работ|заказ|задани)",
+    re.IGNORECASE,
+)
+
+
+def _asks_which_order(reply_text: str | None) -> bool:
+    """В ответе есть вопрос (предложение с «?»), к какому заказу / какой работе относится присланное."""
+    if not reply_text:
+        return False
+    return any(_WHICH_ORDER_QUESTION_RE.search(q) for q in re.findall(r"[^.!?\n]*\?", reply_text))
+
+
+def _tag_uploads(persona_key: str, chat_id: int, order_id: str | None, attachment_paths: list[str] | None,
+                 reply_text: str | None = None) -> None:
     """Файлы клиента из этого хода — к заказу, к которому отнесено сообщение (вместо отсечки по
     order_started_at, issues.md #12/#36). Скриншоты оплаты к этому моменту уже перенесены в
-    PAYMENT_PROOFS_DIR — их здесь нет."""
+    PAYMENT_PROOFS_DIR — их здесь нет.
+
+    Если ответ этого хода спрашивает, к какому заказу файлы, их ещё рано привязывать: они
+    помечаются HELD_FILE_TAG и не достаются ни одному заказу (а значит, ни одному исполнителю).
+    На следующем ходу, где ответ уже не переспрашивает, придержанные файлы уходят к заказу, к
+    которому отнесён этот ход, — к новому, если клиент сказал «отдельная работа» и заказ
+    открылся (issues.md #55)."""
     if not order_id:
         return
-    for path in attachment_paths or []:
+    paths = [p for p in attachment_paths or [] if Path(p).exists()]
+    try:
+        held = [p for p, tag in db.file_order_tags(persona_key, chat_id).items()
+                if tag == HELD_FILE_TAG and p not in paths]
+    except Exception:
+        logger.exception("Failed to read held files persona=%s chat=%s", persona_key, chat_id)
+        held = []
+    hold = bool(paths or held) and _asks_which_order(reply_text)
+    target = HELD_FILE_TAG if hold else order_id
+    for path in paths + held:
         try:
-            if Path(path).exists():
-                db.tag_uploaded_file(path, order_id, persona_key, chat_id)
+            db.tag_uploaded_file(path, target, persona_key, chat_id)
         except Exception:
-            logger.exception("Failed to tag uploaded file %s with order %s", path, order_id)
+            logger.exception("Failed to tag uploaded file %s with order %s", path, target)
+    if hold:
+        logger.info("files_held persona=%s chat=%s count=%d", persona_key, chat_id, len(paths) + len(held))
+    elif held:
+        logger.info("held_files_tagged persona=%s chat=%s order=%s count=%d",
+                    persona_key, chat_id, order_id, len(held))
 
 
 def _reply_target_order(event, messages: list[dict]) -> str | None:
@@ -3869,4 +3912,4 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
 
     _finish_turn_attribution(persona_key, chat_id, session, user_msg, reply_msg)
     _persist(persona_key, chat_id, session)
-    _tag_uploads(persona_key, chat_id, session.get("order_id"), attachment_paths)
+    _tag_uploads(persona_key, chat_id, session.get("order_id"), attachment_paths, reply_text)
