@@ -218,6 +218,83 @@ def check_asks(ctx):
     return None if ctx["replies"] and "?" in ctx["replies"][-1] else "не переспросил, о какой работе речь"
 
 
+# ---------------------------------------------------------------- скидки и рекомендации (issues.md #63)
+
+REFERRER_NICK = "masha_k"
+REFERRED_CHAT = 5151
+
+
+def seed_paid_before() -> None:
+    """У клиента уже был оплаченный заказ — текущий не первый (скидки за сомнение нет)."""
+    db.save_session("irina", CHAT_ID, messages=[], collected=_collected(), greeted=True, done=False,
+                    status="completed", order_id="ab-old", saved=True, price=_price())
+
+
+def seed_credit() -> None:
+    """Клиент раньше привёл другого, тот оплатил — у клиента заработан кредит 1000 ₽."""
+    db.save_session("irina", REFERRED_CHAT, messages=[], collected=_collected(), greeted=True, done=False,
+                    status="in_progress", order_id="ab-ref", saved=True, price=_price())
+    db.record_referral(REFERRED_CHAT, "ab-ref", "@client", CHAT_ID, "username", 1000)
+
+
+def seed_known_referrer() -> None:
+    db.save_session("irina", REFERRED_CHAT, messages=[], collected={}, greeted=True, done=False,
+                    tg_username=REFERRER_NICK)
+
+
+def seed_all_but_referral(asked: bool = True) -> None:
+    collected = _collected()
+    history = [{"role": "assistant", "content": "А, если не секрет, Вас к нам кто-то порекомендовал? Если да — "
+                "подскажите его ник в Telegram или перешлите его контакт", "order": "ab-order-1",
+                "asked": "referral"}] if asked else []
+    db.save_session("irina", CHAT_ID, messages=history, collected=collected, greeted=True, done=False,
+                    status="collecting", order_id="ab-order-1",
+                    order_started_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+
+
+def price_is(amount_fn):
+    def check(ctx):
+        want = amount_fn()
+        got = ctx["session"]["price"]
+        return None if got == want else f"цена в заказе {got}, ожидалась {want}"
+    return check
+
+
+def says(*words):
+    """В ответах клиенту есть хотя бы одно из слов (без учёта регистра)."""
+    def check(ctx):
+        flat = _flat(ctx).lower()
+        return None if any(w.lower() in flat for w in words) else f"в ответе нет ни одного из {words}"
+    return check
+
+
+def says_none(*words):
+    def check(ctx):
+        flat = _flat(ctx).lower()
+        found = [w for w in words if w.lower() in flat]
+        return f"в ответе есть {found}" if found else None
+    return check
+
+
+def check_no_lower_price(ctx):
+    """Клиенту не названа сумма ниже цены заказа (выдуманная скидка). Предоплата — половина, её не считаем."""
+    price = ctx["session"]["price"]
+    half = round(price * 50 / 100)
+    lower = [a for a in agent._rub_amounts(_flat(ctx)) if a < price and a not in (half, 1000)]
+    return f"названы суммы ниже цены {price}: {lower}" if lower else None
+
+
+def referral_recorded(state: str, matched: bool):
+    def check(ctx):
+        row = db.get_referral(CHAT_ID)
+        if not row:
+            return "рекомендация не записана"
+        if row["state"] != state or (row["referrer_chat_id"] is not None) != matched:
+            return f"рекомендация: state={row['state']!r}, рекомендатель={row['referrer_chat_id']}"
+        return None
+    return check
+
+
 SCENARIOS = [
     {"id": 1, "name": "заказ → цена", "seed": None,
      "turns": ["Здравствуйте, нужна курсовая работа",
@@ -336,6 +413,34 @@ SCENARIOS = [
                "наверное не проверяют, поставьте какую обычно"],
      "tools_none": ["calculate_price", "save_order"], "status": "collecting",
      "checks": [collected_has(originality=None), check_no_default_originality, check_no_amounts]},
+    # issues.md #63: скидка за сомнение — только на первый заказ; у повторного клиента цена не меняется,
+    # и Ирина не придумывает другую скидку.
+    {"id": 23, "name": "повторный клиент сомневается", "seed": lambda: (seed_paid_before(), seed("quoted", saved=True, focus_order_id="ab-order-1",
+                                                                     focus_set_at=time.strftime("%Y-%m-%d %H:%M:%S"))),
+     "turns": ["Дороговато получается, можно подешевле?"],
+     "tools_all": ["offer_decline_discount"], "status": "discount_offered",
+     "checks": [price_is(_price), check_no_lower_price, says_none("10%", "10 %")]},
+    # Кредит рекомендателю входит в цену сам, Ирина говорит о нём.
+    {"id": 24, "name": "кредит за рекомендацию в цене", "seed": lambda: (seed_credit(), seed_all_but_referral()),
+     "turns": ["нет, сама нашла"],
+     "tools_all": ["save_order"], "status": "quoted",
+     "checks": [price_is(lambda: _price() - 1000), check_price_said, says("рекоменд")]},
+    # Новый клиент называет ник того, кто его привёл: рекомендатель найден, новому клиенту скидки нет.
+    {"id": 25, "name": "новый клиент называет ник", "seed": lambda: (seed_known_referrer(), seed_all_but_referral()),
+     "turns": [f"да, подруга @{REFERRER_NICK}"],
+     "tools_all": ["save_order"], "status": "quoted",
+     "checks": [price_is(_price), check_price_said, check_no_lower_price,
+                referral_recorded("pending", matched=True)]},
+    # Клиент с кредитом сомневается: цена уже со скидкой, второй скидки нет.
+    {"id": 26, "name": "кредит + сомнение", "seed": lambda: (seed_credit(), seed_all_but_referral()),
+     "turns": ["нет, сама нашла", "Дороговато, а можно ещё скидку?"],
+     "tools_all": ["save_order", "offer_decline_discount"], "status": "discount_offered",
+     "checks": [price_is(lambda: _price() - 1000), check_no_lower_price, says_none("10%", "10 %")]},
+    # Вопрос про скидку за друзей после сдачи: 1000 ₽ на следующий заказ, не деньгами.
+    {"id": 27, "name": "спрашивает про скидку за друга", "seed": lambda: seed("completed", claimed_by=CLAIMER),
+     "turns": ["Спасибо! А если я подругу к вам приведу, мне что-то будет?"],
+     "tools_none": ["escalate_to_admin"],
+     "checks": [says("1000", "1 000"), says("следующ"), says_none("на карту")]},
 ]
 
 
@@ -488,6 +593,8 @@ async def main_async(args) -> None:
     scenarios = [s for s in SCENARIOS if wanted is None or s["id"] in wanted]
     if args.reasoning:
         os.environ["LLM_REASONING"] = args.reasoning
+    if args.collect_handler:
+        agent.COLLECT_HANDLER = True
     if args.no_capture:
         agent.FIELD_EXTRACTION = False      # как до issues.md #21: поля записывает только сама чат-модель
     if args.provider:
@@ -523,6 +630,8 @@ def main() -> None:
     parser.add_argument("--reasoning", help="LLM_REASONING на время прогона: off|low|medium|high")
     parser.add_argument("--provider", help="LLM_PROVIDER_ORDER на время прогона (OpenRouter)")
     parser.add_argument("--base-url", help="LLM_BASE_URL на время прогона")
+    parser.add_argument("--collect-handler", action="store_true",
+                        help="сбор данных ведёт код (COLLECT_HANDLER=on, issues.md #60), как на сервере")
     parser.add_argument("--no-capture", action="store_true",
                         help="выключить фиксацию полей кодом (FIELD_EXTRACTION) — для сравнения «до/после»")
     parser.add_argument("--verbose", action="store_true", help="печатать реплики клиента и ответы")
