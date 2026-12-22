@@ -640,7 +640,7 @@ async def _apply_pause_payment(client: TelegramClient, order_id: str, note: str 
     if order is None:
         return None, "Нет такого заказа."
 
-    reason = "Оплата клиента не найдена в банке" + (f": {note}" if note else "")
+    reason = db.PAYMENT_NOT_FOUND_REASON + (f": {note}" if note else "")
     order["paused"] = True
     order["escalation_reason"] = reason
     order["escalated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -2159,6 +2159,27 @@ async def _sync_cash_register(client: TelegramClient) -> None:
     db.record_sheet_sync_result(True)
 
 
+_last_referrals_snapshot: list | None = None
+
+
+async def _sync_referrals() -> None:
+    """Вкладка «Рефералы» (issues.md #63) — журнал рекомендаций и кредитов для учёта. Пишется,
+    только когда журнал изменился, и в потоке: запрос к Google не держит цикл событий."""
+    global _last_referrals_snapshot
+    rows = db.list_referrals()
+    snapshot = [{k: v for k, v in r.items() if k != "updated_at"} for r in rows]
+    if snapshot == _last_referrals_snapshot:
+        return
+    try:
+        await asyncio.to_thread(sheets.sync_referrals, rows)
+    except Exception as exc:
+        logger.exception("Failed to sync referrals to Google Sheets")
+        db.record_sheet_sync_result(False, str(exc))
+        return
+    _last_referrals_snapshot = snapshot
+    db.record_sheet_sync_result(True)
+
+
 SHEET_SYNC_ALERT_THRESHOLD = 3  # подряд неудачных попыток синхронизации, прежде чем бить тревогу
 
 
@@ -2492,6 +2513,15 @@ def _short_card(session: dict, role: str, names: dict | None = None) -> str:
     return "\n".join(lines)
 
 
+# Строка под «🤝 Реферал» на карточке админа (issues.md #63).
+_REFERRAL_CARD_STATE = {
+    "pending": "   ✅ рекомендатель найден — получит 1000 ₽ на следующий заказ, когда клиент оплатит",
+    "used": "   ✅ рекомендатель найден, его скидка уже использована",
+    "unmatched": "   ❔ рекомендатель не найден (нет ника или контакта) — скидки никому",
+    "ineligible": "   ❌ скидки рекомендателю нет",
+}
+
+
 def _full_card(session: dict, role: str, names: dict | None = None) -> str:
     """Полная карточка: всё, что нужно для работы, небольшими блоками через пустую строку."""
     names = names or {}
@@ -2535,11 +2565,19 @@ def _full_card(session: dict, role: str, names: dict | None = None) -> str:
 
     if collected.get("referral"):
         lines += ["", f"🤝 Реферал: {_clip(collected['referral'], 200)}"]
+        if role == "admin" and session.get("chat_id") is not None:
+            # issues.md #63: нашёлся ли рекомендатель — кредит ему начисляется сам, без админа
+            ref = db.get_referral(session["chat_id"])
+            if ref:
+                lines.append(_REFERRAL_CARD_STATE.get(ref["state"], ref["state"])
+                             + (f" ({ref['note']})" if ref.get("note") else ""))
 
     if role == "admin":
         money = []
         if session.get("price") is not None:
             money.append(f"💰 Цена: {session['price']} ₽")
+        if session.get("discount_type") == "referral_credit":
+            money.append("🎁 В цене скидка 1000 ₽ за приведённого клиента")
         if _paid_amount(session) is not None:
             money.append(f"💵 Уже оплачено: {_paid_amount(session)} ₽")
         if money:
@@ -3140,6 +3178,7 @@ async def run_control_loop(client: TelegramClient) -> None:
             await _notify_pending_replies(client)
             await _notify_client_send_failures(client)
             await _sync_cash_register(client)
+            await _sync_referrals()
             await _check_sheet_sync_health(client)
             await _notify_deadline_reminders(client)
             await _notify_unanswered_corrections(client)

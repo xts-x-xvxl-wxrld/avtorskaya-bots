@@ -139,7 +139,48 @@ def sync_cash_register(rows: list[dict]) -> None:
     ws.update(values=values, range_name="A1", value_input_option="USER_ENTERED")
 
 
+REFERRALS_HEADERS = [
+    "Дата", "Новый клиент", "Новый клиент (chat_id)", "Заказ нового клиента", "Кто порекомендовал (со слов)",
+    "Рекомендатель", "Рекомендатель (chat_id)", "Как найден", "Кредит", "Сумма", "Списан на заказ",
+    "Примечание", "Обновлено",
+]
+_MATCHED_BY = {"username": "по нику", "contact": "по контакту"}
+
+
+def _get_referrals_worksheet():
+    tab_name = os.environ.get("GOOGLE_REFERRALS_TAB", "Рефералы")
+    return _get_or_create_worksheet(tab_name, REFERRALS_HEADERS)
+
+
+def sync_referrals(rows: list[dict]) -> None:
+    """Перезаписывает вкладку «Рефералы» целиком журналом рекомендаций (db.list_referrals,
+    issues.md #63): кто кого привёл, найден ли рекомендатель и что с его кредитом 1000 ₽ —
+    для учёта. Текст клиента («кто порекомендовал») и ники — через _sanitize_cell."""
+    ws = _get_referrals_worksheet()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    values = [REFERRALS_HEADERS]
+    for r in rows:
+        values.append([
+            r.get("created_at") or "",
+            _sanitize_cell(r.get("referred_name") or ""),
+            str(r["referred_chat_id"]),
+            r.get("referred_order_id") or "",
+            _sanitize_cell(r.get("referral_text") or ""),
+            _sanitize_cell(r.get("referrer_name") or ""),
+            str(r["referrer_chat_id"]) if r.get("referrer_chat_id") else "",
+            _MATCHED_BY.get(r.get("matched_by") or "", "не найден"),
+            r.get("credit", ""),
+            str(r.get("amount") or "") if r.get("credit") != "нет" else "",
+            r.get("used_on_order_id") or "",
+            _sanitize_cell(r.get("note") or ""),
+            now_str,
+        ])
+    ws.clear()
+    ws.update(values=values, range_name="A1", value_input_option="USER_ENTERED")
+
+
 def ensure_headers() -> None:
     """Call once manually (see scripts/setup_sheet.py) to create the tab & headers."""
     _get_worksheet()
     _get_cash_register_worksheet()
+    _get_referrals_worksheet()

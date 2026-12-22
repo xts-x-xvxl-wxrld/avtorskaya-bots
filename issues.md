@@ -2937,6 +2937,222 @@ Deployed 2026-12-18 ~14:34 MSK (master 97fef0f): server tests 646/646 in a temp 
 `/root/predeploy-61-20261218-1434/`; irina and control restarted. Checked on the server with an empty
 environment through the real import path: `COLLECT_HANDLER` follows `.env` for both processes.
 
+## Live test 2026-12-18 (Irina, production, #60 switched on) — findings
+
+End-to-end test through Telegram Desktop in the owner's reset test chat, ~16:25–17:05 MSK (tester's PC
+clock shows 14:25–15:05). The client wrote without punctuation, with typos, vague answers and pushback;
+the same Telegram account acted as admin and writer in the control bot. Path covered: details → quote →
+haggling → prepayment claim without a receipt → «⏸ Оплаты нет» → «▶️ Оплата нашлась» → claim → a new
+requirement mid-work → submit → «❌ На доработку» → resubmit → approve → balance claim → files → refund
+threat → corrections → writer's answer → approve → polite close. Order
+`irina-519192084-1797600388817933096`, курсовая «инфляция в России». Not checked against server logs:
+causes below are read from the chat, the cards and the code.
+
+**#60 details stage — worked.** Greeting, topic question with the price question deferred («Чтобы назвать
+точную цену…»), «через неделю максимум» → «ориентируемся на 25 декабря, верно?» (correct), the correction
+«лучше 23го» was taken (rush applied), an antiplagiarism question was answered and the originality
+question followed, «60 70 наверн» was accepted, referral «подруга маша» saved. First quote 8100 ₽ =
+7000 + 30 % rush (23 Dec is 5 days < 7) − 1000 referral: correct per `pricing.py`. No internal-step
+narration in this stage.
+
+**Problems, most serious first.**
+
+1. **Money: a discount request raised the price, and the wrong price was saved.** Client: «дорого… скиньте
+   цену плиз» → «С учётом скидки за рекомендацию от Маши стоимость курсовой — 8190 ₽» (up from 8100).
+   8190 = 9100 − 10 %: the `decline_offer` discount replaced the referral one (`calculate_price` takes one
+   `discount_type`), and the text still called it the referral discount. Client: «в смысле 8190??» → «…—
+   8100 ₽. Цена подходит?», with no correction of the mistake. The order kept 8190: prepayment asked
+   4095 ₽ (half of 8190), admin card «Цена: 8190 ₽», balance asked 4095 ₽, final card «оплачено 8190 ₽».
+   So the 8100 in the reply did not come from a saved calculation: model text became a price (breaks
+   the invariant in AGENTS.md). After a later escalation Irina asked 4050 ₽ for the balance, but the
+   order still says 8190. Client paid 4050 + 4050 = 8100; the system thinks 8190 was paid.
+2. **A mid-work requirement was lost and the client was told twice it was passed on.** «нужна отдельная
+   глава про ключевую ставку цб и источники не старше 2020го. передайте автору» → «Принято, передала
+   исполнителю»; later «все пожелания переданы исполнителю». Nothing reached the control bot; the order's
+   «Пожелания» stayed «побыстрее если можно». The writer delivered without the chapter → the refund
+   threat. (Only the after-delivery corrections path reaches the writer.)
+3. **Payment amount dispute ignored.** «половина от 8100 это 4050… перевела 4050» → «Работа передана
+   исполнителю» with no word on the amount; the payment card said «Предоплата 4095 ₽ — клиент утверждает,
+   что перевёл». The escalation card for the balance dispute named only the draft request, not the amount.
+4. **Balance: files released on the client's word, before any check.** «ок перевела 4050 скидывайте
+   работу» → files sent at once, order «✅ Завершён», card «Проверьте оплату — Доплата 4095 ₽» with only
+   «⏸ Оплаты нет». No receipt was ever sent for either payment, and at the end Irina said «Чеки больше не
+   нужны». (May be by design — the owner should confirm.)
+5. **Silence after «⏸ Оплаты нет».** The client's «как не видите?? я перевела…» got no reply and no
+   escalation card until the admin pressed «▶️ Оплата нашлась».
+6. **Methodics and wishes never asked** in the details stage: originality was followed straight by the
+   referral question. The order card then showed «методические указания: нет», which the client never
+   said.
+7. **Smaller.** Volume «25-30 / 28 стр.» asked and then ignored without a word (price stays at the 40-page
+   standard). «до 22го успеете?» on corrections → «доработана в срок», and the corrections card omits
+   the date. «Оригинальность клиент проверяет сам» (third person to the client). The payment nudge opens
+   with «Добрый день!» mid-conversation and writes «ваш» in lowercase. Two thank-you messages, each with
+   the same referral pitch, plus «Файлы работы отправлены Вам автоматически». Referral answer garbled:
+   «Скидка будет для Вас на следующий заказ, если Маша кого-то порекомендует». The «оплачено» amount
+   differs between cards for the same order (8190 on the escalation card, 4095 on the next review card).
+
+**Worked.** Price matched `pricing.py` on the first quote; «Оплаты нет» / «Оплата нашлась» reached the
+client and resumed the work; claim, submit, «На доработку» with a reason, resubmit, approve and the
+corrections round all worked; the corrections card summarised the three points correctly; the
+auto-escalation safety net paused the chat when the model promised «разберусь» without calling the tool;
+the refund demand was escalated, not answered.
+
+**Test data left in production:** this order (8190 ₽ recorded, «оплачено 8190», completed, corrections
+answered) and its Google Sheet row; the placeholder file `Kursovaya_inflyaciya.docx` in its deliverables.
+
+## 62. Discounts stacked wrong: the hesitation discount replaced the referral one and raised the price — FIXED 2026-12-19 (offline tests, not deployed)
+
+**What was wrong.** Live test 2026-12-18, problem 1 above. A client who named a referrer was quoted
+8100 ₽ (9100 − 1000 referral). When they said «дорого», `offer_decline_discount` recomputed the price
+with the 10 % hesitation discount *instead of* the referral one: 9100 − 10 % = 8190, higher than before.
+The status `discount_offered` then made `_resolve_discount_type` return `decline_offer`, so 8190 went
+into the prepayment, the balance and the order. This hits every referred client whose price is under
+10 000 ₽ (10 % < 1000 ₽): every реферат and курсовая.
+
+**Why.** `calculate_price` takes one `discount_type`. Nothing in the prompt, the tool descriptions, the
+README or `pricing.py` said how the two discounts combine, so the code's replacement was nobody's decision.
+
+**Owner's rule (2026-12-19): discounts do not combine; the referral discount wins.** If the referral
+discount applies to this order, a hesitation gets no extra discount. If the client already used their
+referral discount on another order (it is once per client), the 10 % applies as before.
+
+**What was done.**
+- `_resolve_discount_type`: checks the referral first; `decline_offer` only when no referral applies.
+  Used by `save_order` and `request_prepayment`, so the deposit and the balance keep the referral price.
+- `_tool_offer_decline_discount`: with a referral that applies, it keeps the referral price and returns a
+  note for the model: no extra discount, the price already includes the referral discount, don't invent
+  another one; if the client is still unhappy, `escalate_to_admin` (the existing rule after a discount).
+  The status still becomes `discount_offered`, so the next doubt goes to escalation.
+- `offer_decline_discount` tool description: «скидки не складываются».
+- Tests: `tests/test_discount_rules.py` (referral kept on hesitation, 6000 and deposit 3000; no referral,
+  10 % as before; referral already used elsewhere, 10 %). The first fails without the fix (6300 ≠ 6000).
+  Full suite 649/649 OK.
+
+**Not covered.** The real model's wording of «цена уже со скидкой по рекомендации» was not tested, only
+offline. The other half of problem 1 (the reply said 8100 while the order held 8190: model text acted as
+a price) is a separate issue and is not fixed here.
+
+**Note 2026-12-22.** Reworked in #63, never committed on its own: the referred client no longer gets a
+discount, so "referral wins" became "a referrer's credit wins, and the 10 % is for a first order only".
+The guarantee this entry was about — a hesitation never raises the price — is kept and tested in
+`tests/test_discount_rules.py`.
+
+## 63. Referral discount goes to the wrong person and is never recorded for the referrer; hesitation discount on every order — FIXED 2026-12-22 (offline tests, not deployed)
+
+**What is wrong.** The original sales script (the owner's text the prompt was built from) says the
+reward for a recommendation goes to the person who recommended: «за каждого приведённого клиента —
+1 000 ₽». The system prompt says the same («на следующий заказ самого клиента (не для нового
+клиента)», no amount). The code does the opposite: the *new* client who names a referrer gets 1000 ₽
+off their own order (`referral_discount_flat`, `calculate_price(discount_type="referral")`), at most
+once per client ever. The referrer gets nothing: the README says the team credits them by hand from the
+Sheet, but the Sheet has no referral column (the «Скидка» column only shows a discount amount) and the
+control bot has no way to change a price. The prompt also contradicts itself: the «Правила» line
+«Реферальная скидка действует только один раз на клиента» describes the code's version. In the
+2026-12-18 live test this produced «Скидка будет для Вас на следующий заказ, если Маша кого-то
+порекомендует» to a client who had just been given the discount.
+
+Checked against the script on 2026-12-22 (offline `calculate_price`): the hesitation discount (10 %,
+course paper 6000 → 5400) and the 50 % prepayment match; the new client's 1000 ₽ (6000 → 5000) is not
+in the script; the referrer's reward is missing. The script's closing line offers «10 % на карту, либо
+скидку в счет работы» — that variant is not used (see decisions).
+
+**Decided 2026-12-22.**
+- The referrer gets a flat 1000 ₽ off their next order (`referral_discount_flat`). No payment to a card.
+- One credit for every recommended client («за каждого»), not once ever.
+- The recommended (new) client gets no referral discount.
+- Fully automatic, no admin step; every referral is recorded for accounting and for correct prices
+  on later orders.
+- The referrer is identified only exactly: by the @username the new client gives, or by a Telegram
+  contact the new client forwards. A typed name alone gives no credit (it is still recorded).
+- The 10 % hesitation discount is for the client's first order only (the script's «единоразовую»).
+  Today it is offered on every order. On a later order a hesitation gets no discount.
+
+**Also decided 2026-12-22 (all six confirmed).**
+1. Several credits: one credit per order (no stacking of several on one order); the rest carry over.
+2. A credit and the hesitation discount never meet: a credit is used only on a later order, and the
+   hesitation discount only on the first. (Replaces the 2026-12-19 "referral wins" rule in #62.)
+3. A credit is earned when the recommended client's prepayment is confirmed, and cancelled if that order
+   is refunded or cancelled before the credit is used.
+4. Self-referral (same Telegram account), a second referrer for the same new client, and a client who
+   has ordered before counting as «new» give no credit.
+5. «First order» = the client (chat_id, across both personas, as for the referral check) has no other
+   order, open or archived, whose prepayment was confirmed. An abandoned or unpaid first order does not
+   use it up; with two open unpaid orders, the 10 % is still given once (reserved atomically, like the
+   referral discount).
+6. On a later order, `offer_decline_discount` keeps the price and tells the model: no discount, don't
+   promise one; if the client still refuses, `escalate_to_admin` (the existing rule after a discount).
+
+**Design.**
+- *Username.* `client_username` holds the username or, if there is none, the first name
+  (`_process_message`), so it cannot be matched safely. Add a column with the real Telegram username
+  only, updated on every message. Match case-insensitively, without «@», against past clients; exactly
+  one match → referrer, none or several → no credit. No Telegram username lookup from the persona
+  account (rate-limited, ban risk): only clients we already know can be matched.
+- *Contact.* Today a forwarded contact card arrives as «(пустое сообщение без текста)». Read its
+  `user_id` (= our `chat_id`) and match it; drop the phone number, never store it or show it to the model.
+- *Record.* New table `referrals`: referrer chat_id, referred chat_id, referred order, how matched
+  (username / contact / unmatched text), amount, state `pending → earned → used | cancelled`, the order the
+  credit was used on, timestamps. Additive migration with a test.
+- *Applying.* On the referrer's next order, `_resolve_discount_type` reserves one earned credit in the
+  same transaction that marks it used (the pattern of `reserve_referral_discount`); `calculate_price`
+  applies it, so quote, deposit, balance, cards and Sheet show the same price. An order already quoted
+  with the old new-client discount keeps it to the end (`request_prepayment` recalculates the price —
+  without this the deposit would jump by 1000 ₽).
+- *Model.* The credit appears in the «[Состояние заказа]» block, never decided by the model. Prompt:
+  the «Условия работы» line gets the amount («1000 ₽ за каждого, на следующий заказ»); the «Правила» line
+  about once per client is rewritten; the referral question asks for a Telegram username or a forwarded
+  contact.
+- *Visibility.* Sheet: a «Рефералы» tab (one row per referral) and a «Рекомендовал» column on «Заказы»;
+  a line on the admin card. Changes Sheet columns and the schema: owner's yes needed (AGENTS.md rule 6).
+- *Hesitation discount.* `_tool_offer_decline_discount` and `_resolve_discount_type` check «first
+  order» in code before applying `decline_offer`; an order already in `discount_offered` keeps its price.
+  Prompt and tool description: «разовая скидка 10% — только на первый заказ».
+- README: rewrite the referral and hesitation-discount paragraphs.
+
+**What was done (branch `referral-credits`).**
+- `db.py`: chat column `tg_username`; table `referrals`; `record_referral`, `find_client_by_username`,
+  `is_known_client`, `reserve_referral_credit` / `referral_credit_on_order` / `release_referral_credit` /
+  `available_referral_credits`, `list_referrals`; `has_paid_order`, `decline_discount_allowed` /
+  `reserve_decline_discount`. The old `has_used_referral_discount` / `reserve_referral_discount` are gone.
+  Both additions are created on startup (`CREATE TABLE IF NOT EXISTS`, `_ensure_columns`).
+- `pricing.py`: `referral_credit` uses `referral_discount_flat` like the old `referral`.
+- `agent.py`: `_resolve_discount_type` — old `referral` kept, else one credit, else the 10 % only after
+  `offer_decline_discount` and only on a first order. `save_order` may take a new credit;
+  `request_prepayment` and `offer_decline_discount` only keep the one already on the order (the deposit
+  is always from the price the client heard). `calculate_price` no longer takes `discount_type` from the
+  model; it previews the credit without taking it. `decline_order` gives a taken credit back.
+  `_sync_referral` (on every `_persist`) records the referral; a forwarded contact is read in
+  `_extract_text_and_file` (Telegram id and name only, the phone is dropped) and matched in
+  `_process_message`; the real username is saved on every message.
+- Prompt: item 8 asks for a nick or a contact; «Скидка за рекомендации» now says 1000 ₽ to the referrer
+  for each client, nothing to the new client, no cash; a line that the 10 % is for the first order only;
+  the «один раз на клиента» rule replaced by «скидки решает код, не складываются». Tool descriptions of
+  `calculate_price` and `offer_decline_discount` updated. The ready-made referral question
+  (`phrases.py`) asks for a nick or a contact; the reader keeps the «@».
+- Control bot: «Рефералы» tab (written in a thread, only when the journal changed); on the admin card,
+  whether the referrer was found and «🎁 В цене скидка 1000 ₽ за приведённого клиента».
+- Tests: `tests/test_discount_rules.py` (rewritten for #63), `tests/test_referrals.py` (new); the old-rule
+  tests in `test_multi_order_db.py` and `test_multi_order_agent.py` replaced by the same guarantees for
+  the new rules (one discount across two live orders and both personas). Full suite 675/675 OK.
+
+**Deviations from the design, and why.**
+- «Prepayment confirmed»: the bot has no confirmation step — `confirm_payment_sent` moves the order to
+  work on the client's word and admins check later. So a credit counts as earned when the referred client
+  has an order past `awaiting_prepayment` and their chat is not paused by «⏸ Оплаты нет». It is computed
+  when the credit is used, so «Оплата нашлась» makes it count again without extra code.
+- «Cancelled if refunded»: there is no refund or cancel flow in the bot, so nothing can trigger it. The
+  state exists only as a word in the design; a credit for a paid order is not taken back automatically.
+- Sheet: only the «Рефералы» tab. The «Рекомендовал» column on «Заказы» was not added — it would
+  rewrite that tab's header row, and the journal tab already has the referrer per client.
+- Two open unpaid orders: an abandoned unpaid order that got the 10 % still blocks it on a second open
+  order (the code cannot tell abandoned from in progress). A credit taken by an order the referrer then
+  abandons stays on that order.
+
+**Not covered.** The real model's handling of the new question, the notes and a forwarded contact was
+not tested (offline only; a `scripts/model_ab.py` run costs money). Username matching works only for
+clients who wrote after this is deployed (the nick was not stored before). Existing orders with the old
+discount keep it; past referral names are not back-filled as credits.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
