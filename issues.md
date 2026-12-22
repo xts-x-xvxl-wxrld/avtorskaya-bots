@@ -2097,7 +2097,7 @@ model text copied from the earlier order (18:54 PC time = 20:54 MSK on 2026-12-1
 still covers it: it fires when the client wrote that they paid (`_PAYMENT_SENT_RE` matches «…600
 уже перевёл»), not only after a failed tool call.
 
-## 45. Irina never reads attached files and asks for what is in them — OPEN
+## 45. Irina never reads attached files and asks for what is in them — FIXED 2026-12-22 (offline tests, not deployed)
 
 The client said «всё в файлах»; Irina asked volume, originality and (later) the deadline — all
 in the methodics and the assignment. By design: `_extract_text_and_file` passes only
@@ -2143,6 +2143,76 @@ manual check (`bot/pricing.py` docstring, README «Методичка нужна
   - Changes the price inputs, so it needs the owner's yes before merging (AGENTS.md rule 6).
   - Tests stay offline with fake files. How well the real model pulls requirements out of real
     methodics can only be judged on live traffic.
+
+**Built 2026-12-22 (collaborator chose PDF support; offline tests, not deployed).**
+
+- **Extraction:** new module `bot/file_text.py`.
+  - .txt in UTF-8 or cp1251; .docx via `zipfile` + `word/document.xml`; .pdf via `pypdf`.
+  - Capped at 8000 characters per file. Under 40 letters counts as no text (scans, empty files).
+  - Broken file → `None`. It runs in `asyncio.to_thread`.
+  - New pinned dependency `pypdf==7.4.2`: pure Python, with no dependencies of its own.
+- **Reading:** new module `bot/methodics.py`, called from `agent._read_files`.
+  - One short call per readable file (`purpose="file_read"`), with its own static system prompt and one
+    tool, `describe_file`.
+  - It returns `kind` (`requirements` | `other`), page/slide min–max, minimum originality, and a
+    summary of up to 300 characters.
+  - The file text is fenced between `<<<ФАЙЛ … ФАЙЛ>>>` and marked as data. It goes only to this
+    call: never into the chat history, the reader (#60), the system prompt or `collected`.
+- **When files are read:**
+  - while the order in focus is `collecting`;
+  - or when the focus order is further along but the message has words, since it may open a new order
+    («нужна курсовая, вот методичка»).
+  - A bare file sent to a paid order is not read (writer material, no cost).
+  - A failed call or an unclear answer → the file counts as unread, and the turn goes as before.
+  - Switch: `FILE_READING=off`.
+- **What code does with it:**
+  - `_apply_file_facts`: a `requirements` summary goes into `methodics` («имя файла: краткое
+    содержание») of the order the turn ends on. Page/slide/originality become `file_hints` on the
+    client's message, the way `asked` sits on replies. No schema change.
+  - A file that is `other` changes nothing (keeps #34).
+- **Ask, don't decide (collect path, `_collect_turn`).** It runs at the steps «ask a field», «other»
+  and «price»:
+  - `_drop_unsaid_hint_values`: the reader may have copied a number from the summary in the order
+    state. A page/slide/originality value whose number is not in the client's message is dropped.
+  - `_resolve_file_answer`:
+    - «да» to an offer → the methodics value is recorded;
+    - «нет» or «как в методичке» to a mismatch question → the methodics value;
+    - «да» to a mismatch question → the client's number stays;
+    - a new number → the reader records it.
+  - `_file_check`:
+    - A mismatch is asked once and before the price: pages or slides outside the range, or
+      originality below the requirement («Уточню: Вы указали 10 страниц, а в методичке — 6–7 страниц.
+      Оставляем Ваш вариант?»).
+    - Otherwise the next field to ask, if the methodics has it, is offered once instead of the plain
+      question («В методичке указан объём 6–7 страниц — ориентируемся на это?»).
+    - The offer carries `file_offer` and no `asked`, so it does not count toward `MAX_ASKS` (otherwise
+      «да» after an earlier plain question went to an admin).
+  - From a page range the upper bound is recorded, because a small work is priced per page.
+  - The reader's own `methodics` rewording («в файле») does not overwrite the summary.
+- **Old loop (`COLLECT_HANDLER` off, or stages it hands over):** the summary reaches `methodics` the
+  same way and the model sees it in the order state. A new static-prompt rule says not to ask about
+  methodics then, to offer the numbers, and to record them via `update_order` only after the client
+  agrees. This path relies on the model; only the collect path enforces it in code.
+
+**Tests:**
+- `tests/test_methodics.py` (16): extraction of txt/docx/pdf, scans, broken files and the cap;
+  parsing and comparison; the questions.
+- `tests/test_file_reading_turn.py` (14): whole turns covering the offer → «да» → next offer, the
+  client's own number, a mismatch kept or replaced, a mismatch before the price, a reader number
+  taken from the summary, a non-methodics file, a scan with no call, the file text staying out of
+  the chat, the switch, a failed call, a bare file to a paid order, and the old loop.
+- Without the `agent.py` wiring, 11 of the 14 turn tests fail. The other 3 check cases where nothing
+  should happen.
+- Full suite 676/676.
+
+**Limits:**
+- Only page/slide count and originality are compared. Deadline, work type and topic from the file are
+  only in the summary.
+- A file that arrives after the price is named is not read (status no longer `collecting`).
+- Hints live on history messages; a chat long enough to trim them loses the hints but keeps the summary.
+- Not tested on the real model or live Telegram: how well it pulls requirements out of real methodics,
+  and whether it obeys the injection rule.
+- Changes the price inputs: needs the owner's yes before merging (AGENTS.md rule 6).
 
 ## 46. A finished order still counts as open and derails the start of a new order — OPEN
 

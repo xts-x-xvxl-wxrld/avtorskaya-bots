@@ -15,7 +15,7 @@ from pathlib import Path
 from openai import RateLimitError
 from telethon.events import NewMessage
 
-from . import ai_client, collect, db, phrases, reader, router, sheets, usage
+from . import ai_client, collect, db, file_text, methodics, phrases, reader, router, sheets, usage
 from .pricing import calculate_price, load_pricing
 
 logger = logging.getLogger(__name__)
@@ -1415,6 +1415,12 @@ def _static_system_prompt() -> str:
   есть и где они («есть, в файле metod.pdf»), их краткое содержание, или «нет». Если клиент
   прислал файлы, а про методичку ещё не ответил — одной короткой фразой спроси, есть ли
   среди них методичка или задание.
+- Методичку или задание из файла система читает сама: краткое содержание появляется в
+  поле methodics («Методичка_эссе.docx: …»). Тогда про методичку не спрашивай. Объём и
+  оригинальность из методички сама не записывай: если клиент их не называл — предложи
+  («В методичке указан объём 6–7 страниц — ориентируемся на это?») и запиши через
+  update_order только после его согласия; если клиент назвал другое — один раз уточни,
+  оставляем ли его вариант, и запиши то, что он ответит.
 - Не придумывай информацию о заказе, которую клиент не называл.
 - Реферальная скидка действует только один раз на клиента за всё время — если по истории
   заказов видно, что она уже использована, calculate_price/save_order/request_prepayment
@@ -2776,6 +2782,184 @@ def _read_messages(session: dict, orders: list[dict]) -> list[dict]:
     return reader.build_messages(_today_human(), orders_text, dialog_text)
 
 
+# ---- Файлы клиента: чтение и сверка с его словами (issues.md #45) -----------------------------------
+# Пока по заказу идёт сбор данных, текст присланного .txt/.docx/.pdf (bot/file_text.py) читает короткий
+# вызов модели (bot/methodics.py): методичка это или нет, какие в ней объём и оригинальность. Код кладёт
+# краткое содержание методички в methodics, а объём и оригинальность — подсказками на сообщение клиента
+# ({"file_hints": …}). Записываются они только после согласия клиента (_file_check). Файл не читается —
+# ход идёт как раньше. Выключатель: FILE_READING=off в .env + перезапуск.
+FILE_READING = os.environ.get("FILE_READING", "on").strip().lower() not in ("off", "0", "false", "no")
+_FILE_NOTES_LIMIT = 900
+_AS_IN_METHODICS_RE = re.compile(r"как\s+в\s+методичк|по\s+методичк|как\s+там|как\s+указано", re.IGNORECASE)
+
+
+async def _read_files(persona_key: str, chat_id: int, session: dict, attachment_paths: list[str] | None,
+                      turn_id: str) -> list["methodics.FileFacts"]:
+    """Описание каждого читаемого файла хода. Никогда не ломает ход: сбой — файл просто не прочитан."""
+    if not FILE_READING:
+        return []
+    if session.get("status", "collecting") != "collecting":
+        # Заказ в фокусе уже дальше сбора данных: файл без слов — скорее всего к нему (материалы исполнителю),
+        # не читаем. Со словами — может открыться новый заказ («нужна курсовая, вот методичка»).
+        words = re.sub(r"\[Клиент прислал файл:[^\]]*\]", "", session["messages"][-1].get("content") or "")
+        if not words.strip():
+            return []
+    facts = []
+    for path in attachment_paths or []:
+        if not file_text.is_readable(path) or not Path(path).exists():
+            continue
+        text = await asyncio.to_thread(file_text.extract_text, path)
+        name = Path(path).name
+        if not text:
+            logger.info("file_read persona=%s chat=%s file=%s — текста нет", persona_key, chat_id, name)
+            continue
+        meta = {
+            "persona": persona_key, "chat_id": chat_id, "turn": turn_id, "iteration": 0,
+            "status": session["status"], "tool_choice": "required", "nudge": False, "history_msgs": 0,
+        }
+        try:
+            response = await _chat_with_rate_limit_retry(
+                methodics.build_messages(name, text), methodics.tools(), "required", [0], meta, purpose="file_read",
+            )
+            calls = response.choices[0].message.tool_calls or []
+            args = json.loads(calls[0].function.arguments) if calls else None
+        except Exception:
+            logger.warning("file_read persona=%s chat=%s file=%s — вызов модели не удался",
+                           persona_key, chat_id, name, exc_info=True)
+            continue
+        fact = methodics.parse(name, args, _strip_injection)
+        if fact is None:
+            logger.warning("file_read persona=%s chat=%s file=%s — непонятный ответ", persona_key, chat_id, name)
+            continue
+        logger.info("file_read persona=%s chat=%s file=%s kind=%s hints=%s",
+                    persona_key, chat_id, name, fact.kind, fact.hints)
+        usage.record_event("file_read", {"persona": persona_key, "chat_id": chat_id, "turn": turn_id,
+                                         "status": session["status"]},
+                           kind=fact.kind, hints=fact.hints, chars=len(text))
+        facts.append(fact)
+    return facts
+
+
+def _strip_injection(text: str) -> str:
+    """Краткое содержание уходит в methodics, а оттуда — в карточку и в состояние заказа: без разметки."""
+    return re.sub(r"[<>\[\]{}`]", "", text)
+
+
+def _apply_file_facts(session: dict, user_msg: dict, facts: list["methodics.FileFacts"]) -> bool:
+    """Краткое содержание методички — в methodics заказа в фокусе, объём и оригинальность — подсказками
+    на сообщение клиента. Повторный вызов в том же ходу ничего не меняет. True — methodics изменилось."""
+    if not facts or session.get("status", "collecting") != "collecting":
+        return False
+    hints = dict(user_msg.get("file_hints") or {})
+    notes = list(user_msg.get("file_notes") or [])
+    for fact in facts:
+        if fact.kind != methodics.REQUIREMENTS:
+            continue
+        hints.update(fact.hints)
+        note = methodics.methodics_note(fact)
+        if note not in notes:
+            notes.append(note)
+    if hints:
+        user_msg["file_hints"] = hints
+    if not notes:
+        return False
+    user_msg["file_notes"] = notes
+    collected = session["collected"]
+    current = str(collected.get("methodics") or "").strip()
+    if not current or _PLAIN_NO_RE.match(current) or _is_bare_file_names(current):
+        current = ""
+    added = [n for n in notes if n not in current]
+    if not added:
+        return False
+    collected["methodics"] = "; ".join([current] + added if current else added)[:_FILE_NOTES_LIMIT]
+    return True
+
+
+def _order_file_info(messages: list[dict], order_id: str | None, current: dict | None = None) -> tuple[dict, list]:
+    """Подсказки из файлов и заметки методички по заказу: сообщения клиента с пометкой этого заказа и
+    текущее (его пометит конец хода). Позднее перекрывает раннее."""
+    hints, notes = {}, []
+    for m in messages:
+        if m.get("role") != "user" or not (m is current or (order_id and m.get("order") == order_id)):
+            continue
+        hints.update(m.get("file_hints") or {})
+        notes.extend(n for n in m.get("file_notes") or [] if n not in notes)
+    return hints, notes
+
+
+def _file_question_counts(messages: list[dict], order_id: str | None) -> tuple[Counter, Counter]:
+    offers, mismatches = Counter(), Counter()
+    for m in messages:
+        if m.get("role") == "assistant" and order_id and m.get("order") == order_id:
+            for f in m.get("file_offer") or {}:
+                offers[f] += 1
+            if m.get("file_mismatch"):
+                mismatches[m["file_mismatch"]] += 1
+    return offers, mismatches
+
+
+def _last_reply_for(messages: list[dict], order_id: str | None, current: dict) -> dict | None:
+    """Наш последний ответ перед сообщением клиента, если он был по этому заказу."""
+    position = next((i for i, m in enumerate(messages) if m is current), len(messages))
+    before = messages[:position]
+    last = next((m for m in reversed(before) if m.get("role") == "assistant"), None)
+    return last if last is not None and order_id and last.get("order") == order_id else None
+
+
+def _drop_unsaid_hint_values(read: "reader.ReadResult", hints: dict, user_text: str) -> None:
+    """Разбор мог взять объём или оригинальность из краткого содержания методички в состоянии заказа —
+    без согласия клиента такое число не записываем: оно должно быть в его сообщении."""
+    said = set(re.findall(r"\d+", user_text or ""))
+    for f in methodics.HINT_FIELDS:
+        if f in read.fields and f in hints:
+            number = re.search(r"\d+", str(read.fields[f]))
+            if number and number.group() not in said:
+                read.fields.pop(f)
+
+
+def _resolve_file_answer(session: dict, user_msg: dict, user_text: str, read_fields: dict, hints: dict) -> bool:
+    """Ответ клиента на наш вопрос по методичке: «да» на предложение — число из методички; «нет» / «как в
+    методичке» на уточнение — тоже из методички, «да» на уточнение — его число остаётся; своё новое число
+    клиента записал разбор. True — ответ принят (поле записано или подтверждено)."""
+    order_id = session.get("order_id")
+    last = _last_reply_for(session["messages"], order_id, user_msg)
+    if last is None:
+        return False
+    collected = session["collected"]
+    text = (user_text or "").strip()
+    yes = bool(_CONFIRMATION_RE.match(text)) and not re.search(r"\bнет\b", text, re.IGNORECASE)
+    for f, value in (last.get("file_offer") or {}).items():
+        if f not in read_fields and not collected.get(f) and (yes or _AS_IN_METHODICS_RE.search(text)):
+            collected[f] = value
+            return True
+    f = last.get("file_mismatch")
+    if f and f not in read_fields and f in hints:
+        if _PLAIN_NO_RE.match(text) or _AS_IN_METHODICS_RE.search(text):
+            collected[f] = methodics.offer_value(f, hints[f])
+            return True
+        if yes or re.match(r"^\W*(?:да|оставл|верно|точно|всё\s+так|все\s+так)", text, re.IGNORECASE):
+            return True   # клиент подтвердил своё число — оставляем, подтверждаем и идём дальше
+    return False
+
+
+def _file_check(session: dict, user_msg: dict, hints: dict, next_field: str | None,
+                allow_offer: bool) -> tuple[str, dict] | None:
+    """Вопрос по методичке вместо обычного: (текст вопроса, пометка для ответа) или None.
+    Расхождение спрашиваем один раз; число из методички предлагаем вместо вопроса о поле — тоже один раз."""
+    order_id = session.get("order_id")
+    collected = session["collected"]
+    offers, mismatches = _file_question_counts(session["messages"], order_id)
+    for f in methodics.HINT_FIELDS:
+        if f in hints and not mismatches[f] and methodics.conflicts(f, collected.get(f), hints[f]):
+            return methodics.mismatch_question(f, collected.get(f), hints[f]), {"file_mismatch": f}
+    if allow_offer and next_field in hints and not collected.get(next_field) and not offers[next_field]:
+        value = methodics.offer_value(next_field, hints[next_field])
+        # Без пометки asked: предложение из методички — не вопрос о поле, и в счёт MAX_ASKS (после которого
+        # чат уходит к человеку) не идёт. «Нет» без числа — дальше обычный вопрос о поле.
+        return methodics.offer_question(next_field, hints[next_field]), {"file_offer": {next_field: value}}
+    return None
+
+
 async def _read_message(persona_key: str, chat_id: int, session: dict, orders: list[dict],
                         turn_id: str) -> "reader.ReadResult | None":
     """Разбор последнего сообщения клиента или None, если вызов не удался или ответ непонятен.
@@ -3060,7 +3244,8 @@ def _reset_nudges(persona_key: str, chat_id: int, session: dict) -> None:
 
 async def _collect_turn(persona_key: str, persona_name: str, event, session: dict, user_msg: dict,
                         user_text: str, username: str | None, turn_id: str,
-                        attachment_paths: list[str] | None) -> CollectOutcome:
+                        attachment_paths: list[str] | None,
+                        file_facts: list["methodics.FileFacts"] | None = None) -> CollectOutcome:
     chat_id = event.chat_id
     if not session.get("order_id") and session.get("status", "collecting") == "collecting":
         # Первое обращение: id заказу выдал бы конец хода, а без id разбор и решение заказа не видят.
@@ -3071,6 +3256,11 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
         return CollectOutcome()
     messages = session["messages"]
     asked = collect.asked_counts(messages)
+    focus_hints, focus_notes = _order_file_info(messages, session.get("order_id"), user_msg)
+    if focus_hints:
+        _drop_unsaid_hint_values(read, focus_hints, user_text)
+    if focus_notes and "methodics" in read.fields:
+        read.fields.pop("methodics")   # краткое содержание из файла не затираем пересказом «в файле» (#45)
     plan = collect.decide(read, orders, session.get("order_id"), user_text, asked)
     logger.info("collect_plan persona=%s chat=%s kind=%s order=%s fields=%s step=%s plan_order=%s field=%s reason=%s",
                 persona_key, chat_id, read.kind, read.order_id, sorted(read.fields), plan.step, plan.order_id,
@@ -3111,12 +3301,41 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
 
     labels = _order_labels(_chat_orders(persona_key, chat_id, session))
     quote_question = _quote_question(plan.unpaid_quotes, labels) if opened and plan.unpaid_quotes else ""
+
+    # Файлы клиента (issues.md #45): краткое содержание методички — в заказ, к которому пришёл ход; ответ на
+    # наш вопрос по методичке; вопрос по методичке вместо обычного (предложить число / уточнить расхождение).
+    file_mark, file_question = {}, None
+    read_now = _apply_file_facts(session, user_msg, file_facts or [])
+    if plan.step in (collect.ASK_FIELD, collect.OTHER, collect.PRICE):
+        hints, _notes = _order_file_info(messages, session.get("order_id"), user_msg)
+        if hints:
+            order_asked = asked.get(session.get("order_id"), Counter())
+            if _resolve_file_answer(session, user_msg, user_text, read.fields, hints):
+                plan.saved = True
+                plan.field = collect.next_field(session["collected"], order_asked)
+                plan.step = collect.PRICE if plan.field is None else collect.ASK_FIELD
+            check = _file_check(session, user_msg, hints, plan.field, plan.step != collect.PRICE)
+            if check is not None:
+                file_question, file_mark = check
+                plan.step = collect.ASK_FIELD
+
     if plan.step == collect.PRICE or (plan.step == collect.ANSWER and not plan.field):
         # Всё для цены известно — цену считает и называет прежний цикл (calculate_price → save_order).
         return CollectOutcome(read_ok=True, opened_new=opened, quote_question=quote_question)
 
-    text, asked_field = await _collect_reply(persona_key, persona_name, chat_id, username, session, plan, asked,
-                                             user_text, turn_id)
+    if file_question:
+        if not session.get("greeted"):
+            lead, mark = f"Добрый день, меня зовут {persona_name}", "."
+        elif read_now:
+            lead, mark = "Спасибо, методичку посмотрела", "."
+        elif plan.saved:
+            lead, mark = phrases.ack(len(session["messages"])), "!"
+        else:
+            lead, mark = "", ""
+        text, asked_field = _with_lead(lead, file_question, mark), file_mark.pop("asked", None)
+    else:
+        text, asked_field = await _collect_reply(persona_key, persona_name, chat_id, username, session, plan,
+                                                 asked, user_text, turn_id)
     if text is None:
         return CollectOutcome(read_ok=True, opened_new=opened, quote_question=quote_question)
     if quote_question:
@@ -3131,6 +3350,7 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
         reply_msg["tg_id"] = sent.id
     if asked_field:
         reply_msg["asked"] = asked_field
+    reply_msg.update(file_mark)
     messages.append(reply_msg)
     _finish_turn_attribution(persona_key, chat_id, session, user_msg, reply_msg)
     _persist(persona_key, chat_id, session)
@@ -3236,10 +3456,12 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
 
     # Сбор данных ведёт код (issues.md #60): ответ уже отправлен — ход закончен; разбор удался, но ход
     # дальше прежний (цена, оплата, другие стадии) — прежний цикл без своего разбора и экстрактора полей.
+    file_facts = await _read_files(persona_key, chat_id, session, attachment_paths, turn_id)   # issues.md #45
+
     collected_turn = None
     if COLLECT_HANDLER and user_text.strip():
         collected_turn = await _collect_turn(persona_key, persona_name, event, session, user_msg, user_text,
-                                             username, turn_id, attachment_paths)
+                                             username, turn_id, attachment_paths, file_facts)
         if collected_turn.done:
             return
     read_ok = collected_turn is not None and collected_turn.read_ok
@@ -3305,6 +3527,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
                                previous=previous, by=open_new_by, snippet=user_text[:200])
 
     _reset_nudges(persona_key, chat_id, session)
+    _apply_file_facts(session, user_msg, file_facts)   # к заказу, к которому пришёл ход (issues.md #45)
     collected = session["collected"]
     greeted = session["greeted"]
 

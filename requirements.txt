@@ -9,6 +9,8 @@ python-dotenv==1.2.4
 gspread==6.2.1
 google-auth==2.62.1
 openai==1.109.1
+# pypdf — текст из PDF-методичек клиента (issues.md #45); чистый Python, своих зависимостей нет
+pypdf==7.4.2
 
 # Транзитивные
 annotated-types==0.8.0
