@@ -92,6 +92,31 @@ class FileTurns(CollectHarness):
         self.assertTrue(self.reply(event).endswith(phrases.ask("wishes", "Эссе", 0)),
                         "про методичку уже не спрашиваем — она прочитана")
 
+    async def test_longer_yes_and_no_with_words(self):
+        for answer, expected in (("да, всё верно", "70%"), ("Хорошо, давайте так", "70%"),
+                                 ("нет, не уверена", None), ("да не, не надо", None)):
+            with self.subTest(answer=answer):
+                db.DB_PATH.unlink(missing_ok=True)
+                self.seed()
+                await self.turn("Вот методичка", describe(**REQUIREMENTS), read(reader.OTHER),
+                                files=[self.methodics_file()])
+                _, session = await self.turn(answer, read(reader.OTHER), text_resp("Поняла"))
+                self.assertEqual(session["collected"].get("originality"), expected)
+
+    async def test_bare_file_name_from_the_reader_is_replaced_by_the_summary(self):
+        self.seed()
+        path = self.methodics_file("Методичка_эссе.docx")
+        _, session = await self.turn("Вот методичка", describe(**REQUIREMENTS),
+                                     read(reader.OTHER, {"methodics": "Методичка_эссе.docx"}), files=[path])
+        self.assertEqual(session["collected"]["methodics"], f"Методичка_эссе.docx: {SUMMARY}")
+
+    async def test_reader_retelling_of_the_file_note_is_not_kept(self):
+        self.seed()
+        _, session = await self.turn("Вот методичка", describe(**REQUIREMENTS),
+                                     read(reader.OTHER, {"methodics": "Клиент прислал файл metodichka.docx"}),
+                                     files=[self.methodics_file()])
+        self.assertEqual(session["collected"]["methodics"], f"metodichka.docx: {SUMMARY}")
+
     async def test_own_number_instead_of_the_offer_is_recorded(self):
         self.seed()
         await self.turn("Вот методичка", describe(**REQUIREMENTS), read(reader.OTHER), files=[self.methodics_file()])

@@ -2790,6 +2790,14 @@ def _read_messages(session: dict, orders: list[dict]) -> list[dict]:
 # ход идёт как раньше. Выключатель: FILE_READING=off в .env + перезапуск.
 FILE_READING = os.environ.get("FILE_READING", "on").strip().lower() not in ("off", "0", "false", "no")
 _FILE_NOTES_LIMIT = 900
+# Согласие на вопрос по методичке: «да», «да, всё верно», «хорошо, давайте», «ориентируемся» — без «не/нет»
+# и без своего числа (число записывает разбор). Живая проверка 2026-12-22: «да, всё верно» не узнавалось.
+_FILE_YES_RE = re.compile(
+    r"^\W*(?:ну\s+)?(?:да|ага|угу|ок|окей|ok|хорошо|верно|конечно|согласн|подходит|подойд|пойд|давайте|"
+    r"ориентир|устраивает|отлично|оставля|всё\s+так|все\s+так|точно)",
+    re.IGNORECASE,
+)
+_FILE_NO_RE = re.compile(r"\bнет\b|\bне\b|\d", re.IGNORECASE)
 _AS_IN_METHODICS_RE = re.compile(r"как\s+в\s+методичк|по\s+методичк|как\s+там|как\s+указано", re.IGNORECASE)
 
 
@@ -2866,8 +2874,10 @@ def _apply_file_facts(session: dict, user_msg: dict, facts: list["methodics.File
     user_msg["file_notes"] = notes
     collected = session["collected"]
     current = str(collected.get("methodics") or "").strip()
-    if not current or _PLAIN_NO_RE.match(current) or _is_bare_file_names(current):
-        current = ""
+    names = {fact.name.lower() for fact in facts}
+    if (not current or _PLAIN_NO_RE.match(current) or _is_bare_file_names(current)
+            or current.strip(" .").lower() in names):
+        current = ""   # голое имя этого же файла (разбор записал его сам) — заменяем кратким содержанием
     added = [n for n in notes if n not in current]
     if not added:
         return False
@@ -2927,7 +2937,7 @@ def _resolve_file_answer(session: dict, user_msg: dict, user_text: str, read_fie
         return False
     collected = session["collected"]
     text = (user_text or "").strip()
-    yes = bool(_CONFIRMATION_RE.match(text)) and not re.search(r"\bнет\b", text, re.IGNORECASE)
+    yes = bool(_FILE_YES_RE.match(text)) and not _FILE_NO_RE.search(text)
     for f, value in (last.get("file_offer") or {}).items():
         if f not in read_fields and not collected.get(f) and (yes or _AS_IN_METHODICS_RE.search(text)):
             collected[f] = value
@@ -2937,7 +2947,10 @@ def _resolve_file_answer(session: dict, user_msg: dict, user_text: str, read_fie
         if _PLAIN_NO_RE.match(text) or _AS_IN_METHODICS_RE.search(text):
             collected[f] = methodics.offer_value(f, hints[f])
             return True
-        if yes or re.match(r"^\W*(?:да|оставл|верно|точно|всё\s+так|все\s+так)", text, re.IGNORECASE):
+        own = re.findall(r"\d+", str(collected.get(f) or ""))[:1]
+        repeats_own = set(re.findall(r"\d+", text)) <= set(own)   # «да, нужно 10» при своих 10
+        if (_FILE_YES_RE.match(text) and not re.search(r"\bнет\b|\bне\b", text, re.IGNORECASE)
+                and repeats_own):
             return True   # клиент подтвердил своё число — оставляем, подтверждаем и идём дальше
     return False
 
@@ -3259,8 +3272,11 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
     focus_hints, focus_notes = _order_file_info(messages, session.get("order_id"), user_msg)
     if focus_hints:
         _drop_unsaid_hint_values(read, focus_hints, user_text)
-    if focus_notes and "methodics" in read.fields:
-        read.fields.pop("methodics")   # краткое содержание из файла не затираем пересказом «в файле» (#45)
+    read_methodics_now = any(f.kind == methodics.REQUIREMENTS for f in file_facts or [])
+    if (focus_notes or read_methodics_now) and "methodics" in read.fields:
+        # Ответ про методичку — краткое содержание из файла, не пересказ разбора («в файле», «Клиент прислал
+        # файл …» — живая проверка 2026-12-22) (#45)
+        read.fields.pop("methodics")
     plan = collect.decide(read, orders, session.get("order_id"), user_text, asked)
     logger.info("collect_plan persona=%s chat=%s kind=%s order=%s fields=%s step=%s plan_order=%s field=%s reason=%s",
                 persona_key, chat_id, read.kind, read.order_id, sorted(read.fields), plan.step, plan.order_id,
