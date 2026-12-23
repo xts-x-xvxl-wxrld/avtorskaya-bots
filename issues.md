@@ -2668,7 +2668,7 @@ on the real model. As noted under «Why», a prompt rule may lose to a fresh exa
 copied reply shows up again in a live test, the next step is the repeat guard (compare the reply with the
 persona's last ~10 replies, skip short ones and code templates, retry once with a hint).
 
-## 55. A client's file is attached to the order in focus before the client says which order it is for — OPEN
+## 55. A client's file is attached to the order in focus before the client says which order it is for — FIXED 2026-12-22 (offline tests, not deployed)
 
 2026-12-16 13:49 MSK, diploma chat: the client sent a presentation (.pptx); Irina
 asked «Это презентация для текущего диплома или отдельная работа?»; the client answered «Отдельная
@@ -2680,6 +2680,27 @@ the end of that turn.
 **Fix idea:** hold files of a turn that asked «к какому заказу?» untagged (or tagged to «unclear»)
 and tag them when the client answers; or re-tag the files of the previous turn when a new order is
 opened right after them. Fits step 2 of #53 («which order»).
+
+**Done (first idea).** `_tag_uploads` (`bot/agent.py`) now gets the text of the reply the turn
+sent. If that reply asks which order or work the files are for (`_asks_which_order`: a sentence
+with «?» that matches `_WHICH_ORDER_QUESTION_RE`, e.g. «…для текущего диплома или отдельная
+работа?», «К какому заказу относится файл?»), the turn's files are tagged `HELD_FILE_TAG`
+(`"?held"`). No order has that id, so `control_bot._uploaded_files` gives the file to no order and
+no writer sees it. On the next turn whose reply does not ask again, the held files go to the order
+that turn is attributed to: the new order if the client said «отдельная работа» and one was opened,
+the current one if they said «к диплому». A turn in a paused chat (no reply) releases held files to
+the order in focus, as before. No schema change: the tag is a value in the existing
+`order_files.order_id`.
+
+Why the first idea and not the second: re-tagging the previous turn's files whenever a new order
+opens would also move a diploma's methodics when the client sends them and then asks for a second
+work. A false match of the question pattern costs only a delay of one turn.
+
+Limits: the question is recognised by wording, so a reworded question the pattern misses tags at
+once (the old behaviour). If the client never answers, the file stays held and reaches no order;
+an admin still sees it in the chat. Tests: `tests/test_held_files.py` (8; without the change the
+«отдельная работа» case keeps the file on the diploma). Not tested on the real model or live
+Telegram.
 
 ## 56. A message typed by hand from the persona account does not pause the chat — OPEN (cause unconfirmed)
 
