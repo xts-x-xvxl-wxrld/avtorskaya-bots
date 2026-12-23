@@ -1,6 +1,6 @@
 """Офлайн-тесты модели данных для нескольких открытых заказов одного клиента (issues.md #36):
 миграция старой БД (одна строка sessions = чат и его заказ) в active_orders, раскладка
-сохранения по строкам чата и заказа, реферальная скидка на два открытых заказа и учёт
+сохранения по строкам чата и заказа, разовая скидка на два открытых заказа и учёт
 lost update по строке заказа.
 
 Запуск:  python -m unittest discover -s tests -v
@@ -182,26 +182,28 @@ class TwoOrdersInOneChat(Base):
         self.assertEqual([o["order_id"] for o in db.list_chat_orders("irina", 5)], ["B"])
 
 
-class ReferralDiscount(Base):
-    def test_only_one_of_two_live_orders_gets_the_referral_discount(self):
-        db.save_session("irina", 9, messages=[], collected={"referral": "Маша"}, greeted=True, done=False,
-                        order_id="A", status="collecting")
-        db.save_session("irina", 9, messages=[], collected={"referral": "Маша"}, greeted=True, done=False,
-                        order_id="B", status="collecting")
-        self.assertTrue(db.reserve_referral_discount(9, "A"))
-        self.assertTrue(db.reserve_referral_discount(9, "A"), "повторно за тот же заказ — можно")
-        self.assertFalse(db.reserve_referral_discount(9, "B"))
-        self.assertTrue(db.has_used_referral_discount(9, exclude_order_id="B"))
-        self.assertFalse(db.has_used_referral_discount(9, exclude_order_id="A"))
+class OneDiscountAcrossLiveOrders(Base):
+    """Скидка, которая положена клиенту один раз, не достаётся двум открытым заказам сразу —
+    ни у одной персоны, ни через другую (issues.md #13, #36). С #63 это скидка за сомнение
+    (только первый заказ); прежняя реферальная скидка новому клиенту отменена."""
+
+    def test_only_one_of_two_live_orders_gets_the_hesitation_discount(self):
+        db.save_session("irina", 9, messages=[], collected={"work_type": "Эссе"}, greeted=True, done=False,
+                        order_id="A", status="discount_offered")
+        db.save_session("irina", 9, messages=[], collected={"work_type": "Эссе"}, greeted=True, done=False,
+                        order_id="B", status="discount_offered")
+        self.assertTrue(db.reserve_decline_discount(9, "A"))
+        self.assertTrue(db.reserve_decline_discount(9, "A"), "повторно за тот же заказ — можно")
+        self.assertFalse(db.reserve_decline_discount(9, "B"))
         # и через другую персону (тот же клиент) — тоже нельзя (issues.md #13)
         db.save_session("albert", 9, messages=[], collected={}, greeted=True, done=False, order_id="C")
-        self.assertFalse(db.reserve_referral_discount(9, "C"))
+        self.assertFalse(db.reserve_decline_discount(9, "C"))
 
-    def test_archived_referral_still_counts(self):
+    def test_archived_paid_order_means_not_the_first_order(self):
         db.save_session("irina", 9, messages=[], collected={"work_type": "Курсовая"}, greeted=True, done=False,
-                        order_id="old", status="completed", discount_type="referral")
+                        order_id="old", status="completed")
         db.archive_order("irina", 9, db.get_order("old"))
-        self.assertFalse(db.reserve_referral_discount(9, "new"))
+        self.assertFalse(db.reserve_decline_discount(9, "new"))
 
 
 if __name__ == "__main__":

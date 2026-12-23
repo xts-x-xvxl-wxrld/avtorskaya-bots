@@ -296,14 +296,24 @@ class Payments(MultiHarness):
 
 
 class ReferralAcrossOrders(MultiHarness):
-    async def test_second_live_order_does_not_get_the_referral_discount_again(self):
+    async def test_new_client_naming_a_referrer_gets_no_discount_on_either_order(self):
+        # issues.md #63: скидка за рекомендацию — рекомендателю, а не новому клиенту
         self.order("A", {**ESSAY, "referral": "Маша"}, "collecting", focus="A")
         await self.run_turn("Оформляйте", tool_resp("save_order"), text_resp("Записала"))
-        self.assertEqual(db.get_order("A")["discount_type"], "referral")
-        self.order("B", {**ESSAY, "referral": "Маша"}, "collecting", focus="B")
+        self.assertEqual(db.get_order("A")["discount_type"], "none")
+        self.assertEqual(db.get_referral(CHAT)["referral_text"], "Маша")
+
+    async def test_one_credit_goes_to_only_one_of_two_live_orders(self):
+        db.save_session("irina", 500, messages=[], collected=dict(ESSAY), greeted=True, done=False,
+                        status="in_progress", order_id="r500")
+        db.record_referral(500, "r500", "@client", CHAT, "username", 1000)
+        self.order("A", dict(ESSAY), "collecting", focus="A")
+        await self.run_turn("Оформляйте", tool_resp("save_order"), text_resp("Записала"))
+        self.assertEqual(db.get_order("A")["discount_type"], "referral_credit")
+        self.order("B", dict(ESSAY), "collecting", focus="B")
         await self.run_turn("И второе тоже оформляйте", tool_resp("save_order"), text_resp("Записала"))
-        self.assertIn("уже использовал реферальную скидку", self.calls[-1]["last_tool"])
-        self.assertNotEqual(db.get_order("B")["discount_type"], "referral")
+        self.assertEqual(db.get_order("B")["discount_type"], "none")
+        self.assertEqual(db.get_order("B")["price"], db.get_order("A")["price"] + 1000)
 
 
 if __name__ == "__main__":

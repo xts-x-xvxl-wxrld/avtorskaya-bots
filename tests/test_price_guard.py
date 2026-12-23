@@ -57,6 +57,11 @@ class KnownAmounts(unittest.TestCase):
         # предоплата, которую ещё не считал request_prepayment, но которая выводится из цены
         self.assertEqual(self.unknown("Предоплата 6000 ₽", {"prepaid_amount": None}), [])
 
+    def test_referral_discount_from_the_price_list_is_known(self):
+        # issues.md #63: «1000 ₽ за приведённого клиента» — из прайса и промпта, не выдумка
+        self.assertEqual(self.unknown("За каждого приведённого клиента — скидка 1000 ₽ на следующий заказ"), [])
+        self.assertEqual(self.unknown("Скидка 1500 ₽ за подругу"), [1500])
+
     def test_invented_amount_is_flagged(self):
         self.assertEqual(self.unknown(E4_MAX_AB), [10800])
         self.assertEqual(self.unknown(E4_MAX_REASONING_RUN), [10000])

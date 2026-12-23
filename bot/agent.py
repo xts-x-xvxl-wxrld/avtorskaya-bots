@@ -388,26 +388,16 @@ TOOLS = [
             "description": (
                 "Точно посчитать предварительную стоимость по прайсу — на основе всех полей, "
                 "уже сохранённых через update_order (тип работы, тема, объём, оригинальность, "
-                "срок). Ничего дополнительно передавать не нужно, кроме discount_type. Всегда "
-                "используй результат этой функции для озвучивания цены клиенту — никогда не "
-                "придумывай и не оценивай цену сам. Если клиент назвал того, кто его "
-                "порекомендовал (поле referral в update_order) — передай discount_type='referral'. "
+                "срок). Ничего передавать не нужно: положенную клиенту скидку функция учитывает "
+                "сама. Всегда используй результат этой функции для озвучивания цены клиенту — "
+                "никогда не придумывай и не оценивай цену сам. "
                 "Если тема технической направленности (программирование, инженерия, математика, "
                 "физика, химия, IT, автоматизация и т.п.) — такие работы не принимаются: функция "
                 "не считает цену и возвращает technical — тогда вызови decline_order. Если "
                 "manual_reason по другой причине — это внутренняя причина для тебя, клиенту её "
                 "не пересказывай (см. правила про manual_reason)."
             ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "discount_type": {
-                        "type": "string",
-                        "enum": ["none", "referral"],
-                        "description": "'referral' — если клиента привёл другой клиент, иначе не передавай (по умолчанию 'none')",
-                    },
-                },
-            },
+            "parameters": {"type": "object", "properties": {}},
         },
     },
     {
@@ -462,8 +452,10 @@ TOOLS = [
             "description": (
                 "Вызывай, когда клиент засомневался или отказался от предложенной цены. "
                 "Пересчитывает цену с разовой скидкой по прайсу и возвращает её — предложи "
-                "клиенту эту цену. Если клиент согласится на неё — вызови request_prepayment "
-                "как обычно."
+                "клиенту эту цену. Разовая скидка бывает только на первый заказ и не "
+                "складывается с другими: если она не положена, цена не меняется, и ответ "
+                "инструмента скажет, что ответить. Если клиент согласится — вызови "
+                "request_prepayment как обычно."
             ),
             "parameters": {"type": "object", "properties": {}},
         },
@@ -649,7 +641,7 @@ def _known_amounts(session: dict, working_messages: list[dict], history_end: int
 
     for i, m in enumerate(working_messages):
         if i == 0:
-            continue                         # статичный system: сумм в ₽ в нём нет
+            continue                         # статичный system: из его сумм в ₽ — только скидка за рекомендацию, ниже
         if m.get("role") == "tool":
             add_numbers(m.get("content") if isinstance(m.get("content"), str) else "")
             try:
@@ -678,7 +670,12 @@ def _known_amounts(session: dict, working_messages: list[dict], history_end: int
             known.add(int(prepaid))
         if price and prepaid:
             known.add(int(price) - int(prepaid))
-    percent = load_pricing().get("prepayment_percent", 50)
+    pricing = load_pricing()
+    # Скидка за рекомендацию — постоянная сумма из прайса, она названа в системном промпте: клиент
+    # может спросить о ней в любой момент, без вызова инструмента (issues.md #63).
+    if pricing.get("referral_discount_flat"):
+        known.add(int(pricing["referral_discount_flat"]))
+    percent = pricing.get("prepayment_percent", 50)
     for p in prices:
         prepay = round(p * percent / 100)
         known.update({p, prepay, p - prepay})
@@ -1225,11 +1222,13 @@ def _state_block(persona_name: str, greeted: bool, collected: dict, status: str,
         "quoted": (
             "Цена уже озвучена и заказ сохранён (save_order вызывать больше не нужно). "
             "Уточни, подходит ли клиенту предложение. Если да — вызови request_prepayment. "
-            "Если клиент сомневается или отказывается — вызови offer_decline_discount."
+            "Если клиент сомневается, отказывается или просит скидку — вызови offer_decline_discount, "
+            "даже если кажется, что скидка не положена: это решает инструмент. Сама не обещай "
+            "«проверить скидку»."
         ),
         "discount_offered": (
-            "Клиенту уже предложена скидка на случай сомнений. Если теперь согласен — "
-            "вызови request_prepayment."
+            "Клиент уже засомневался в цене, и offer_decline_discount уже вызван (скидка, если она "
+            "положена, уже в цене). Если теперь согласен — вызови request_prepayment."
         ),
         "awaiting_prepayment": (
             "Клиенту уже отправлены реквизиты на предоплату. Как только он напишет, что "
@@ -1372,7 +1371,8 @@ def _static_system_prompt() -> str:
    оригинальность — попроси клиента их назвать («Если там указан объём или
    оригинальность — подскажите») и зафиксируй через update_order в page_count/originality.
 7. Есть ли пожелания к работе (да/нет, если да — что именно).
-8. Не приводил ли его к вам другой клиент (по рекомендации) — если да, кто.
+8. Не приводил ли его к вам другой клиент (по рекомендации) — если да, попроси ник этого
+   человека в Telegram или переслать его контакт.
 
 Условия работы, которые можно объяснять клиенту если спросит (не придумывай других):
 - Оплата: 50% предоплата переводом по реквизитам (их даёт request_prepayment — номер
@@ -1390,10 +1390,14 @@ def _static_system_prompt() -> str:
 - Оригинальность клиент проверяет сам, в системе антиплагиата своего вуза. Если
   показатель ниже нужного — поднимаем его до требуемого уровня бесплатно.
 - Гарантия на работу — {guarantee_days} дней с момента передачи готовой работы.
-- Скидка за рекомендации: если клиент порекомендует вас другому человеку и тот
-  оформит заказ — на следующий заказ самого клиента (не для нового клиента)
-  действует скидка. Упомяни это, когда заказ полностью завершён (оплата получена и
-  работа отправлена).
+- Скидка за рекомендации: за каждого приведённого клиента, который оформит и оплатит
+  заказ, тот, кто порекомендовал, получает скидку 1000 ₽ на свой следующий заказ (на один
+  заказ — одна такая скидка, остальные переходят на следующие заказы). Новому клиенту,
+  которого привели, скидка не положена. Деньгами не выплачивается — только скидка. Чтобы
+  скидка нашла того, кто порекомендовал, новый клиент должен назвать его ник в Telegram
+  или переслать его контакт. Упомяни это с суммой (1000 ₽) — когда заказ полностью завершён (оплата получена
+  и работа отправлена) или когда клиент сам спросит.
+- Разовая скидка 10%, если клиент засомневался в цене, — только на первый заказ.
 
 Правила:
 - Задавай по одному вопросу за раз, не вываливай все вопросы сразу.
@@ -1463,10 +1467,10 @@ def _static_system_prompt() -> str:
   update_order только после его согласия; если клиент назвал другое — один раз уточни,
   оставляем ли его вариант, и запиши то, что он ответит.
 - Не придумывай информацию о заказе, которую клиент не называл.
-- Реферальная скидка действует только один раз на клиента за всё время — если по истории
-  заказов видно, что она уже использована, calculate_price/save_order/request_prepayment
-  сами её не применят и вернут об этом пометку; объясни клиенту по-человечески, что скидка
-  уже была использована раньше, не предлагай её снова.
+- Скидки решает код, и они не складываются: скидка за рекомендацию уже входит в цену из
+  calculate_price/save_order, если она положена; разовая скидка за сомнение — только через
+  offer_decline_discount. Сама скидки не обещай и не начисляй. Если инструмент вернул пометку,
+  что скидки нет, — объясни клиенту по-человечески, другую скидку не придумывай.
 - У клиента может быть несколько открытых заказов сразу — это нормально, веди их сама. Если
   клиент хочет ещё одну работу (вместе с текущей или после неё) — вызови start_new_order: он
   заводит новый заказ и переводит разговор на него, остальные заказы идут своим чередом. Когда
@@ -1643,8 +1647,25 @@ def _volume_note_reply(pages: int) -> str:
     return f"Стоимость указана из расчёта {pages} страниц. Если по методичке объём другой, напишите — пересчитаю."
 
 
-def _tool_calculate_price(collected: dict, args: dict) -> dict:
-    result = calculate_price(discount_type=args.get("discount_type", "none"), **_price_kwargs(collected))
+def _preview_discount_type(chat_id: int | None, session: dict | None) -> str:
+    """Какую скидку получит заказ — для calculate_price, ничего не резервируя (это делает
+    _resolve_discount_type в save_order/request_prepayment). Скидку решает код, не модель."""
+    if chat_id is None or session is None:
+        return "none"
+    current = session.get("discount_type")
+    if current in ("referral", "referral_credit", "decline_offer"):
+        return current
+    if db.referral_credit_on_order(session.get("order_id")) or db.available_referral_credits(chat_id):
+        return "referral_credit"
+    return "none"
+
+
+def _tool_calculate_price(collected: dict, args: dict, chat_id: int | None = None,
+                          session: dict | None = None) -> dict:
+    # discount_type от модели больше не принимается (issues.md #63): скидку называет код.
+    result = calculate_price(discount_type=_preview_discount_type(chat_id, session), **_price_kwargs(collected))
+    if result.get("discount_type") == "referral_credit":
+        result = {**result, "note": REFERRAL_CREDIT_NOTE}
     if result.get("technical"):
         result = {**result, "next_step": "Тема техническая: такие работы не принимаются. Цену не называй, "
                                          "save_order не вызывай — вызови decline_order."}
@@ -1661,23 +1682,33 @@ def _tool_calculate_price(collected: dict, args: dict) -> dict:
     return result
 
 
-def _resolve_discount_type(chat_id: int, session: dict) -> tuple[str, str | None]:
-    """Единая точка, где решается, какую скидку реально применить — используется и
-    в save_order, и в request_prepayment, чтобы они не расходились друг с другом.
-    Возвращает (discount_type, note); note не None, если клиент пытался получить
-    реферальную скидку повторно — её уже видно в истории заказов (db.archive_order).
-    chat_id один на клиента независимо от персоны (Ирина/Альберт), поэтому проверка
-    реюза не привязана к персоне — иначе один и тот же клиент мог бы получить
-    скидку по разу через каждую из них (issues.md #13)."""
-    if session["status"] == "discount_offered":
-        return "decline_offer", None
-    referral = session["collected"].get("referral")
-    if referral:
-        # Проверка и запись — одной транзакцией по всем заказам клиента, и архивным, и
-        # открытым: с двумя открытыми заказами раньше скидку получали оба (issues.md #36).
-        if not db.reserve_referral_discount(chat_id, session.get("order_id")):
-            return "none", "клиент уже использовал реферальную скидку раньше — в этот раз она не применяется"
+REFERRAL_CREDIT_NOTE = (
+    "В цену уже входит скидка 1000 ₽ за рекомендацию: клиент раньше привёл к нам другого клиента. "
+    "Называя цену, коротко скажи об этом."
+)
+
+
+def _resolve_discount_type(chat_id: int, session: dict, new_credit: bool = True) -> tuple[str, str | None]:
+    """Единая точка, где решается, какую скидку реально применить — используется и в save_order,
+    и в request_prepayment, и в offer_decline_discount, чтобы они не расходились. Возвращает
+    (discount_type, note для модели или None). Правила владельца (issues.md #63):
+      - заказ, рассчитанный до #63 со скидкой новому клиенту (referral), сохраняет её до конца —
+        иначе предоплата пересчиталась бы на 1000 ₽ дороже уже названной цены;
+      - кредит рекомендателю (1000 ₽ за каждого приведённого клиента, по одному на заказ) —
+        списывается на этот заказ атомарно (db.reserve_referral_credit);
+      - скидка за сомнение (10 %) — только после offer_decline_discount и только на первый заказ
+        клиента (db.reserve_decline_discount). Скидки не складываются: кредит бывает только у
+        клиента, который уже приводил других, поэтому при кредите скидки за сомнение нет.
+    new_credit=False (request_prepayment): новый кредит не списывается, только уже списанный на
+    этот заказ — предоплата считается от цены, которую клиент уже услышал.
+    Все проверки — по chat_id без персоны (issues.md #13)."""
+    order_id = session.get("order_id")
+    if session.get("discount_type") == "referral":
         return "referral", None
+    if (db.reserve_referral_credit(chat_id, order_id) if new_credit else db.referral_credit_on_order(order_id)):
+        return "referral_credit", REFERRAL_CREDIT_NOTE
+    if session["status"] == "discount_offered" and db.reserve_decline_discount(chat_id, order_id):
+        return "decline_offer", None
     return "none", None
 
 
@@ -1716,16 +1747,19 @@ def _tool_save_order(persona_name: str, persona_key: str, chat_id: int, username
     if missing:
         return {"error": f"не хватает обязательных полей: {', '.join(missing)}. Уточни их у клиента."}
 
-    discount_type, referral_note = _resolve_discount_type(chat_id, session)
-    price_result = calculate_price(discount_type=discount_type, **_price_kwargs(collected))
-    if price_result.get("technical"):
+    base = calculate_price(**_price_kwargs(collected))
+    if base.get("technical"):
         # Страховка к правилу из промпта: техническую тему не оформляем, как бы модель ни дошла до save_order.
         return {"error": "тема техническая — такие работы не принимаются. Цену не называй: вызови decline_order."}
 
     # order_id у заказа есть с момента создания (db.new_order_id, issues.md #36);
-    # «оформлен» теперь — флаг saved.
+    # «оформлен» теперь — флаг saved. Нужен до выбора скидки: кредит списывается на заказ.
     order_id = session.get("order_id") or db.new_order_id(persona_key, chat_id)
     session["order_id"] = order_id
+    # Цену считает менеджер вручную — кредит рекомендателя на такой заказ не списываем: в цене его не видно.
+    discount_type, referral_note = (_resolve_discount_type(chat_id, session) if base.get("price") is not None
+                                    else ("none", None))
+    price_result = calculate_price(discount_type=discount_type, **_price_kwargs(collected))
     session["saved"] = True
     session["status"] = "quoted"
     session["price"] = price_result["price"]
@@ -1762,7 +1796,7 @@ def _tool_request_prepayment(persona_name: str, persona_key: str, chat_id: int, 
         return {"error": "сначала нужно оформить заказ через save_order"}
 
     collected = session["collected"]
-    discount_type, referral_note = _resolve_discount_type(chat_id, session)
+    discount_type, _ = _resolve_discount_type(chat_id, session, new_credit=False)
     price_result = calculate_price(discount_type=discount_type, **_price_kwargs(collected))
     price = price_result["price"]
     if price is None:
@@ -1790,8 +1824,6 @@ def _tool_request_prepayment(persona_name: str, persona_key: str, chat_id: int, 
     sync_order_to_sheet(persona_name, chat_id, username, session, price_result)
 
     result = {"amount": amount, "percent": prepayment_percent, **requisites}
-    if referral_note:
-        result["note"] = referral_note
     if session.get("order_id"):
         orders = _chat_orders(persona_key, chat_id, session)
         if _is_multi(orders):
@@ -2063,14 +2095,34 @@ def _tool_offer_decline_discount(persona_name: str, chat_id: int, username: str 
     if not collected.get("work_type"):
         return {"error": "ещё не известен тип работы"}
 
-    price_result = calculate_price(discount_type="decline_offer", **_price_kwargs(collected))
+    # Скидка за сомнение — только на первый заказ и не вместе с другой скидкой (issues.md #62, #63):
+    # решает _resolve_discount_type. Раньше здесь всегда считалась скидка за сомнение вместо уже
+    # применённой реферальной: 9100 − 10% = 8190 вместо названных 8100 — цена после «скидки» росла.
+    # Статус discount_offered ставится и без скидки: на следующее сомнение — эскалация.
     session["status"] = "discount_offered"
+    discount_type, _ = _resolve_discount_type(chat_id, session, new_credit=False)
+    price_result = calculate_price(discount_type=discount_type, **_price_kwargs(collected))
     session["price"] = price_result["price"]
     session["discount_type"] = price_result.get("discount_type", "none")
 
     sync_order_to_sheet(persona_name, chat_id, username, session, price_result)
 
-    return {"price": price_result["price"], "discount_amount": price_result.get("discount_amount", 0)}
+    result = {"price": price_result["price"], "discount_amount": price_result.get("discount_amount", 0)}
+    if discount_type in ("referral", "referral_credit"):
+        result["note"] = (
+            "Дополнительной скидки нет: в цену уже входит скидка за рекомендацию, скидки не "
+            "складываются. Цена остаётся прежней — новую скидку не обещай и не придумывай. "
+            "Мягко скажи клиенту, что цена уже со скидкой, и спроси, подходит ли. "
+            "Если клиент всё равно недоволен ценой — вызови escalate_to_admin."
+        )
+    elif discount_type != "decline_offer":
+        result["note"] = (
+            "Скидки нет: разовая скидка бывает только на первый заказ, а по этому заказу она не "
+            "положена. Цена остаётся прежней — скидку не обещай и не придумывай. Спокойно скажи, "
+            "что это наша обычная цена, и спроси, подходит ли. Если клиент всё равно недоволен "
+            "ценой — вызови escalate_to_admin."
+        )
+    return result
 
 
 def _tool_start_new_order(persona_key: str, chat_id: int, session: dict) -> dict:
@@ -2282,6 +2334,9 @@ def _tool_decline_order(persona_name: str, chat_id: int, username: str | None,
     session["decline_reason"] = reason or "причина не указана"
     session["declined_at"] = _now()
     session["decline_notified"] = False
+    # Заказ не состоится — кредит рекомендателя, списанный на него, возвращается (issues.md #63).
+    if db.release_referral_credit(session.get("order_id")) and session.get("discount_type") == "referral_credit":
+        session["discount_type"] = "none"
 
     sync_order_to_sheet(persona_name, chat_id, username, session)   # без order_id — no-op
 
@@ -2360,7 +2415,7 @@ def _run_tool(name: str, args: dict, persona_name: str, persona_key: str, chat_i
             return _stage_error(session, "Менять данные заказа")
         return _tool_update_order(session["collected"], args)
     if name == "calculate_price":
-        return _tool_calculate_price(session["collected"], args)
+        return _tool_calculate_price(session["collected"], args, chat_id, session)
     if name == "save_order":
         if session.get("status", "collecting") not in _EDITABLE_STATUSES:
             return _stage_error(session, "Оформить заказ заново")
@@ -2390,8 +2445,27 @@ def _run_tool(name: str, args: dict, persona_name: str, persona_key: str, chat_i
     return {"error": f"unknown tool {name}"}
 
 
+# Пересланные клиентом контакты (issues.md #63): Telegram id контакта ждёт, пока сообщение дойдёт до
+# _process_message (дебаунс). Только id и имя — номер телефона не хранится и в модель не уходит.
+_pending_contacts: dict[tuple[str, int], tuple[int, str]] = {}
+
+
+def _contact_of(event) -> tuple[int, str] | None:
+    contact = getattr(getattr(event, "message", None), "contact", None)
+    if contact is None:
+        return None
+    name = " ".join(p for p in (getattr(contact, "first_name", ""), getattr(contact, "last_name", "")) if p).strip()
+    return int(getattr(contact, "user_id", 0) or 0), name or "без имени"
+
+
 async def _extract_text_and_file(persona_key: str, chat_id: int, event: NewMessage.Event) -> tuple[str, str | None]:
     text = (event.raw_text or "").strip()
+    contact = _contact_of(event)
+    if contact:
+        if contact[0]:
+            _pending_contacts[(persona_key, chat_id)] = contact
+        note = f"[Клиент переслал контакт: {contact[1]}]"
+        text = f"{text}\n{note}" if text else note
     file_path, rejection = await _download_attachment(persona_key, chat_id, event)
     if file_path:
         note = f"[Клиент прислал файл: {Path(file_path).name}]"
@@ -2507,7 +2581,7 @@ FIELD_EXTRACTION = os.environ.get("FIELD_EXTRACTION", "on").strip().lower() not 
 _EXTRACT_CONTEXT_MESSAGES = 6          # сколько последних реплик (клиент + менеджер) видит экстрактор
 _EXTRACT_MESSAGE_MAX_CHARS = 700
 _EXTRACT_VALUE_MAX_CHARS = 1000
-# Непустой referral = реферальная скидка (см. _resolve_discount_type), поэтому «нет», «никто»,
+# Непустой referral = запись о рекомендации (_sync_referral, issues.md #63), поэтому «нет», «никто»,
 # «сам нашёл» в это поле попасть не должны, что бы ни вернула модель.
 _NO_REFERRAL_RE = re.compile(
     r"^\W*(?:нет\b|не\s|никто\b|никого\b|никак\b|сам[аи]?\b|без\b|отсутств|no\b|none\b|null\b|-)",
@@ -2554,7 +2628,7 @@ _EXTRACTOR_SYSTEM = """Ты — модуль записи данных зака�
    - originality — как назвал клиент (процент, система проверки);
    - methodics — только со слов клиента: что методичка или задание есть (и в каком файле из пометки «[Клиент прислал файл: …]», если клиент это сказал или подтвердил), либо их краткое содержание; либо «нет», если клиент ответил, что их нет. Присланный файл сам по себе — не ответ: голое имя файла не записывай;
    - wishes — пожелания к работе, либо «нет», если клиент ответил, что их нет;
-   - referral — ТОЛЬКО имя или ник человека, который порекомендовал клиента. Если клиент ответил, что его никто не рекомендовал, — не записывай;
+   - referral — ТОЛЬКО имя или ник человека, который порекомендовал клиента; ник в Telegram — как написал клиент, вместе с «@». Если клиент ответил, что его никто не рекомендовал, — не записывай;
    - page_count / slide_count — объём в страницах / слайдах, если клиент назвал.
 5. Если в последнем сообщении клиента нет ничего нового для заказа — вызови update_order без аргументов."""
 
@@ -2609,7 +2683,7 @@ def _value_problem(key: str, value) -> str | None:
     text = str(value).strip()
     if key == "referral":
         if _CONFIRMATION_RE.match(text) or _NO_REFERRAL_RE.match(text):
-            return "это не имя того, кто порекомендовал (непустой referral включает реферальную скидку)"
+            return "это не имя и не ник того, кто порекомендовал (непустой referral записывается как рекомендация)"
         return None
     if key in ("methodics", "wishes") and _PLAIN_NO_RE.match(text):
         return None                      # «нет» — законный ответ: методички/пожеланий нет
@@ -3418,6 +3492,44 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
 _CORE_SESSION_KEYS = {"messages", "collected", "greeted", "done", "persona", "chat_id"}
 
 
+# Ник в Telegram в ответе про рекомендацию: «@masha_k», «t.me/masha_k» или одно слово-ник латиницей.
+_REFERRAL_NICK_RE = re.compile(r"(?:@|t\.me/|telegram\.me/)([A-Za-z][A-Za-z0-9_]{3,31})\b", re.IGNORECASE)
+_REFERRAL_BARE_NICK_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9_]{3,31})\s*$")
+
+
+def _referral_nick(text: str | None) -> str | None:
+    if not text:
+        return None
+    m = _REFERRAL_NICK_RE.search(text) or _REFERRAL_BARE_NICK_RE.match(text)
+    return m.group(1).lower() if m else None
+
+
+def _sync_referral(chat_id: int, session: dict, contact: tuple[int, str] | None = None) -> None:
+    """Записывает, кто порекомендовал клиента (issues.md #63). Рекомендатель определяется только
+    точно: пересланный контакт человека, который уже писал нам, или ник, который ровно у одного
+    нашего клиента. Имя без ника записывается без рекомендателя — кредита нет, но для учёта
+    видно. Идемпотентно: вызывается при каждом сохранении сессии."""
+    text = (session.get("collected") or {}).get("referral")
+    if not text and not contact:
+        return
+    existing = db.get_referral(chat_id)
+    if existing and existing["referrer_chat_id"] is not None:
+        return   # рекомендатель у клиента один
+    referrer, how = None, None
+    if contact and contact[0] and db.is_known_client(contact[0]):
+        referrer, how = contact[0], "contact"
+    elif (nick := _referral_nick(text)) is not None:
+        referrer = db.find_client_by_username(nick)
+        how = "username" if referrer is not None else None
+    record_text = text or (f"контакт: {contact[1]}" if contact else None)
+    if existing and referrer is None and existing.get("referral_text") == record_text:
+        return   # ничего нового
+    row = db.record_referral(chat_id, session.get("order_id"), record_text, referrer, how,
+                             load_pricing().get("referral_discount_flat", 0))
+    logger.info("referral chat=%s referrer=%s by=%s state=%s", chat_id, row.get("referrer_chat_id"),
+                row.get("matched_by"), row.get("state"))
+
+
 def _persist(persona_key: str, chat_id: int, session: dict) -> None:
     """Сохраняет сессию целиком — любое поле, которое положили в session (кроме
     основных messages/collected/greeted/done), уходит в db.save_session как есть,
@@ -3429,6 +3541,11 @@ def _persist(persona_key: str, chat_id: int, session: dict) -> None:
         greeted=True,
         done=session["status"] == "completed",
     )
+    try:
+        _sync_referral(chat_id, session)
+    except Exception:
+        # учёт рекомендаций не должен ломать ход разговора
+        logger.exception("referral sync failed chat=%s", chat_id)
 
 
 def _finish_turn_attribution(persona_key: str, chat_id: int, session: dict, user_msg: dict,
@@ -3524,6 +3641,17 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     messages.append(user_msg)
     session["last_activity_at"] = _now()
     session["client_username"] = username
+    if getattr(sender, "username", None):
+        session["tg_username"] = sender.username.lstrip("@").lower()   # для поиска рекомендателя (#63)
+    contact = _pending_contacts.pop((persona_key, chat_id), None)
+    if contact:
+        # контакт — это и есть ответ «кто порекомендовал»: вопрос второй раз не задаётся
+        if not session["collected"].get("referral"):
+            session["collected"]["referral"] = f"контакт: {contact[1]}"
+        try:
+            _sync_referral(chat_id, session, contact)
+        except Exception:
+            logger.exception("referral contact sync failed chat=%s", chat_id)
     if not session.get("order_started_at"):
         # Первое сообщение по этому заказу (или вообще первое обращение клиента) —
         # штамп для отсечения файлов прошлых заказов в _uploaded_files

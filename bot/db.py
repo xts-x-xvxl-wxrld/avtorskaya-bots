@@ -30,6 +30,10 @@ _lost_update_log_lock = threading.Lock()
 _CHAT_COLUMNS = {
     "last_activity_at": ("TEXT", "text", None),
     "client_username": ("TEXT", "text", None),
+    # Настоящий @username клиента в Telegram — строчными, без «@», только из поля username
+    # (client_username выше при отсутствии ника хранит имя, по нему сопоставлять нельзя).
+    # По нему новый клиент называет того, кто его порекомендовал (issues.md #63).
+    "tg_username": ("TEXT", "text", None),
     # эскалация на админа — на весь чат, а не на заказ (решение по #36)
     "paused": ("INTEGER NOT NULL DEFAULT 0", "bool", False),
     "escalation_reason": ("TEXT", "text", None),
@@ -116,8 +120,9 @@ _ORDER_COLUMNS = {
     # (не сам internal-бот) ещё должен сообщить об этом клиенту на своём тике
     "payment_pause_client_pending": ("INTEGER NOT NULL DEFAULT 0", "bool", False),
     "payment_resume_client_pending": ("INTEGER NOT NULL DEFAULT 0", "bool", False),
-    # какая скидка (если есть) сейчас применена к заказу — по ней проверяется, использовал
-    # ли клиент реферальную скидку (has_used_referral_discount / reserve_referral_discount)
+    # какая скидка (если есть) сейчас применена к заказу: decline_offer (за сомнение, только первый
+    # заказ — reserve_decline_discount), referral_credit (кредит рекомендателю, issues.md #63) или
+    # referral (прежняя скидка новому клиенту — остаётся только у заказов, рассчитанных до #63)
     "discount_type": ("TEXT", "text", None),
     # скриншот(ы) перевода, приложенные именно к последнему confirm_payment_sent —
     # отдельно от остальных файлов клиента (методичка и т.п.), см. agent.py и
@@ -307,6 +312,31 @@ def _connect() -> sqlite3.Connection:
         """
     )
     _ensure_columns(conn, "pending_admin_input", {"payload": "TEXT"})
+    # Рекомендации (issues.md #63): кто кого привёл. Строка на нового клиента (одного
+    # рекомендателя на клиента); referrer_chat_id — только при точном совпадении (ник или
+    # пересланный контакт), иначе NULL и state='unmatched'. Кредит 1000 ₽ рекомендателю:
+    # pending (ждёт оплаты приведённого клиента или уже заработан) → used (списан на заказ
+    # used_on_order_id). Журнал для учёта: строки не удаляются.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS referrals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            referred_chat_id INTEGER NOT NULL UNIQUE,
+            referred_order_id TEXT,
+            referral_text TEXT,
+            referrer_chat_id INTEGER,
+            matched_by TEXT,
+            amount INTEGER NOT NULL DEFAULT 0,
+            state TEXT NOT NULL,
+            note TEXT,
+            used_on_order_id TEXT,
+            created_at TEXT,
+            updated_at TEXT,
+            used_at TEXT
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS referrals_referrer ON referrals (referrer_chat_id)")
     # Здоровье синхронизации с Google Таблицей — единственная строка (id=1).
     # sync_order_to_sheet (agent.py) молча глотал исключения; теперь неудачи
     # считаются здесь, и control_bot может забить тревогу админам, если их
@@ -882,46 +912,273 @@ def list_past_orders(persona: str, chat_id: int, limit: int = 5) -> list[dict]:
         conn.close()
 
 
-def _referral_used_elsewhere(conn: sqlite3.Connection, chat_id: int, order_id: str | None) -> bool:
-    if conn.execute("SELECT 1 FROM orders WHERE chat_id=? AND discount_type='referral' LIMIT 1", (chat_id,)).fetchone():
-        return True
-    return conn.execute(
-        "SELECT 1 FROM active_orders WHERE chat_id=? AND discount_type='referral' AND order_id IS NOT ? LIMIT 1",
-        (chat_id, order_id),
-    ).fetchone() is not None
+# ---- Скидки, которые зависят от истории клиента (issues.md #63) ------------------------------
+# Все проверки — по chat_id без персоны: chat_id — это Telegram id самого клиента, один и тот же
+# у Ирины и Альберта, иначе скидку можно было бы получить по разу у каждой персоны (issues.md #13).
+
+# Заказ считается оплаченным, когда клиент заявил о предоплате (confirm_payment_sent переводит
+# заказ в работу сразу, проверка по банку — потом, см. README «Реквизиты для оплаты»).
+PAID_STATUSES = ("in_progress", "revision_requested", "revision_in_progress",
+                 "awaiting_final_payment", "awaiting_final_release", "completed")
+# Начало причины паузы по кнопке «⏸ Оплаты нет» (control_bot._apply_pause_payment): пока оплата
+# приведённого клиента не нашлась, кредит рекомендателю не заработан.
+PAYMENT_NOT_FOUND_REASON = "Оплата клиента не найдена в банке"
 
 
-def has_used_referral_discount(chat_id: int, exclude_order_id: str | None = None) -> bool:
-    """True if any other order of this client — archived or still open (issues.md #36: с двумя
-    открытыми заказами раньше скидку могли получить оба) — already carries the referral
-    discount; clients get it at most once, see agent._resolve_discount_type.
-    Deliberately NOT filtered by persona: chat_id is the client's own Telegram
-    user id, the same regardless of which of our persona accounts (Ирина/
-    Альберт) they're messaging, so a persona filter here would let the same
-    client claim the discount once per persona instead of once ever
-    (issues.md #13)."""
+def _has_paid_order(conn: sqlite3.Connection, chat_id: int, exclude_order_id: str | None = None) -> bool:
+    marks = ", ".join("?" * len(PAID_STATUSES))
+    for table in ("orders", "active_orders"):
+        if conn.execute(
+            f"SELECT 1 FROM {table} WHERE chat_id=? AND status IN ({marks}) AND order_id IS NOT ? LIMIT 1",
+            (chat_id, *PAID_STATUSES, exclude_order_id),
+        ).fetchone():
+            return True
+    return False
+
+
+def has_paid_order(chat_id: int, exclude_order_id: str | None = None) -> bool:
+    """Есть ли у клиента другой оплаченный заказ — открытый или в истории."""
     conn = _connect()
     try:
-        return _referral_used_elsewhere(conn, chat_id, exclude_order_id)
+        return _has_paid_order(conn, chat_id, exclude_order_id)
     finally:
         conn.close()
 
 
-def reserve_referral_discount(chat_id: int, order_id: str | None) -> bool:
-    """Атомарно закрепляет реферальную скидку за заказом order_id: проверка «ни у одного
-    другого заказа клиента её нет» и запись discount_type='referral' в строку заказа — под
-    одной блокировкой записи, так что два заказа (в том числе у разных персон, в разных
-    процессах) не получат её оба (issues.md #36). False — скидка уже у другого заказа."""
+def _payment_not_found(conn: sqlite3.Connection, chat_id: int) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sessions WHERE chat_id=? AND paused=1 AND escalation_reason LIKE ? LIMIT 1",
+        (chat_id, PAYMENT_NOT_FOUND_REASON + "%"),
+    ).fetchone() is not None
+
+
+def _decline_discount_blocked(conn: sqlite3.Connection, chat_id: int, order_id: str | None) -> bool:
+    if _has_paid_order(conn, chat_id, order_id):
+        return True   # не первый заказ
+    # два открытых неоплаченных заказа — скидка за сомнение всё равно одна
+    return conn.execute(
+        "SELECT 1 FROM active_orders WHERE chat_id=? AND discount_type='decline_offer' AND order_id IS NOT ? "
+        "AND status != 'declined' LIMIT 1",
+        (chat_id, order_id),
+    ).fetchone() is not None
+
+
+def decline_discount_allowed(chat_id: int, order_id: str | None) -> bool:
+    """Скидка за сомнение (10 %) — только на первый заказ клиента (issues.md #63): нет другого
+    оплаченного заказа и нет другого открытого заказа, который её уже получил. Неоплаченный
+    брошенный заказ в истории её не расходует."""
+    conn = _connect()
+    try:
+        return not _decline_discount_blocked(conn, chat_id, order_id)
+    finally:
+        conn.close()
+
+
+def reserve_decline_discount(chat_id: int, order_id: str | None) -> bool:
+    """Атомарно: проверка decline_discount_allowed и запись discount_type='decline_offer' в строку
+    заказа под одной блокировкой записи — два открытых заказа (в том числе у разных персон, в
+    разных процессах) не получат её оба. False — скидка не положена."""
     conn = _connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        if _referral_used_elsewhere(conn, chat_id, order_id):
+        if _decline_discount_blocked(conn, chat_id, order_id):
             conn.rollback()
             return False
         if order_id:
-            conn.execute("UPDATE active_orders SET discount_type='referral' WHERE order_id=?", (order_id,))
+            conn.execute("UPDATE active_orders SET discount_type='decline_offer' WHERE order_id=?", (order_id,))
         conn.commit()
         return True
+    finally:
+        conn.close()
+
+
+# ---- Рекомендации и кредиты рекомендателю (issues.md #63) -------------------------------------
+
+def is_known_client(chat_id: int) -> bool:
+    """Писал ли этот человек когда-нибудь Ирине или Альберту."""
+    conn = _connect()
+    try:
+        return bool(conn.execute("SELECT 1 FROM sessions WHERE chat_id=? LIMIT 1", (chat_id,)).fetchone()
+                    or conn.execute("SELECT 1 FROM orders WHERE chat_id=? LIMIT 1", (chat_id,)).fetchone())
+    finally:
+        conn.close()
+
+
+def find_client_by_username(username: str) -> int | None:
+    """chat_id клиента с этим Telegram-ником (без «@», регистр не важен) — только если такой
+    клиент ровно один. Ник ищется по tg_username, а не по client_username (там бывает имя)."""
+    name = (username or "").strip().lstrip("@").lower()
+    if not name:
+        return None
+    conn = _connect()
+    try:
+        rows = conn.execute("SELECT DISTINCT chat_id FROM sessions WHERE tg_username=?", (name,)).fetchall()
+        return rows[0][0] if len(rows) == 1 else None
+    finally:
+        conn.close()
+
+
+def _referral_row(conn: sqlite3.Connection, where: str, params: tuple) -> dict | None:
+    cur = conn.execute(f"SELECT * FROM referrals WHERE {where}", params)
+    row = cur.fetchone()
+    return dict(zip([c[0] for c in cur.description], row)) if row else None
+
+
+def get_referral(referred_chat_id: int) -> dict | None:
+    conn = _connect()
+    try:
+        return _referral_row(conn, "referred_chat_id=?", (referred_chat_id,))
+    finally:
+        conn.close()
+
+
+def record_referral(referred_chat_id: int, order_id: str | None, text: str | None,
+                    referrer_chat_id: int | None, matched_by: str | None, amount: int) -> dict:
+    """Записывает, кто порекомендовал клиента referred_chat_id. Один рекомендатель на клиента:
+    уже сопоставленную запись не меняет; несопоставленную (только имя) — дополняет, когда
+    позже придут ник или контакт. Решает, положен ли рекомендателю кредит:
+      unmatched  — точного совпадения нет, кредита нет (текст сохраняется для учёта);
+      ineligible — сам себя, или клиент уже заказывал у нас раньше (он не «новый»);
+      pending    — кредит будет заработан, когда приведённый клиент оплатит заказ.
+    Возвращает итоговую строку."""
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = _referral_row(conn, "referred_chat_id=?", (referred_chat_id,))
+        if existing and existing["referrer_chat_id"] is not None:
+            conn.rollback()
+            return existing
+        order_id = (existing or {}).get("referred_order_id") or order_id
+        text = text or (existing or {}).get("referral_text")
+        note = None
+        if referrer_chat_id is None:
+            state = "unmatched"
+        elif referrer_chat_id == referred_chat_id:
+            state, note = "ineligible", "клиент указал сам себя"
+        elif _has_paid_order(conn, referred_chat_id, order_id):
+            state, note = "ineligible", "клиент уже заказывал раньше — не новый"
+        else:
+            state = "pending"
+        if existing:
+            conn.execute(
+                "UPDATE referrals SET referred_order_id=?, referral_text=?, referrer_chat_id=?, matched_by=?, "
+                "amount=?, state=?, note=?, updated_at=? WHERE id=?",
+                (order_id, text, referrer_chat_id, matched_by, amount, state, note, now, existing["id"]),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO referrals (referred_chat_id, referred_order_id, referral_text, referrer_chat_id, "
+                "matched_by, amount, state, note, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (referred_chat_id, order_id, text, referrer_chat_id, matched_by, amount, state, note, now, now),
+            )
+        row = _referral_row(conn, "referred_chat_id=?", (referred_chat_id,))
+        conn.commit()
+        return row
+    finally:
+        conn.close()
+
+
+def _earned_credit_ids(conn: sqlite3.Connection, referrer_chat_id: int) -> list[int]:
+    rows = conn.execute(
+        "SELECT id, referred_chat_id FROM referrals WHERE referrer_chat_id=? AND state='pending' ORDER BY id",
+        (referrer_chat_id,),
+    ).fetchall()
+    return [rid for rid, referred in rows
+            if _has_paid_order(conn, referred) and not _payment_not_found(conn, referred)]
+
+
+def available_referral_credits(referrer_chat_id: int) -> int:
+    """Сколько заработанных и ещё не использованных кредитов у рекомендателя."""
+    conn = _connect()
+    try:
+        return len(_earned_credit_ids(conn, referrer_chat_id))
+    finally:
+        conn.close()
+
+
+def referral_credit_on_order(order_id: str | None) -> int:
+    """Сумма кредита, уже списанного на этот заказ (0 — нет)."""
+    if not order_id:
+        return 0
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT amount FROM referrals WHERE used_on_order_id=? AND state='used' LIMIT 1",
+                           (order_id,)).fetchone()
+        return row[0] if row else 0
+    finally:
+        conn.close()
+
+
+def reserve_referral_credit(referrer_chat_id: int, order_id: str | None) -> int:
+    """Списывает один заработанный кредит на заказ order_id и возвращает его сумму (0 — нечего
+    списать). Проверка и запись — под одной блокировкой: два заказа не получат один кредит.
+    На один заказ — не больше одного кредита; повторный вызов для того же заказа вернёт тот же."""
+    if not order_id:
+        return 0
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT amount FROM referrals WHERE used_on_order_id=? AND state='used' LIMIT 1",
+                           (order_id,)).fetchone()
+        if row:
+            conn.rollback()
+            return row[0]
+        ids = _earned_credit_ids(conn, referrer_chat_id)
+        if not ids:
+            conn.rollback()
+            return 0
+        conn.execute("UPDATE referrals SET state='used', used_on_order_id=?, used_at=?, updated_at=? WHERE id=?",
+                     (order_id, now, now, ids[0]))
+        amount = conn.execute("SELECT amount FROM referrals WHERE id=?", (ids[0],)).fetchone()[0]
+        conn.commit()
+        return amount
+    finally:
+        conn.close()
+
+
+def release_referral_credit(order_id: str | None) -> bool:
+    """Возвращает кредит, списанный на заказ, который не состоится (отказ по теме)."""
+    if not order_id:
+        return False
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            "UPDATE referrals SET state='pending', used_on_order_id=NULL, used_at=NULL, updated_at=? "
+            "WHERE used_on_order_id=? AND state='used'",
+            (time.strftime("%Y-%m-%d %H:%M:%S"), order_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def list_referrals() -> list[dict]:
+    """Все рекомендации с вычисленным состоянием кредита — для вкладки «Рефералы» в Таблице.
+    credit: 'ждёт оплаты' / 'заработан' / 'использован' / 'нет'."""
+    conn = _connect()
+    try:
+        cur = conn.execute("SELECT * FROM referrals ORDER BY id")
+        cols = [c[0] for c in cur.description]
+        rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+        names = {}
+        for chat_id, name in conn.execute(
+                "SELECT chat_id, COALESCE(tg_username, client_username) FROM sessions").fetchall():
+            if name and chat_id not in names:
+                names[chat_id] = name
+        for r in rows:
+            if r["state"] == "used":
+                r["credit"] = "использован"
+            elif r["state"] == "pending":
+                paid = _has_paid_order(conn, r["referred_chat_id"]) and not _payment_not_found(conn, r["referred_chat_id"])
+                r["credit"] = "заработан" if paid else "ждёт оплаты"
+            else:
+                r["credit"] = "нет"
+            r["referred_name"] = names.get(r["referred_chat_id"])
+            r["referrer_name"] = names.get(r["referrer_chat_id"]) if r["referrer_chat_id"] else None
+        return rows
     finally:
         conn.close()
 

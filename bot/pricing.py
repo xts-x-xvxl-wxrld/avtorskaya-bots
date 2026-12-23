@@ -264,7 +264,7 @@ def _calculate_legacy(category: str, discount_type: str, pricing: dict) -> dict:
     if discount_type == "decline_offer":
         percent = pricing.get("decline_discount_percent", 0)
         discount_amount = round(base_price * percent / 100 / round_to) * round_to
-    elif discount_type == "referral":
+    elif discount_type in ("referral", "referral_credit"):
         discount_amount = pricing.get("referral_discount_flat", 0)
 
     price = max(base_price - discount_amount, 0)
@@ -288,7 +288,9 @@ def calculate_price(work_type: str, topic: str = "", discount_type: str = "none"
                      methodics: str = "", wishes: str = "") -> dict:
     """Считает предварительную стоимость по правилам 1-33 (см. договорённость
     с заказчиком). discount_type: 'none', 'decline_offer' (разовая скидка при
-    сомнении клиента) или 'referral' (скидка за приведённого клиента).
+    сомнении клиента, только первый заказ), 'referral_credit' (кредит рекомендателю за
+    приведённого клиента, issues.md #63) или 'referral' (прежняя скидка новому клиенту — только у
+    заказов, рассчитанных до #63). Обе последние — referral_discount_flat.
 
     Методичка (methodics) и пожелания (wishes) — правила 23-28 требуют сверять
     их с рассчитанной ценой на предмет более строгих требований (объём,
@@ -399,7 +401,7 @@ def calculate_price(work_type: str, topic: str = "", discount_type: str = "none"
     if discount_type == "decline_offer":
         percent = pricing.get("decline_discount_percent", 0)
         discount_amount = round(computed_price * percent / 100)
-    elif discount_type == "referral":
+    elif discount_type in ("referral", "referral_credit"):
         discount_amount = pricing.get("referral_discount_flat", 0)
 
     price = max(computed_price - discount_amount, 0)
