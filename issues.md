@@ -3863,7 +3863,7 @@ Full suite 793/793. Not checked on the real model or live Telegram.
 **Also seen in that test, not changed.** The staff bot's client card drops a cancelled order from «Другие
 заказы клиента» (the list shows live orders only), so the «✖️ Отменён клиентом» label is not visible there.
 
-## 77. An order name was cut off mid-phrase — FIXED 2026-12-24 (offline tests, not deployed)
+## 77. An order name was cut off mid-phrase — FIXED 2026-12-24; DEPLOYED 2026-12-24 ~00:19 MSK
 
 **Found in the live test of #76 (2026-12-24, 00:06–00:08 MSK, test chat).** Irina wrote «Поняла. Отменяем
 расчёт по заказу «эссе: Влияние удалённой работы на»?» and «Хорошо, расчёт по заказу «эссе: Влияние удалённой
@@ -3933,3 +3933,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #76 fixed 2026-12-23 (offline tests 793/793, not deployed): a cancel request no longer moves the focus to the cancelled order; a cancel-only message is asked by code; after a cancellation the focus moves to the newest open order.
 #76 deployed 2026-12-24 ~00:02 MSK (master 7ead651; only bot/agent.py changed at runtime; tests 793/793 locally and in a server staging copy; backup /root/predeploy-76-20261223-2359). Not yet exercised on live Telegram.
 #77 fixed 2026-12-24 (offline tests 798/798, not deployed): an order name with the topic no longer ends on a preposition; long topics end with «…» and fit the label filter.
+#77 deployed 2026-12-24 ~00:19 MSK (master 6cfe11a; only bot/agent.py changed at runtime; tests 798/798 locally and in a server staging copy; backup /root/predeploy-77-20261224-0016).
