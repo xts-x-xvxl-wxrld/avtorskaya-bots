@@ -1053,7 +1053,7 @@ when a send succeeds after an alert. `check_silence` and the payment pause/resum
 still only log and retry, with no counter. Tests: `tests/test_client_send_failures.py`.
 Not checked against live Telegram.
 
-## 27. Admin «📝 Заменить файл» collapses the submission to one file; albums produce N cards — OPEN
+## 27. Admin «📝 Заменить файл» collapses the submission to one file; albums produce N cards — FIXED 2026-12-15 (offline tests, not deployed)
 
 The replace flow (`_catch_pending_admin_input`, `bot/control_bot.py:1734-1790`) sets
 `deliverable_paths = [saved_path]` (same for `worker_reply_paths`), so replacing one
@@ -1064,6 +1064,22 @@ admin, leaving only the last file.
 
 **Fix:** handle albums in the replace flow (like the submit draft does), and offer
 "replace all" vs "add file", or let the admin pick which file to replace.
+
+**Done:** the replace flow is now a draft, like the writer's submit draft
+(`control_bot.py`: `_replace_start`, `_replace_collect`, `_replace_apply`,
+`_cb_replace_draft`). The admin's files (one message, several, or an album, the
+album taken whole by `_deliver_reply_album`) are collected in
+`pending_admin_input.payload["paths"]`, and the order does not change until the
+admin taps a button: «🔁 Заменить все файлы», «➕ Добавить к текущим», «🔁 Вместо N.
+<file>» (one per file, when there are 2–8 files) or «✖ Отмена». Only then is the
+order saved and one review card sent to each admin. Replaced files are deleted
+from disk (#28); cancel deletes the new ones. If the order's files changed while
+the admin was choosing (the writer added one with /deliver), the list is shown
+again instead of replacing the wrong file. A slash command or a work that already
+went to the client discards the draft. The code was already in `master`; this
+entry was still `OPEN` and nothing tested it. Tests: `tests/test_replace_file_draft.py`
+(real handlers on a fake client); with the old "keep only the new file" behaviour
+put back, 4 of them fail.
 
 ## 28. Minor gaps in the work / revision flow — FIXED
 
@@ -2949,7 +2965,7 @@ needs repro. #19 fixed and verified live, found while re-testing #16 — see
 #19 for the account's separate, unresolved 3 RPM quota constraint. #20 open:
 possible cross-process lost update, detection added, to be checked after
 deployment. #21 fixed in code and verified against the live model on a server
-copy; not deployed yet. #22, #23 and #24 fixed 2026-11-26 (offline tests), not deployed. #25 fixed 2026-11-26 (offline tests, not deployed). #26 fixed 2026-11-26 (offline tests, not deployed). #27–#28 open; #26–#28 were found 2026-11-26 in a review of the
+copy; not deployed yet. #22, #23 and #24 fixed 2026-11-26 (offline tests), not deployed. #25 fixed 2026-11-26 (offline tests, not deployed). #26 fixed 2026-11-26 (offline tests, not deployed). #27 fixed 2026-12-15 (offline tests, not deployed); #28 fixed; #26–#28 were found 2026-11-26 in a review of the
 work-submission / review / revision flow (#22 confirmed against real Telethon,
 the rest from reading the code); #22–#24 were the ones to fix before the next deploy.
 #29 fixed 2026-11-27. Everything through #29 was deployed 2026-11-27 (tests 246/246 on the server); not yet exercised on live Telegram.
