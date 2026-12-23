@@ -1521,7 +1521,7 @@ def _api_message(m: dict, labels: dict | None = None) -> dict:
     """Сообщение истории в том виде, в каком оно уходит модели: без служебных ключей (order —
     к какому заказу отнесено, tg_id — id сообщения в Telegram, asked — какое поле спросил код, #60) и, если у клиента несколько
     открытых заказов, с пометкой работы впереди («[курсовая] …», issues.md #36)."""
-    out = {k: v for k, v in m.items() if k not in ("order", "tg_id", "asked")}
+    out = {k: v for k, v in m.items() if k not in ("order", "tg_id", "asked", "files_read")}
     label = (labels or {}).get(m.get("order"))
     if label and m.get("role") in ("user", "assistant") and isinstance(out.get("content"), str):
         out["content"] = f"[{label}] {out['content']}"
@@ -2956,6 +2956,10 @@ async def _read_files(persona_key: str, chat_id: int, session: dict, attachment_
             continue
         logger.info("file_read persona=%s chat=%s file=%s kind=%s hints=%s",
                     persona_key, chat_id, name, fact.kind, fact.hints)
+        # прочитан — придержанный файл (#55) второй раз не читаем, когда его отпустят к заказу (#64)
+        read_names = session["messages"][-1].setdefault("files_read", [])
+        if name not in read_names:
+            read_names.append(name)
         usage.record_event("file_read", {"persona": persona_key, "chat_id": chat_id, "turn": turn_id,
                                          "status": session["status"]},
                            kind=fact.kind, hints=fact.hints, chars=len(text))
@@ -3574,9 +3578,24 @@ _WHICH_ORDER_QUESTION_RE = re.compile(
     r"отдельн\w*\s+(?:работ|заказ)"
     r"|(?:к|для|по|о)\s+(?:какому|какого|какой|какую|каким|которому|которой)\s+(?:заказ|работ)"
     r"|(?:текущ|этого|этой|этому|прошл|предыдущ)\w*\s+[^?]{0,40}?\bили\b"
-    r"|\bили\s+(?:для\s+|к\s+|по\s+)?(?:нов|друг|ещё\s+одн)\w*\s+(?:работ|заказ|задани)",
+    r"|\bили\s+(?:для\s+|к\s+|по\s+)?(?:нов|друг|ещё\s+одн)\w*\s+(?:работ|заказ|задани)"
+    # без «или»: «Это методичка для новой работы?» (живая проверка 2026-12-23, #64)
+    r"|\b(?:для|к|по)\s+(?:нов|друг|ещё\s+одн|отдельн)\w*\s+\w+",
     re.IGNORECASE,
 )
+
+
+def _held_unread_files(persona_key: str, chat_id: int, session: dict, attachment_paths: list[str] | None) -> list[str]:
+    """Придержанные файлы чата (#55), которые ни в одном ходу ещё не читались (#64)."""
+    try:
+        tags = db.file_order_tags(persona_key, chat_id)
+    except Exception:
+        logger.exception("Failed to read held files persona=%s chat=%s", persona_key, chat_id)
+        return []
+    read_names = {n for m in session["messages"] for n in m.get("files_read") or []}
+    return [p for p, tag in tags.items()
+            if tag == HELD_FILE_TAG and p not in (attachment_paths or []) and Path(p).exists()
+            and Path(p).name not in read_names]
 
 
 def _asks_which_order(reply_text: str | None) -> bool:
@@ -3684,7 +3703,10 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
 
     # Сбор данных ведёт код (issues.md #60): ответ уже отправлен — ход закончен; разбор удался, но ход
     # дальше прежний (цена, оплата, другие стадии) — прежний цикл без своего разбора и экстрактора полей.
-    file_facts = await _read_files(persona_key, chat_id, session, attachment_paths, turn_id)   # issues.md #45
+    # Придержанные файлы (#55), которые ещё не читали (пришли без слов к оплаченному заказу), читаем в ходе,
+    # который может их отпустить, — чаще всего он и открывает новый заказ («это для нового эссе», #64).
+    to_read = list(attachment_paths or []) + _held_unread_files(persona_key, chat_id, session, attachment_paths)
+    file_facts = await _read_files(persona_key, chat_id, session, to_read, turn_id)   # issues.md #45
 
     collected_turn = None
     if COLLECT_HANDLER and user_text.strip():
