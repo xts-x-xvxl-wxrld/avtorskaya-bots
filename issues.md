@@ -3389,7 +3389,7 @@ Orders made: «эссе по социологии» `…6137550` (2000 ₽, paid
 
 **Problems:** #64 (fixed below) and #65–#70.
 
-## 64. Files sent without words while a delivered order is in focus go to that order and are never read — FIXED 2026-12-23 (offline tests, not deployed)
+## 64. Files sent without words while a delivered order is in focus go to that order and are never read — FIXED 2026-12-23; DEPLOYED 2026-12-23 ~18:22 MSK
 
 **What happened.** The client sent Методичка_эссе.docx and Задание_преподавателя.docx as an album with no
 text. In focus was the delivered курсовая. Irina asked «Вижу, что Вы прислали файлы. Это методичка для
@@ -3451,7 +3451,7 @@ is the limit noted in #45 («Deadline, work type and topic from the file are onl
 and originality are offered («В задании указана тема «…» — верно?»), recorded only after the client's
 yes. It changes what the reader records, so it needs the owner's yes.
 
-## 66. «Доплатил» was not recorded the first time; Irina promised files «автоматически» — FIXED 2026-12-23 (offline tests, not deployed)
+## 66. «Доплатил» was not recorded the first time; Irina promised files «автоматически» — FIXED 2026-12-23; DEPLOYED 2026-12-23 ~18:22 MSK
 
 After «По заказу «эссе по социологии»: работа готова! Для получения файлов нужно доплатить 1000 ₽…» the
 client wrote «Доплатил». Irina answered «Спасибо! Файлы работы отправятся Вам автоматически в течение
@@ -3500,7 +3500,7 @@ Without the change: 6 fail or error, 1 passes (the true-promise control).
 **Limits.** Not checked on the real model. The code still does not record a payment itself (the second
 option above, which needs the owner's yes).
 
-## 67. An urgent correction on a delivered order reached nobody — FIXED 2026-12-23 (offline tests, not deployed)
+## 67. An urgent correction on a delivered order reached nobody — FIXED 2026-12-23; DEPLOYED 2026-12-23 ~18:22 MSK
 
 «Научрук вернул, нужно срочно исправить: нет заключения и ссылки не в квадратных скобках» (about the
 just-delivered essay). Irina answered «Принято! Передала исполнителю запрос на правки: добавить заключение
@@ -3629,3 +3629,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #60 open (design agreed 2026-12-17): order details handled by code — one read call returns structured data, code decides the next step, ready-made questions; replaces #53 for the details stage. Step 1 (the read call) built 2026-12-17, real-model check PASS 83/84 (1 soft); step 2 (decision rules, ready-made questions) built 2026-12-17, offline tests; step 3 (wired behind `COLLECT_HANDLER`, off by default) built 2026-12-17, offline tests 635/635, real model not checked, not deployed.
 #64–#70 found in the 2026-12-23 live test (Irina, production). #64 fixed 2026-12-23 (offline tests 756/756, not deployed): files sent without words to a delivered order are held while Irina asks which work they are for, and read on the turn that opens the new order. #65–#70 open.
 #66 and #67 fixed 2026-12-23 (offline tests 767/767, not deployed): a bare «Доплатил» now gets the payment nudge, the false-promise guard covers balance payments («файлы отправятся»), and remarks the model said it passed on but did not are passed on by code.
+#64, #66 and #67 deployed 2026-12-23 ~18:22 MSK (master 9b09a08; only bot/agent.py changed at runtime; tests 767/767 locally and in a server staging copy; backup /root/predeploy-64-67-20261223-1819). Not yet exercised on live Telegram.
