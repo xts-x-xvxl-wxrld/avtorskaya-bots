@@ -506,5 +506,45 @@ class CancelKeepsFocus(CollectHarness):
         self.assertTrue(cancelled and cancelled[0].get("turn"), "в журнале событие с номером хода")
 
 
+
+class CancelKeepsAsking(CollectHarness):
+    """issues.md #78, живая проверка 2026-12-24: после «Да» на «Отменяем расчёт…?» Ирина прощалась
+    («Если понадобится помощь — пишите»), хотя второе эссе ещё в сборе данных и вопрос о сроке висел."""
+
+    QUOTED = dict(QuoteQuestionOnce.QUOTED, work_type="Эссе", topic="Роль социальных сетей в жизни студентов",
+                  page_count=5)
+
+    def history(self):
+        return [{"role": "user", "content": "И ещё нужно другое эссе, на тему «Экология города»", "order": "E"},
+                {"role": "assistant", "content": "Хорошо! Подскажите, к какому числу нужно сдать эссе?",
+                 "order": "E", "asked": "deadline"},
+                {"role": "user", "content": "Эссе про соцсети пока не нужно", "order": "E"},
+                {"role": "assistant", "content": "Поняла. Отменяем расчёт по заказу «эссе: Роль социальных сетей…»?",
+                 "order": "E", "cancel_confirm": ["R"]}]
+
+    async def test_bare_yes_cancels_and_repeats_the_open_question(self):
+        self.order("R", self.QUOTED, "quoted", price=1000)
+        self.order("E", {"work_type": "Эссе", "topic": "Экология города"}, "collecting", focus="E",
+                   history=self.history())
+        event, session = await self.run_turn("Да", read(reader.CANCEL, {}, "R", cancel=["R"]))
+        self.assertEqual(self.kinds(), ["read"])
+        reply = self.reply(event)
+        self.assertTrue(reply.startswith("Хорошо, расчёт по заказу «эссе: Роль социальных сетей…» отменила.\n\n"),
+                        reply)
+        self.assertNotIn("Если понадобится помощь", reply, "второй заказ не закончен — не прощаемся")
+        self.assertTrue(reply.endswith(phrases.ask("deadline", "Эссе", 1)), "второй раз — другой вариант вопроса о сроке")
+        self.assertEqual(db.get_order("R")["status"], "cancelled")
+        self.assertEqual(session["order_id"], "E")
+        self.assertEqual(session["messages"][-1].get("asked"), "deadline", "повтор вопроса считается спросом")
+
+    async def test_without_another_open_order_it_still_says_goodbye(self):
+        history = [{"role": "user", "content": "Эссе про соцсети пока не нужно", "order": "R"},
+                   {"role": "assistant", "content": "Поняла. Отменяем расчёт по заказу «эссе»?", "order": "R",
+                    "cancel_confirm": ["R"]}]
+        self.order("R", self.QUOTED, "quoted", focus="R", price=1000, history=history)
+        event, session = await self.run_turn("Да", read(reader.OTHER))
+        self.assertTrue(self.reply(event).endswith("Если понадобится помощь — пишите"))
+
+
 if __name__ == "__main__":
     unittest.main()

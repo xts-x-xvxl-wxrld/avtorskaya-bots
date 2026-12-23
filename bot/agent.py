@@ -3608,6 +3608,14 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
         if cancel_lead and not cancel_question and len(re.findall(r"\w+", user_text)) <= 3:
             # Голое «да» на наш вопрос об отмене — отвечает код: модель приняла бы его за согласие с
             # ценой другого заказа.
+            if session.get("status") == "collecting" and session.get("order_id") not in closing:
+                # Другой заказ ещё в сборе данных — не прощаемся, а повторяем его вопрос (#78)
+                have = collect.order_asked(asked, session.get("order_id"))
+                field = collect.next_field(session.get("collected") or {}, have)
+                if field is None:
+                    return CollectOutcome(read_ok=True, **cancel_kw)
+                question = phrases.ask(field, (session.get("collected") or {}).get("work_type"), have[field])
+                return await code_reply(f"{cancel_lead}.\n\n{question}", asked=field)
             return await code_reply(f"{cancel_lead}. Если понадобится помощь — пишите")
         return CollectOutcome(read_ok=True, **cancel_kw)
 

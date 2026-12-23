@@ -3888,6 +3888,32 @@ topics, the which-order question, and a label that still fits the filter. Full s
 Client-visible: only how an order is named when a client has two orders of the same type. Not checked on
 live Telegram.
 
+## 78. After a confirmed cancel Irina said goodbye while another order was still collecting — FIXED 2026-12-24 (offline tests, not deployed)
+
+**Found in the live test of #77 (2026-12-24, 00:36–00:41 MSK, test chat).**
+- The client had a quoted essay («Роль социальных сетей…») and opened a second one («Экология города»). Irina asked
+  «Хорошо! Подскажите, к какому числу нужно сдать эссе?» and whether the quoted essay was still needed.
+- Client: «Эссе про соцсети пока не нужно». Irina (code): «Поняла. Отменяем расчёт по заказу «эссе: Роль социальных
+  сетей…»?».
+- Client: «Да». Irina (code): «Хорошо, расчёт по заказу «эссе: Роль социальных сетей…» отменила. Если понадобится
+  помощь — пишите». The essay was cancelled correctly, but the reply sounded final and the deadline question for
+  the second essay was dropped.
+
+**Cause.** The reader read the bare «Да» as another cancel of the quoted essay, so the plan was `HAND_OVER` and the
+#75 code-only reply fired. That reply always ended with the goodbye line, whatever the focus order was doing.
+
+**Fix (`bot/agent.py`, `_collect_turn`).** When the focus order is still collecting details, the code-only reply
+keeps «… отменила.» and then repeats that order's next question (`collect.next_field` + `phrases.ask`, the next
+variant of the wording). The reply is marked `asked`, so it counts as a repeat ask. If that order has nothing left
+to ask, the turn goes to the model with the «отменила» lead. With no order collecting, the goodbye line stays.
+
+**Tests (`tests/test_collect_turn.py`, `CancelKeepsAsking`).**
+- The live chat replayed: the essay is cancelled, no model call, the reply repeats the deadline question and has
+  no goodbye. Fails on master.
+- With no other order open, the goodbye line stays (passes on master too: it guards the unchanged behaviour).
+
+Full suite 800/800. Not checked on the real model or live Telegram.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -3934,3 +3960,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #76 deployed 2026-12-24 ~00:02 MSK (master 7ead651; only bot/agent.py changed at runtime; tests 793/793 locally and in a server staging copy; backup /root/predeploy-76-20261223-2359). Not yet exercised on live Telegram.
 #77 fixed 2026-12-24 (offline tests 798/798, not deployed): an order name with the topic no longer ends on a preposition; long topics end with «…» and fit the label filter.
 #77 deployed 2026-12-24 ~00:19 MSK (master 6cfe11a; only bot/agent.py changed at runtime; tests 798/798 locally and in a server staging copy; backup /root/predeploy-77-20261224-0016).
+#78 fixed 2026-12-24 (offline tests 800/800, not deployed): after a confirmed cancel, an order still collecting details gets its next question repeated instead of a goodbye.
