@@ -974,6 +974,25 @@ def _shows_several(orders: list[dict]) -> bool:
     return len(_display_orders(orders)) > 1
 
 
+# Слова, на которых обрезанная тема не может кончаться: «влияние удалённой работы на» (issues.md #77)
+_DANGLING_WORDS = frozenset("""в во на о об обо по к ко с со у из от до за для при про без над под через между
+перед и а но или либо как что чем его её их это""".split())
+
+
+def _topic_head(topic: str, words: int, max_chars: int = 40) -> str:
+    """Начало темы для имени заказа. Тема чуть длиннее лимита (на одно слово) берётся целиком;
+    длиннее — первые слова без висящего предлога или союза в конце и с «…» (#77). Не длиннее
+    max_chars: пометка «[эссе: …]» в начале ответа должна попадать в _LEADING_LABEL_RE (до 60 знаков)."""
+    parts = topic.split()
+    if len(parts) <= words + 1 and len(" ".join(parts)) <= max_chars:
+        return " ".join(parts)
+    head = parts[:words]
+    while len(head) > 1 and (len(" ".join(head)) > max_chars
+                             or head[-1].strip(",;:—-").lower() in _DANGLING_WORDS | {""}):
+        head.pop()
+    return " ".join(head).rstrip(",;:—- ")[:max_chars] + "…"
+
+
 def _order_labels(orders: list[dict]) -> dict[str, str]:
     """Короткое имя работы для пометок в переписке и сообщениях клиенту: «курсовая»; если
     одинаковых видов несколько — с началом темы («курсовая: маркетинг в соцсетях»)."""
@@ -990,7 +1009,7 @@ def _order_labels(orders: list[dict]) -> dict[str, str]:
         if counts[label] > 1:
             seen[label] += 1
             topic = ((o.get("collected") or {}).get("topic") or "").strip()
-            label = f"{label}: {' '.join(topic.split()[:4])}" if topic else f"{label} №{seen[label]}"
+            label = f"{label}: {_topic_head(topic, 4)}" if topic else f"{label} №{seen[label]}"
         labels[oid] = label
     return labels
 
@@ -1222,7 +1241,7 @@ def _which_order_question(options: list[dict]) -> str:
     for o in options:
         collected = o.get("collected") or {}
         name = (collected.get("work_type") or "новый заказ").strip().lower()
-        topic = " ".join((collected.get("topic") or "").split()[:6])
+        topic = _topic_head(collected.get("topic") or "", 6)
         names.append(f"{name} «{topic}»" if topic else name)
     listed = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " или " + names[-1]
     return f"Подскажите, это по какой работе: {listed}?"

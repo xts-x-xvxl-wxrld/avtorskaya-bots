@@ -3863,6 +3863,31 @@ Full suite 793/793. Not checked on the real model or live Telegram.
 **Also seen in that test, not changed.** The staff bot's client card drops a cancelled order from «Другие
 заказы клиента» (the list shows live orders only), so the «✖️ Отменён клиентом» label is not visible there.
 
+## 77. An order name was cut off mid-phrase — FIXED 2026-12-24 (offline tests, not deployed)
+
+**Found in the live test of #76 (2026-12-24, 00:06–00:08 MSK, test chat).** Irina wrote «Поняла. Отменяем
+расчёт по заказу «эссе: Влияние удалённой работы на»?» and «Хорошо, расчёт по заказу «эссе: Влияние удалённой
+работы на» отменила…». The staff bot's client card showed the same cut-off name.
+
+**Cause.** When a client has several orders of the same type, `_order_labels` adds the start of the topic,
+and it took exactly the first 4 words. «Влияние удалённой работы на семью» has 5, so the name ended on «на».
+`_which_order_question` cut topics the same way at 6 words. Long words could also make a label longer than
+the 60 characters `_LEADING_LABEL_RE` strips from the start of a reply.
+
+**Fix (`bot/agent.py`, `_topic_head`).**
+- A topic at most one word over the limit is kept whole: «эссе: Влияние удалённой работы на семью».
+- A longer topic is cut at the limit, trailing prepositions and conjunctions are dropped, and «…» is added:
+  «эссе: Роль социальных сетей…».
+- The topic part is capped at 40 characters, so a label always fits the 60-character label filter.
+- Used by `_order_labels` (client replies, the staff bot card, scheduler reminders) and
+  `_which_order_question`.
+
+**Tests (`tests/test_order_labels.py`, 5 tests, all fail on master).** The live topic, long topics, short
+topics, the which-order question, and a label that still fits the filter. Full suite 798/798.
+
+Client-visible: only how an order is named when a client has two orders of the same type. Not checked on
+live Telegram.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -3907,3 +3932,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #75 deployed 2026-12-23 ~23:39 MSK (master 0737997; bot/agent.py, bot/db.py and bot/control_bot.py changed at runtime; tests 790/790 locally and in a server staging copy; backup /root/predeploy-75-20261223-2336). Not yet exercised on live Telegram.
 #76 fixed 2026-12-23 (offline tests 793/793, not deployed): a cancel request no longer moves the focus to the cancelled order; a cancel-only message is asked by code; after a cancellation the focus moves to the newest open order.
 #76 deployed 2026-12-24 ~00:02 MSK (master 7ead651; only bot/agent.py changed at runtime; tests 793/793 locally and in a server staging copy; backup /root/predeploy-76-20261223-2359). Not yet exercised on live Telegram.
+#77 fixed 2026-12-24 (offline tests 798/798, not deployed): an order name with the topic no longer ends on a preposition; long topics end with «…» and fit the label filter.
