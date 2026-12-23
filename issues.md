@@ -3618,7 +3618,7 @@ essay and the quoted реферат. No money was moved; «Оплатил» and 
 - **Side note.** «Реферат пока не нужен» was logged as `client_cancel_request` (a warning only). The
   реферат stays quoted.
 
-## 71. The «which order?» question «по какому-то новому заказу…» was not recognised; the new essay lost its методичка — FIXED 2026-12-23 (offline tests, not deployed)
+## 71. The «which order?» question «по какому-то новому заказу…» was not recognised; the new essay lost its методичка — FIXED 2026-12-23; DEPLOYED 2026-12-23 ~21:41 MSK
 
 **What happened (retest, 21:05 MSK).** The client sent Методичка_эссе.docx with no text. Irina asked:
 «Подскажите, пожалуйста, это по какому-то новому заказу или Вы хотели что-то уточнить по уже сданным
@@ -3661,7 +3661,7 @@ Both fail without the change. Full suite 774/774.
 **Limits.** Still a pattern: a question in words it misses tags at once, as before. Not checked on the
 real model or live Telegram.
 
-## 72. «Сейчас пришлю реквизиты» without request_prepayment — the client waits for nothing — FIXED 2026-12-23 (offline tests, not deployed)
+## 72. «Сейчас пришлю реквизиты» without request_prepayment — the client waits for nothing — FIXED 2026-12-23; DEPLOYED 2026-12-23 ~21:41 MSK
 
 **What happened (retest, 21:16 MSK).** Quote «Цена эссе — 1400 ₽ из расчёта 7 страниц. Подходит ли Вам эта
 цена?» → client «Да, подходит» → Irina «Отлично! Сейчас пришлю реквизиты для предоплаты». No requisites
@@ -3735,3 +3735,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #66 and #67 fixed 2026-12-23 (offline tests 767/767, not deployed): a bare «Доплатил» now gets the payment nudge, the false-promise guard covers balance payments («файлы отправятся»), and remarks the model said it passed on but did not are passed on by code.
 #64, #66 and #67 deployed 2026-12-23 ~18:22 MSK (master 9b09a08; only bot/agent.py changed at runtime; tests 767/767 locally and in a server staging copy; backup /root/predeploy-64-67-20261223-1819). Not yet exercised on live Telegram.
 #71 and #72 fixed 2026-12-23 (offline tests 774/774, not deployed): found in the evening retest of #64/#66/#67 (#66 PASS, #64 FAIL). The «which order?» question «по какому-то новому заказу…» now holds the file, and a promise of requisites without request_prepayment is retried, then escalated.
+#71 and #72 deployed 2026-12-23 ~21:41 MSK (master 0a80ab0; only bot/agent.py changed at runtime; tests 774/774 locally and in a server staging copy; backup /root/predeploy-71-72-20261223-2137). Not yet exercised on live Telegram.
