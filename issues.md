@@ -3567,7 +3567,7 @@ Without the change: 3 fail or error (the no-promise case passes as it should).
 - **Referral question.** «А, если не секрет, Вас к нам кто-то порекомендовал?…» was asked on the essay
   and again on the реферат, to a client on their third order.
 
-## 69. Irina invented «Скидка уже учтена в цене» — OPEN
+## 69. Irina invented «Скидка уже учтена в цене» — FIXED 2026-12-24 (offline tests, not deployed)
 
 After «Ой, дороговато…» Irina answered «К сожалению, скидка не положена — это наша обычная цена.
 Подходит ли Вам 2000 ₽?». That matches #17, since a returning client gets no hesitation discount.
@@ -3577,6 +3577,25 @@ After «Ой, дороговато…» Irina answered «К сожалению, 
 - **The question ignored.** The client's message about the files was not answered at all.
 - **Fix idea:** money words in a reply («скидк…») without a discount on the order should go through the
   same guard as a price the model invents.
+
+**Fix (2026-12-24, `bot/agent.py`).**
+- **Detection (`_claims_discount`).** A sentence that says a discount is included or applied: «скидка учтена /
+  применена / действует», «сделала скидку», «цена со скидкой …», «с учётом скидки». Questions, conditions
+  («если …») and negations («скидка не положена», «без скидки») are not claims. «Посмотрю, что можно сделать
+  со скидкой» is not one either.
+- **When it counts.** Only when no order of the client has a discount recorded by code (`discount_type` set
+  by `calculate_price` or a referral). A real discount may be mentioned.
+- **What happens.** The guard sits in the old loop next to the #72 guard. First hit: one retry with a hint
+  (event `discount_claim_nudge`) that asks the model to drop the discount and answer the client's message.
+  Second hit: the claim sentences are removed and the rest of the reply is sent (`discount_claim_stripped`).
+  If nothing is left, `_SAFE_HANDOFF_REPLY` and an escalation.
+- **The ignored question.** Not fixed separately. The retry hint asks the model to answer the client's
+  message, which covers the live case, but nothing checks that it did.
+
+**Tests (`tests/test_payment_guards.py`, `DiscountClaim`, 6 tests).** What counts as a claim and what does
+not, the live reply retried, a repeat stripped to «Поняла Вас.», a claim-only reply replaced and escalated,
+and a real discount left alone. 5 fail on master (the last passes either way: it guards against false hits).
+Full suite 806/806. Not checked on the real model or live Telegram.
 
 ## 70. Smaller wording problems from the 2026-12-23 test — OPEN
 
@@ -3962,3 +3981,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #77 deployed 2026-12-24 ~00:19 MSK (master 6cfe11a; only bot/agent.py changed at runtime; tests 798/798 locally and in a server staging copy; backup /root/predeploy-77-20261224-0016).
 #78 fixed 2026-12-24 (offline tests 800/800, not deployed): after a confirmed cancel, an order still collecting details gets its next question repeated instead of a goodbye.
 #78 deployed 2026-12-24 ~01:10 MSK (master 75ae440; only bot/agent.py changed at runtime; tests 800/800 locally and in a server staging copy; backup /root/predeploy-78-20261224-0108). Not yet exercised on live Telegram.
+#69 fixed 2026-12-24 (offline tests 806/806, not deployed): a reply claiming a discount the client's orders do not have is retried once, then the claim is removed (or the reply replaced and escalated).

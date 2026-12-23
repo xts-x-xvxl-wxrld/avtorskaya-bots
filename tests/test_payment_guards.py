@@ -14,7 +14,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from bot import agent  # noqa: E402
+from bot import agent, db  # noqa: E402
 from bot.pricing import calculate_price  # noqa: E402
 from test_tool_skip_guards import FULL, SAFE, GuardHarness, text_resp, tool_resp  # noqa: E402
 
@@ -271,6 +271,61 @@ class RequisitesPromise(GuardHarness):
         self.seed("awaiting_prepayment", price=BASE, prepaid_amount=PREPAY, order_id="irina-4242-1")
         event, session = await self.run_turn("Куда переводить?", text_resp("Сейчас пришлю реквизиты ещё раз"))
         self.assertEqual(self.events(), [], "заказ уже ждёт оплату — проверка не для этой стадии")
+
+
+
+class DiscountClaim(GuardHarness):
+    """issues.md #69, живая проверка 2026-12-23: «Скидка уже учтена в цене 2000 ₽ — это итоговая сумма»
+    при заказе без скидки."""
+
+    LIVE = f"Поняла Вас. Скидка уже учтена в цене {BASE} ₽ — это итоговая сумма."
+    FILES = "Как я писал в начале — всё в файлах, там и требования к оформлению"
+    GOOD = f"Поняла, требования возьмём из файлов. Цена — {BASE} ₽, подходит?"
+
+    def setUp(self):
+        super().setUp()
+        self.seed("quoted", price=BASE, prepaid_amount=None, order_id="irina-4242-1")
+
+    def test_claims(self):
+        for text in [self.LIVE, "Цена со скидкой — 1800 ₽.", "Я уже сделала Вам скидку 10%.",
+                     "С учётом скидки выходит 1800 ₽.", "Скидка применена."]:
+            with self.subTest(text):
+                self.assertTrue(agent._claims_discount(text))
+
+    def test_not_claims(self):
+        for text in [None, "", "К сожалению, скидка не положена — это наша обычная цена.", "Скидка не учтена.",
+                     "Можно ли сделать скидку?", "Цена без скидки — 2000 ₽.",
+                     "Скидка за рекомендацию действует, если друг закажет.",
+                     "Понимаю! Давайте посмотрю, что можно сделать со скидкой"]:
+            with self.subTest(text):
+                self.assertFalse(agent._claims_discount(text))
+
+    async def test_live_claim_is_retried(self):
+        event, session = await self.run_turn(self.FILES, text_resp(self.LIVE), text_resp(self.GOOD))
+        self.assertIn("скидк", self.calls[1]["last_user"].lower())
+        self.assertEqual(event.sent, [self.GOOD], "ложная скидка клиенту не ушла")
+        self.assertEqual([e["event"] for e in self.events()], ["discount_claim_nudge"])
+        self.assertEqual(session["price"], BASE)
+
+    async def test_claim_twice_drops_the_sentence(self):
+        event, session = await self.run_turn(self.FILES, text_resp(self.LIVE), text_resp(self.LIVE))
+        self.assertEqual(len(self.calls), 2, "один повтор, не больше")
+        self.assertEqual(event.sent, ["Поняла Вас."])
+        self.assertFalse(session["paused"])
+        self.assertEqual([e["event"] for e in self.events()], ["discount_claim_nudge", "discount_claim_stripped"])
+
+    async def test_nothing_left_is_replaced_and_escalated(self):
+        only = "Скидка уже учтена в цене."
+        event, session = await self.run_turn(self.FILES, text_resp(only), text_resp(only))
+        self.assertEqual(event.sent, [SAFE])
+        self.assertTrue(session["paused"])
+        self.assertIn("скидка", session["escalation_reason"])
+
+    async def test_a_real_discount_may_be_mentioned(self):
+        db.save_order_state("irina-4242-1", discount_type="hesitation")
+        event, _ = await self.run_turn(self.FILES, text_resp(self.LIVE))
+        self.assertEqual(event.sent, [self.LIVE])
+        self.assertEqual(self.events(), [])
 
 
 if __name__ == "__main__":
