@@ -279,7 +279,7 @@ def _file_rejection_reason(message) -> str | None:
 # остальных статусах, если у клиента есть накопленные данные по текущему заказу,
 # инструмент откажет и попросит вызвать escalate_to_admin вместо себя (см.
 # _tool_start_new_order) — так параллельный второй заказ не проглатывает первый.
-_SAFE_TO_RESTART_STATUSES = {"completed", "declined"}   # declined — отказ по технической теме, заказа нет
+_SAFE_TO_RESTART_STATUSES = {"completed", "declined", "cancelled"}   # declined — отказ по технической теме, заказа нет
 
 # Гарантирует, что сообщения одного чата обрабатываются строго по очереди —
 # без этого два быстрых подряд сообщения могут читать/писать сессию в БД
@@ -915,7 +915,10 @@ _STATUS_HUMAN = {
     "revision_requested": "правки переданы исполнителю",
     "revision_in_progress": "исполнитель вносит правки",
     "declined": "отказ (техническая тема)",
+    "cancelled": "отменён клиентом",
 }
+# Заказ закрыт без работы: отказ по технической теме или отмена клиентом расчёта (issues.md #75).
+_CLOSED_STATUSES = ("declined", "cancelled")
 # Где заказ, данные которого ещё можно менять через update_order / save_order / decline_order.
 _EDITABLE_STATUSES = ("collecting", "quoted", "discount_offered")
 _QUOTE_STATUSES = ("quoted", "discount_offered")
@@ -943,7 +946,7 @@ def _chat_orders(persona_key: str, chat_id: int, session: dict) -> list[dict]:
 
 
 def _live_orders(orders: list[dict]) -> list[dict]:
-    return [o for o in orders if o.get("status") != "declined"]
+    return [o for o in orders if o.get("status") not in _CLOSED_STATUSES]
 
 
 def _is_multi(orders: list[dict]) -> bool:
@@ -1229,7 +1232,7 @@ def _order_is_finished(order: dict) -> bool:
     """Заказ можно убрать из открытых в историю при start_new_order: отказ по технической теме
     или сданный заказ, у которого закончилась гарантия (пока гарантия идёт, к нему ещё могут
     прийти замечания — его оставляем открытым, issues.md #36)."""
-    if order.get("status") == "declined":
+    if order.get("status") in _CLOSED_STATUSES:
         return True
     if order.get("status") != "completed":
         return False
@@ -1315,6 +1318,11 @@ def _state_block(persona_name: str, greeted: bool, collected: dict, status: str,
             "работе — вызови start_new_order и веди сбор данных как обычно. Если просит всё же "
             "взять техническую работу или спорит — вежливо повтори, что такие работы не "
             "принимаются; если давит, угрожает или требует что-то ещё — escalate_to_admin."
+        ),
+        "cancelled": (
+            "Клиент отменил этот заказ: расчёт больше не действует. Цену по нему не называй и оплату "
+            "не запрашивай. Если клиент передумал и снова хочет эту работу — вызови start_new_order и "
+            "веди сбор данных заново."
         ),
     }.get(status, "")
     if orders_block:
@@ -1562,7 +1570,8 @@ def _api_message(m: dict, labels: dict | None = None) -> dict:
     """Сообщение истории в том виде, в каком оно уходит модели: без служебных ключей (order —
     к какому заказу отнесено, tg_id — id сообщения в Telegram, asked — какое поле спросил код, #60) и, если у клиента несколько
     открытых заказов, с пометкой работы впереди («[курсовая] …», issues.md #36)."""
-    out = {k: v for k, v in m.items() if k not in ("order", "tg_id", "asked", "files_read", "quote_asked")}
+    out = {k: v for k, v in m.items()
+           if k not in ("order", "tg_id", "asked", "files_read", "quote_asked", "cancel_confirm")}
     label = (labels or {}).get(m.get("order"))
     if label and m.get("role") in ("user", "assistant") and isinstance(out.get("content"), str):
         out["content"] = f"[{label}] {out['content']}"
@@ -3216,6 +3225,54 @@ def _fresh_focus_order(session: dict, user_text: str = "") -> str | None:
     return oid
 
 
+# Отмена расчёта клиентом (issues.md #75, решение владельца: сначала переспросить). «Реферат пока не
+# нужен» → «Отменяем расчёт по заказу «реферат»?» → ясное «да» / «отменяйте» закрывает заказ.
+_CANCEL_WORDS_RE = re.compile(r"отмен|не\s+нуж|не\s+актуал|не\s+надо", re.IGNORECASE)
+_CANCEL_NO_RE = re.compile(r"не\s+отмен|оставь|оставля|ещё\s+нуж|еще\s+нуж|вс[её][- ]?таки|подума",
+                           re.IGNORECASE)
+_YES_START_RE = re.compile(r"^\s*(?:да|ага|угу|давайте|ок|окей|хорошо|конечно|верно)\b", re.IGNORECASE)
+
+
+def _confirms_cancel(text: str | None) -> bool:
+    """Ответ на «Отменяем расчёт…?» — согласие: «да», «отменяйте», «нет, не нужен». «Нет», «оставьте»,
+    «ещё подумаю» — не согласие."""
+    t = text or ""
+    if _CANCEL_NO_RE.search(t):
+        return False
+    return bool(_YES_START_RE.search(t) or _CANCEL_WORDS_RE.search(t))
+
+
+def _pending_cancel_confirm(messages: list[dict]) -> list[str]:
+    """Заказы, отмену которых спросил последний ответ бота (сообщения клиента после него не считаются)."""
+    for m in reversed(messages):
+        if m.get("role") == "assistant":
+            return list(m.get("cancel_confirm") or [])
+    return []
+
+
+def _cancel_quotes(persona_key: str, persona_name: str, chat_id: int, username: str | None,
+                   session: dict, order_ids: list[str]) -> list[str]:
+    """Закрывает заказы с названной ценой, отмену которых клиент подтвердил (#75): статус cancelled,
+    кредит рекомендателя, списанный на заказ, возвращается, строка в таблице обновляется. Блокирующие
+    вызовы (Sheets) — запускать через asyncio.to_thread."""
+    done = []
+    for oid in order_ids:
+        order = session if oid == session.get("order_id") else db.get_order(oid)
+        if order is None or order.get("status") not in _QUOTE_STATUSES:
+            continue
+        order["status"] = "cancelled"
+        changes = {"status": "cancelled"}
+        if db.release_referral_credit(oid) and order.get("discount_type") == "referral_credit":
+            order["discount_type"] = changes["discount_type"] = "none"
+        if order is not session:
+            db.save_order_state(oid, **changes)
+        sync_order_to_sheet(persona_name, chat_id, username, order)
+        logger.info("client_cancelled persona=%s chat=%s order=%s", persona_key, chat_id, oid)
+        usage.record_event("client_cancelled", {"persona": persona_key, "chat_id": chat_id}, order=oid)
+        done.append(oid)
+    return done
+
+
 def _unasked_quotes(messages: list[dict], order_ids: list[str]) -> list[str]:
     """Заказы с названной ценой, о которых клиента ещё не спрашивали «ещё актуален?» и которые он сам не
     отменял (issues.md #74): ответ на этот вопрос пока ничего не меняет, поэтому спрашиваем один раз."""
@@ -3293,6 +3350,9 @@ class CollectOutcome:
     opened_new: bool = False      # в этом ходу открыт новый заказ (start_new_order модели — «уже открыт»)
     quote_question: str = ""      # вопрос про неоплаченный расчёт — прежний цикл допишет его к ответу
     quote_ids: list = dc_field(default_factory=list)   # о каких заказах этот вопрос (#74)
+    lead: str = ""                # «Хорошо, расчёт по … отменила» — прежний цикл начнёт с этого ответ (#75)
+    cancel_question: str = ""     # «Отменяем расчёт по …?» — прежний цикл допишет к ответу (#75)
+    cancel_ids: list = dc_field(default_factory=list)
 
 
 def _writer_task(plan: "collect.Plan") -> str:
@@ -3470,11 +3530,45 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
         # «Реферат пока не нужен» — о нём больше не переспрашиваем (#74)
         user_msg.setdefault("quote_asked", []).extend(i for i in plan.cancel_ids if i not in user_msg["quote_asked"])
 
+    # Отмена расчёта (#75): впервые — переспрашиваем; ответ на наш вопрос или повтор уже спрошенной
+    # отмены со словами «отмен… / не нужен» — закрываем.
+    labels_before = _order_labels(orders)
+    quote_now = {o["order_id"] for o in orders if o.get("status") in _QUOTE_STATUSES and o.get("order_id")}
+    asked_cancel = {i for m in messages for i in m.get("cancel_confirm") or []}
+    pending = [i for i in _pending_cancel_confirm(messages) if i in quote_now]
+    confirmed = list(pending) if pending and _confirms_cancel(user_text) else []
+    if _CANCEL_WORDS_RE.search(user_text) and _confirms_cancel(user_text):
+        confirmed += [i for i in plan.cancel_ids if i in asked_cancel and i in quote_now and i not in confirmed]
+    cancel_ask = [i for i in plan.cancel_ids if i in quote_now and i not in asked_cancel and i not in confirmed]
+    cancel_lead = ""
+    if confirmed:
+        confirmed = await asyncio.to_thread(_cancel_quotes, persona_key, persona_name, chat_id, username,
+                                            session, confirmed)
+        if confirmed:
+            cancel_lead = f"Хорошо, расчёт по {_quoted_names(confirmed, labels_before)} отменила"
+            user_msg.setdefault("quote_asked", []).extend(i for i in confirmed if i not in user_msg["quote_asked"])
+    cancel_question = f"Отменяем расчёт по {_quoted_names(cancel_ask, labels_before)}?" if cancel_ask else ""
+    cancel_kw = {"lead": cancel_lead, "cancel_question": cancel_question, "cancel_ids": cancel_ask}
+
     valid = {o["order_id"] for o in orders if o.get("order_id")}
     if plan.step == collect.HAND_OVER:
         if plan.order_id in valid and plan.order_id != session.get("order_id"):
             _switch_to_order(persona_key, chat_id, session, plan.order_id)
-        return CollectOutcome(read_ok=True)
+        if cancel_lead and not cancel_question and len(re.findall(r"\w+", user_text)) <= 3:
+            # Голое «да» на наш вопрос об отмене — отвечает код: модель приняла бы его за согласие с
+            # ценой другого заказа.
+            text = f"{cancel_lead}. Если понадобится помощь — пишите"
+            mark_bot_send(persona_key, chat_id)
+            sent = await event.respond(text)
+            reply_msg = {"role": "assistant", "content": text}
+            if isinstance(getattr(sent, "id", None), int):
+                reply_msg["tg_id"] = sent.id
+            messages.append(reply_msg)
+            _finish_turn_attribution(persona_key, chat_id, session, user_msg, reply_msg)
+            _persist(persona_key, chat_id, session)
+            _tag_uploads(persona_key, chat_id, session.get("order_id"), attachment_paths, text)
+            return CollectOutcome(done=True, read_ok=True)
+        return CollectOutcome(read_ok=True, **cancel_kw)
 
     opened = False
     if plan.order_id == collect.NEW_ORDER:
@@ -3519,7 +3613,8 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
 
     if plan.step == collect.PRICE or (plan.step == collect.ANSWER and not plan.field):
         # Всё для цены известно — цену считает и называет прежний цикл (calculate_price → save_order).
-        return CollectOutcome(read_ok=True, opened_new=opened, quote_question=quote_question, quote_ids=quote_ids)
+        return CollectOutcome(read_ok=True, opened_new=opened, quote_question=quote_question, quote_ids=quote_ids,
+                              **cancel_kw)
 
     if file_question:
         if not session.get("greeted"):
@@ -3535,9 +3630,14 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
         text, asked_field = await _collect_reply(persona_key, persona_name, chat_id, username, session, plan,
                                                  asked, user_text, turn_id)
     if text is None:
-        return CollectOutcome(read_ok=True, opened_new=opened, quote_question=quote_question, quote_ids=quote_ids)
+        return CollectOutcome(read_ok=True, opened_new=opened, quote_question=quote_question, quote_ids=quote_ids,
+                              **cancel_kw)
     if quote_question:
         text = f"{text}\n\n{quote_question}"
+    if cancel_lead:
+        text = f"{cancel_lead}.\n\n{text}"
+    if cancel_question:
+        text = f"{text}\n\n{cancel_question}"
     text = _humanize_iso_dates(text)
 
     _reset_nudges(persona_key, chat_id, session)
@@ -3551,6 +3651,8 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
     reply_msg.update(file_mark)
     if quote_question:
         reply_msg["quote_asked"] = quote_ids
+    if cancel_question:
+        reply_msg["cancel_confirm"] = cancel_ask
     messages.append(reply_msg)
     _finish_turn_attribution(persona_key, chat_id, session, user_msg, reply_msg)
     _persist(persona_key, chat_id, session)
@@ -3800,6 +3902,9 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     # дописывается к ответу, если маршрутизатор (или сбор данных, #60) открыл заказ рядом с расчётом
     quote_question = collected_turn.quote_question if read_ok else ""
     quote_ids = collected_turn.quote_ids if read_ok else []
+    cancel_lead = collected_turn.lead if read_ok else ""                   # #75
+    cancel_question = collected_turn.cancel_question if read_ok else ""
+    cancel_ids = collected_turn.cancel_ids if read_ok else []
     if (not read_ok and ROUTER_NEW_ORDERS and MESSAGE_INTENT
             and _router_should_classify(user_text, session, orders_now)):
         intent = await _classify_intent(persona_key, chat_id, session, orders_now, turn_id)
@@ -4489,6 +4594,11 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         quote_sent = bool(quote_question) and not reply_text.startswith("Секунду")
         if quote_sent:
             reply_text = f"{reply_text}\n\n{quote_question}"
+        if cancel_lead:
+            reply_text = f"{cancel_lead}.\n\n{reply_text}"
+        cancel_sent = bool(cancel_question) and not reply_text.startswith("Секунду")
+        if cancel_sent:
+            reply_text = f"{reply_text}\n\n{cancel_question}"
         mark_bot_send(persona_key, chat_id)
         sent = await event.respond(reply_text)
         reply_msg = {"role": "assistant", "content": reply_text}
@@ -4496,6 +4606,8 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
             reply_msg["tg_id"] = sent.id
         if quote_sent:
             reply_msg["quote_asked"] = list(quote_ids)
+        if cancel_sent:
+            reply_msg["cancel_confirm"] = list(cancel_ids)
         messages.append(reply_msg)
 
     _finish_turn_attribution(persona_key, chat_id, session, user_msg, reply_msg)

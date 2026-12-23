@@ -958,7 +958,7 @@ def _decline_discount_blocked(conn: sqlite3.Connection, chat_id: int, order_id: 
     # два открытых неоплаченных заказа — скидка за сомнение всё равно одна
     return conn.execute(
         "SELECT 1 FROM active_orders WHERE chat_id=? AND discount_type='decline_offer' AND order_id IS NOT ? "
-        "AND status != 'declined' LIMIT 1",
+        "AND status NOT IN ('declined', 'cancelled') LIMIT 1",
         (chat_id, order_id),
     ).fetchone() is not None
 
