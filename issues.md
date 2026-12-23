@@ -1053,7 +1053,7 @@ when a send succeeds after an alert. `check_silence` and the payment pause/resum
 still only log and retry, with no counter. Tests: `tests/test_client_send_failures.py`.
 Not checked against live Telegram.
 
-## 27. Admin «📝 Заменить файл» collapses the submission to one file; albums produce N cards — FIXED 2026-12-15 (offline tests, not deployed)
+## 27. Admin «📝 Заменить файл» collapses the submission to one file; albums produce N cards — FIXED 2026-12-15; DEPLOYED 2026-12-23 ~13:39 MSK
 
 The replace flow (`_catch_pending_admin_input`, `bot/control_bot.py:1734-1790`) sets
 `deliverable_paths = [saved_path]` (same for `worker_reply_paths`), so replacing one
@@ -2113,7 +2113,7 @@ model text copied from the earlier order (18:54 PC time = 20:54 MSK on 2026-12-1
 still covers it: it fires when the client wrote that they paid (`_PAYMENT_SENT_RE` matches «…600
 уже перевёл»), not only after a failed tool call.
 
-## 45. Irina never reads attached files and asks for what is in them — FIXED 2026-12-22 (offline tests, not deployed)
+## 45. Irina never reads attached files and asks for what is in them — FIXED 2026-12-22; DEPLOYED 2026-12-23 ~13:39 MSK
 
 The client said «всё в файлах»; Irina asked volume, originality and (later) the deadline — all
 in the methodics and the assignment. By design: `_extract_text_and_file` passes only
@@ -2160,7 +2160,7 @@ manual check (`bot/pricing.py` docstring, README «Методичка нужна
   - Tests stay offline with fake files. How well the real model pulls requirements out of real
     methodics can only be judged on live traffic.
 
-**Built 2026-12-22 (collaborator chose PDF support; offline tests, not deployed).**
+**Built 2026-12-22 (owner chose PDF support; offline tests, not deployed).**
 
 - **Extraction:** new module `bot/file_text.py`.
   - .txt in UTF-8 or cp1251; .docx via `zipfile` + `word/document.xml`; .pdf via `pypdf`.
@@ -2257,7 +2257,7 @@ manual check (`bot/pricing.py` docstring, README «Методичка нужна
 - Not checked: PDFs with Cyrillic text from real universities (the offline PDF test uses ASCII), scans,
   and the old loop on the real model.
 
-## 46. A finished order still counts as open and derails the start of a new order — FIXED 2026-12-22 (offline tests, not deployed)
+## 46. A finished order still counts as open and derails the start of a new order — FIXED 2026-12-22; DEPLOYED 2026-12-23 ~13:39 MSK
 
 The earlier philosophy essay (completed, final-payment check pending) is still in
 `active_orders`: the new order's card says «Открытых заказов у клиента: 2», and the history got
@@ -2330,7 +2330,7 @@ in the two files) while the delivered philosophy essay was still in focus. The t
 live phrasings («можно заказать работу», «еще» with «е», «один заказ», bare «Курсовая»); handled by
 the classification call in #51, and generally by #53.
 
-**Fixed (2026-12-22, option B, chosen by the collaborator; offline tests, not deployed).** «Delivered
+**Fixed (2026-12-22, option B, chosen by the owner; offline tests, not deployed).** «Delivered
 and fully paid» = status `completed` (nothing due; `awaiting_final_release` and `revision_*` still
 count as current). New helpers in `bot/agent.py`: `_on_guarantee`, `_display_orders` (live orders
 minus those on guarantee; if no current order is left, all live ones), `_shows_several`.
@@ -2729,7 +2729,7 @@ Deployed as master 4ae60c9: tests 550/550 locally and in a server temp copy, bac
   collecting → new order; «не эссе, а курсовая» while collecting → `replace_work`, which the table
   maps to no action there (field capture changes the work type).
 
-## 54. The model repeats its own old replies, true or not — FIXED 2026-12-22 with a prompt rule (offline tests, not deployed)
+## 54. The model repeats its own old replies, true or not — FIXED 2026-12-22 with a prompt rule; DEPLOYED 2026-12-23 ~13:39 MSK
 
 Seen across both live-test days. In the diploma chat «У Вас уже есть активный заказ в работе,
 поэтому оформить второй параллельно нельзя. Сейчас разберусь в этом вопросе и вернусь к Вам» went
@@ -2756,7 +2756,7 @@ the «[label]» prefix by #48. Since #60 the writing call of the details stage s
 messages. The live tests of 2026-12-17 and 2026-12-18 (#58–#60) show no copied replies. What is left
 is the habit itself on the old loop (payment, delivery, corrections), which still sends the full history.
 
-**Fixed (2026-12-22, prompt rule only — decision of the collaborator: no new code for a problem not
+**Fixed (2026-12-22, prompt rule only — owner's decision: no new code for a problem not
 seen since).** One line in the tone rules of the static system prompt, next to «На повторный вопрос…»:
 «Не копируй свои прежние сообщения из переписки: они могли устареть или быть ошибочными. Отвечай
 заново, исходя из текущего состояния заказа в блоке «[Состояние заказа]»». The prompt stays the same for
@@ -2765,7 +2765,7 @@ on the real model. As noted under «Why», a prompt rule may lose to a fresh exa
 copied reply shows up again in a live test, the next step is the repeat guard (compare the reply with the
 persona's last ~10 replies, skip short ones and code templates, retry once with a hint).
 
-## 55. A client's file is attached to the order in focus before the client says which order it is for — FIXED 2026-12-22 (offline tests, not deployed)
+## 55. A client's file is attached to the order in focus before the client says which order it is for — FIXED 2026-12-22; DEPLOYED 2026-12-23 ~13:39 MSK
 
 2026-12-16 13:49 MSK, diploma chat: the client sent a presentation (.pptx); Irina
 asked «Это презентация для текущего диплома или отдельная работа?»; the client answered «Отдельная
@@ -2825,7 +2825,7 @@ accounts.
 **Why it matters:** an admin stepping into a real client's chat (the intended way to take over)
 gets talked over by the bot, and admins get no card.
 
-## 57. The control bot fails on every card to a subscriber who never started it — FIXED 2026-12-22 (offline tests, not deployed)
+## 57. The control bot fails on every card to a subscriber who never started it — FIXED 2026-12-22; DEPLOYED 2026-12-23 ~13:39 MSK
 
 `bots@control` log, 2026-12-15 20:54:41 and 20:54:56 MSK: `Failed to broadcast order_id=… to
 subscriber=…` and `Failed to notify subscriber=… about claim`, both `PeerIdInvalidError` («bots
@@ -3230,7 +3230,7 @@ discount, so "referral wins" became "a referrer's credit wins, and the 10 % is f
 The guarantee this entry was about — a hesitation never raises the price — is kept and tested in
 `tests/test_discount_rules.py`.
 
-## 63. Referral discount goes to the wrong person and is never recorded for the referrer; hesitation discount on every order — FIXED 2026-12-22 (offline tests, not deployed)
+## 63. Referral discount goes to the wrong person and is never recorded for the referrer; hesitation discount on every order — FIXED 2026-12-22; DEPLOYED 2026-12-23 ~13:39 MSK
 
 **What is wrong.** The original sales script (the owner's text the prompt was built from) says the
 reward for a recommendation goes to the person who recommended: «за каждого приведённого клиента —
