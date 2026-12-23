@@ -3458,11 +3458,19 @@ client wrote «Доплатил». Irina answered «Спасибо! Файлы �
 нескольких минут», but the essay stayed «💳 Ждём доплату» and nothing was sent. Only the second message,
 «Я доплатил 1000 за эссе, а файлов так и нет», moved it to «Файлы отправляются». Files arrived a minute
 later, after a near-identical second «Спасибо! Файлы отправятся…».
-- **Likely cause (not confirmed in logs):** after the remarks were routed to the курсовая (#46), the focus
-  was the курсовая. A bare «Доплатил» was taken against it, and `confirm_payment_sent` failed or was not
-  called. The model still claimed the files were on their way, which the #44 guard should catch.
-- **To check:** server logs for that turn (tool calls, `payment_claim` events). A bare payment claim
-  should go to the one order that waits for payment, whatever the focus.
+- **Cause (server log, `bots@irina`, 14:20:13 MSK).** The routing was right: the reader labelled the
+  message `payment`, and the focus was the essay in `awaiting_final_payment`. The model simply answered
+  with text and did not call `confirm_payment_sent`. At 14:23 the second message got the call, the order
+  moved to `awaiting_final_release`, and the scheduler sent the files on its next tick.
+- **Why no guard caught it.** The #44 guard (`_PAYMENT_DONE_CLAIM_RE`, `agent.py` ~4172) runs only for
+  `_PRE_PAYMENT_STATUSES` (collecting … awaiting_prepayment), not for `awaiting_final_payment`. Its
+  wording also does not cover «Файлы … отправятся», the promise made after a balance payment.
+- **Fix options.**
+  - **Guard (no money logic).** Extend the #44 guard to `awaiting_final_payment` and add «файлы …
+    отправ…» to the claim pattern: one retry with a hint, then the safe reply and escalation.
+  - **Code records the claim.** The reader already says `payment` for the one order that waits for the
+    balance, so code could call `confirm_payment_sent` itself. That is a money action (#53 money step)
+    and needs the owner's yes.
 
 ## 67. An urgent correction on a delivered order reached nobody — OPEN
 
@@ -3471,8 +3479,25 @@ just-delivered essay). Irina answered «Принято! Передала исп�
 и оформить ссылки в квадратных скобках…». No corrections card was created and the essay was not
 reopened. The staff menu still showed only the курсовая's correction, and there was no «🚨 СРОЧНО». The
 client was told something that did not happen. Open in the chat at that moment: the курсовая
-(corrections in work), the essay (just delivered) and the реферат (quoted). Likely the corrections call
-went nowhere or was never made. Needs the server log for the 12:33 turn.
+(corrections in work), the essay (just delivered) and the реферат (quoted, in focus).
+
+**Cause (server log, `bots@irina`, 14:34:07–14:34:11 MSK).**
+- **The reader saw a details answer.** Focus was the реферат, just quoted, and the reader returned
+  `kind=details`, `fields=['wishes']` for it. The status was `quoted`, so the collect step handed over
+  to the old loop without saving anything: the реферат's «wishes» in the database are unchanged.
+- **The model named the wrong order and made no call.** It answered «[курсовая по экономике] Поняла!
+  Передала исполнителю запрос на срочные правки…» with no `request_correction`.
+- **The correction nudge pointed at the right order and was ignored.** It fired for the essay
+  (`correction_nudge … order=…6137550`). The model again answered «[эссе по социологии] Принято!
+  Передала исполнителю запрос на правки…» without the call: event `correction_nudge_ignored`.
+- **The false promise went out anyway.** After an ignored nudge, `agent.py` (~4020) only records the
+  event, and the reply is sent as it is. The #44 guard did not fire either: the client's text is no
+  payment claim, so `_PAYMENT_SENT_RE` did not match.
+
+**Fix idea.** When the correction nudge is ignored and the reply says it passed the remarks on, code
+does what the reply says: it calls `request_correction` for the nudge's order with the client's text
+(the target is already known, `remarks_target`). Without a clear target it sends the safe reply and escalates, as
+#44 does. The urgent flag («срочно») goes with it. No money involved.
 
 ## 68. Replies still repeat word for word (#54 not holding) — OPEN
 
