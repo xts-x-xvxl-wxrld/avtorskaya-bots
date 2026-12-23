@@ -160,6 +160,36 @@ def _promises_requisites(text: str | None) -> bool:
     return False
 
 
+# 3c) Ответ уверяет, что скидка уже учтена, а у заказов клиента скидки нет: «Скидка уже учтена в цене
+#     2000 ₽ — это итоговая сумма» (живая проверка 2026-12-23, issues.md #69). Ловим утверждение, что
+#     скидка есть / учтена / применена или цена «со скидкой»; «скидка не положена», вопрос и условие —
+#     не утверждение.
+_DISCOUNT_CLAIM_RE = re.compile(
+    r"\bскидк\w*\s+(?:\S+\s+){0,3}?(?:учтен|учтён|включен|включён|применен|применён|предоставлен|"
+    r"заложен|действует|сделал|дал)"
+    r"|\b(?:учтен|учтён|включен|включён|применен|применён|заложен|сделал|дал)\w*\s+(?:\S+\s+){0,2}?скидк"
+    r"|\b(?:цен|стоимост|сумм|итог)\w*\s+(?:\S+\s+){0,2}?со\s+скидкой|\bсо\s+скидкой\s+(?:\S+\s+){0,2}?\d"
+    r"|\bс\s+учётом\s+скидки|\bс\s+учетом\s+скидки",
+    re.IGNORECASE,
+)
+
+
+def _claims_discount(text: str | None) -> list[str]:
+    """Предложения ответа, где скидка названа уже учтённой. Пустой список — таких нет."""
+    out = []
+    for sentence in re.findall(r"[^.!?\n]+[.!?]*", text or ""):
+        if (_DISCOUNT_CLAIM_RE.search(sentence) and "?" not in sentence
+                and not re.search(r"\bне\s+(?:\S+\s+)?(?:учтен|учтён|положен|предусмотрен|применен|применён|"
+                                  r"действует|включен|включён)|\bбез\s+скидк|\bесли\b", sentence, re.IGNORECASE)):
+            out.append(sentence)
+    return out
+
+
+def _has_discount(orders: list[dict]) -> bool:
+    """Хоть у одного заказа клиента скидка записана кодом (calculate_price / рекомендация)."""
+    return any(o.get("discount_type") not in (None, "", "none") for o in orders)
+
+
 # 4) Клиент не знает, какая нужна оригинальность, а модель сообщает, что выбрала её сама: «Хорошо,
 #    поставлю стандартный уровень оригинальности» (issues.md #32). Экстрактор такое значение не
 #    запишет (#21), но клиенту уже пообещано решение за него. Ловим только утверждение от первого
@@ -4030,6 +4060,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     requisites_guard_sent = False       # issues.md #43
     requisites_promise_sent = False     # issues.md #71
     payment_claim_guard_sent = False    # issues.md #44
+    discount_claim_sent = False         # issues.md #69
     volume_nudge_sent = False
     assumed_volume = None   # (страниц, цена) из последнего calculate_price этого хода, если объём подставлен
     originality_nudge_sent = False
@@ -4067,7 +4098,8 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
             "status": session["status"], "tool_choice": tool_choice,
             "nudge": nudge_sent or payment_nudge_sent or price_guard_sent or volume_nudge_sent or originality_nudge_sent
                      or draft_nudge_sent or correction_nudge_sent or stale_nudge_sent
-                     or requisites_guard_sent or payment_claim_guard_sent or requisites_promise_sent,
+                     or requisites_guard_sent or payment_claim_guard_sent or requisites_promise_sent
+                     or discount_claim_sent,
             "history_msgs": len(working_messages) - 1,
         }
         try:
@@ -4466,6 +4498,46 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
                 f"Сообщение клиента: «{user_text[:500]}»",
             )
             text = _SAFE_HANDOFF_REPLY
+
+        # Ответ уверяет, что скидка учтена, а у заказов клиента скидки нет (issues.md #69). Один повтор с
+        # подсказкой; если опять — эти предложения убираем (остальной ответ уходит), а если без них
+        # ничего не осталось — безопасная фраза и разбор администратором. Скидку решает только код.
+        claimed = _claims_discount(text)
+        if claimed and not session["paused"] and not _has_discount(_chat_orders(persona_key, chat_id, session)):
+            if not discount_claim_sent:
+                discount_claim_sent = True
+                usage.record_event("discount_claim_nudge", usage_meta, snippet=text[:200])
+                logger.warning("discount_claim_nudge persona=%s chat=%s — скидка названа учтённой, а её нет: %r",
+                               persona_key, chat_id, text[:200])
+                working_messages.append({"role": "assistant", "content": text})
+                working_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Ты пишешь, что скидка учтена, но скидки по заказам клиента нет — цена без скидки. "
+                            "Не говори о скидке, которой нет. Перепиши ответ: ответь на сообщение клиента "
+                            "по существу и, если нужно, назови цену как есть."
+                        ),
+                    }
+                )
+                continue
+            kept = text
+            for sentence in claimed:
+                kept = kept.replace(sentence, "")
+            kept = re.sub(r"[ \t]{2,}", " ", re.sub(r"\n{3,}", "\n\n", kept)).strip()
+            usage.record_event("discount_claim_stripped", usage_meta, snippet=text[:200], kept=bool(kept))
+            logger.warning("discount_claim_stripped persona=%s chat=%s — скидка названа учтённой и после повтора: %r",
+                           persona_key, chat_id, text[:200])
+            if re.search(r"\w", kept):
+                text = kept
+            else:
+                await asyncio.to_thread(
+                    _tool_escalate_to_admin, persona_name, chat_id, username, session,
+                    "Автоэскалация: модель дважды подряд написала клиенту, что скидка учтена, хотя скидки у "
+                    f"заказа нет — клиенту отправлено: «{_SAFE_HANDOFF_REPLY}». Ответ модели: «{text[:300]}». "
+                    f"Сообщение клиента: «{user_text[:500]}»",
+                )
+                text = _SAFE_HANDOFF_REPLY
 
         # Клиент пишет, что перевёл (или confirm_payment_sent вызывался), а оплата не записана —
         # заказ в фокусе всё ещё до оплаты, — но ответ уверяет «оплата получена / работа передана
