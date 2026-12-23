@@ -55,8 +55,12 @@ class AutoNewOrderFlow(MultiHarness):
         new_id = session["order_id"]
         self.assertNotEqual(new_id, "P")
         self.assertEqual(session["status"], "collecting")
-        self.assertIn(f"id={new_id}", self.state_text())
-        self.assertIn("← в фокусе", next(l for l in self.state_text().splitlines() if f"id={new_id}" in l))
+        # #46 (вариант B): сданное эссе на гарантии — одной строкой, новый заказ — просто заказ в фокусе
+        state = self.state_text()
+        self.assertNotIn("[Открытые заказы клиента]", state)
+        self.assertIn("- id=P, «эссе» — сдан, на гарантии", state)
+        self.assertNotIn("← в фокусе", state, "в фокусе новый заказ, а не сданное эссе")
+        self.assertEqual(db.get_session("irina", CHAT)["focus_order_id"], new_id)
         self.assertEqual(session["messages"][-2]["order"], new_id, "сообщение клиента — к новому заказу")
         self.assertEqual(db.get_order("P")["status"], "completed", "сданный заказ не тронут (гарантия)")
         self.assertIn("auto_new_order", [e["event"] for e in self.events()])

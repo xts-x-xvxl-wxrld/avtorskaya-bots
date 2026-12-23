@@ -917,7 +917,28 @@ def _live_orders(orders: list[dict]) -> list[dict]:
 
 
 def _is_multi(orders: list[dict]) -> bool:
+    """Больше одного живого заказа — для маршрутизации (замечания, оплата, switch_order). Что
+    показывать клиенту, модели и команде, решает _shows_several (issues.md #46)."""
     return len(_live_orders(orders)) > 1
+
+
+def _on_guarantee(order: dict) -> bool:
+    """Сдан и оплачен, идёт гарантия: заказ ещё открыт, чтобы до него дошли замечания (#36), но
+    это уже не «текущая работа» (issues.md #46)."""
+    return order.get("status") == "completed"
+
+
+def _display_orders(orders: list[dict]) -> list[dict]:
+    """Заказы, которые считаются «в работе» для показа: счётчик на карточке, пометки «[эссе]» в
+    истории, вопрос «по какой работе?», полный блок заказов в промпте. Сданные на гарантии сюда
+    не входят, если есть хоть один текущий; если текущих нет — все живые (выбирать всё равно
+    между сданными). Маршрутизация (замечания, оплата) по-прежнему смотрит на _live_orders."""
+    live = _live_orders(orders)
+    return [o for o in live if not _on_guarantee(o)] or live
+
+
+def _shows_several(orders: list[dict]) -> bool:
+    return len(_display_orders(orders)) > 1
 
 
 def _order_labels(orders: list[dict]) -> dict[str, str]:
@@ -968,9 +989,14 @@ def _order_summary(order: dict, labels: dict | None = None) -> dict:
 
 def _orders_block(session: dict, orders: list[dict], labels: dict) -> str:
     """Блок «Открытые заказы клиента» для _state_block — только когда их больше одного: с одним
-    заказом промпт остаётся ровно прежним."""
+    заказом промпт остаётся ровно прежним. Сданный на гарантии рядом с одним текущим — короткая
+    строка, без «их несколько» (issues.md #46): модель знает, куда направить замечания, но не
+    путается в «текущих» заказах."""
     if not _is_multi(orders):
         return ""
+    labels = labels or _order_labels(orders)
+    if not _shows_several(orders):
+        return _guarantee_block(session, orders, labels)
     lines = ["[Открытые заказы клиента] — их несколько, следи, о каком идёт речь:"]
     for o in _live_orders(orders):
         collected = o.get("collected") or {}
@@ -995,6 +1021,18 @@ def _orders_block(session: dict, orders: list[dict], labels: dict) -> str:
             "сообщения не ясно, о какой работе речь, а подходят несколько заказов, — сначала одним "
             "коротким вопросом уточни (например, «Это по курсовой или по эссе?»)."
         )
+    return "\n".join(lines)
+
+
+def _guarantee_block(session: dict, orders: list[dict], labels: dict) -> str:
+    """Один текущий заказ и рядом сданные на гарантии (issues.md #46): одна строка на сданный."""
+    lines = ["[Сданные работы клиента на гарантии] — по ним клиент может прислать замечания; если "
+             "сообщение про такую работу — switch_order на неё, иначе речь о заказе в фокусе:"]
+    for o in _live_orders(orders):
+        if not _on_guarantee(o):
+            continue
+        mark = "  ← в фокусе" if o["order_id"] == session.get("order_id") else ""
+        lines.append(f"- id={o['order_id']}, «{labels.get(o['order_id'], 'заказ')}» — сдан, на гарантии{mark}")
     return "\n".join(lines)
 
 
@@ -1125,14 +1163,16 @@ def _remarks_target(user_text: str, orders: list[dict]) -> dict | None:
 
 def _stale_focus_options(session: dict, orders: list[dict], user_text: str) -> list[dict]:
     """Открытые заказы, между которыми надо спросить клиента (правило 5): фокус устарел, клиент
-    задал вопрос и не назвал работу. Пусто — подстраховка не нужна."""
-    live = _live_orders(orders)
-    if len(live) < 2 or "?" not in user_text or _named_orders(user_text, live):
+    задал вопрос и не назвал работу. Пусто — подстраховка не нужна. Выбор — между заказами «в работе»
+    (_display_orders): один текущий и рядом сданный на гарантии — вопрос про текущий, не спрашиваем
+    (issues.md #46); назвал сданную работу — тоже не спрашиваем."""
+    options = _display_orders(orders)
+    if len(options) < 2 or "?" not in user_text or _named_orders(user_text, _live_orders(orders)):
         return []
     hours = _hours_since(session.get("focus_set_at"))
     if hours is None or hours < FOCUS_STALE_HOURS:
         return []
-    return live
+    return options
 
 
 def _which_order_question(options: list[dict]) -> str:
@@ -1295,6 +1335,7 @@ def _static_system_prompt() -> str:
 - Клиенту не рассказывай, что делаешь внутри: никаких «завожу/заведу/открываю заказ», «новый заказ заведён», «записала», «переключаюсь на …», «оформляю отдельным заказом». Клиенту нужно только своё: ответить на вопросы о работе, оплатить, получить работу, прислать правки, доплатить. Пиши следующий нужный вопрос по его работе или ответ на его вопрос — например, после start_new_order сразу спроси, чего не хватает по новой работе.
 - Про деньги, возврат и компенсацию ничего не обещай и не обсуждай — только эскалация.
 - На повторный вопрос отвечай так же спокойно, как в первый раз. Не отсылай к тому, что уже писала.
+- Не копируй свои прежние сообщения из переписки: они могли устареть или быть ошибочными. Отвечай заново, исходя из текущего состояния заказа в блоке «[Состояние заказа]».
 - Голосовые сообщения ты прослушать не можешь — коротко попроси написать то же самое текстом.
 - Чем напряжённее разговор, тем короче и проще твои сообщения.
 
@@ -2947,7 +2988,7 @@ def _writer_problem(text: str) -> str | None:
 async def _write_reply(persona_key: str, persona_name: str, chat_id: int, session: dict, orders: list[dict],
                        plan: "collect.Plan", turn_id: str) -> str | None:
     """Короткий ответ модели на вопрос клиента или реплику не по делу. None — не удалось или нельзя."""
-    labels = _order_labels(orders) if _is_multi(orders) else None
+    labels = _order_labels(orders) if _shows_several(orders) else None   # пометки «[эссе]» — только между текущими (#46)
     history = trim_history(session["messages"])[-WRITER_CONTEXT_MESSAGES:]
     working = _build_working_messages(
         persona_name, True, session["collected"], session["status"], persona_key, chat_id, history,
@@ -3358,7 +3399,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         captured = await _capture_fields(persona_key, chat_id, session, turn_id)
 
     orders = _chat_orders(persona_key, chat_id, session)
-    labels = _order_labels(orders) if _is_multi(orders) else None
+    labels = _order_labels(orders) if _shows_several(orders) else None   # пометки «[эссе]» — только между текущими (#46)
     working_messages = _build_working_messages(
         persona_name, greeted, session["collected"], session["status"], persona_key, chat_id,
         trim_history(messages), labels=labels, orders_block=_orders_block(session, orders, labels or {}),

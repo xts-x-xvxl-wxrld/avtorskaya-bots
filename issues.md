@@ -1053,7 +1053,7 @@ when a send succeeds after an alert. `check_silence` and the payment pause/resum
 still only log and retry, with no counter. Tests: `tests/test_client_send_failures.py`.
 Not checked against live Telegram.
 
-## 27. Admin «📝 Заменить файл» collapses the submission to one file; albums produce N cards — OPEN
+## 27. Admin «📝 Заменить файл» collapses the submission to one file; albums produce N cards — FIXED 2026-12-15 (offline tests, not deployed)
 
 The replace flow (`_catch_pending_admin_input`, `bot/control_bot.py:1734-1790`) sets
 `deliverable_paths = [saved_path]` (same for `worker_reply_paths`), so replacing one
@@ -1064,6 +1064,22 @@ admin, leaving only the last file.
 
 **Fix:** handle albums in the replace flow (like the submit draft does), and offer
 "replace all" vs "add file", or let the admin pick which file to replace.
+
+**Done:** the replace flow is now a draft, like the writer's submit draft
+(`control_bot.py`: `_replace_start`, `_replace_collect`, `_replace_apply`,
+`_cb_replace_draft`). The admin's files (one message, several, or an album, the
+album taken whole by `_deliver_reply_album`) are collected in
+`pending_admin_input.payload["paths"]`, and the order does not change until the
+admin taps a button: «🔁 Заменить все файлы», «➕ Добавить к текущим», «🔁 Вместо N.
+<file>» (one per file, when there are 2–8 files) or «✖ Отмена». Only then is the
+order saved and one review card sent to each admin. Replaced files are deleted
+from disk (#28); cancel deletes the new ones. If the order's files changed while
+the admin was choosing (the writer added one with /deliver), the list is shown
+again instead of replacing the wrong file. A slash command or a work that already
+went to the client discards the draft. The code was already in `master`; this
+entry was still `OPEN` and nothing tested it. Tests: `tests/test_replace_file_draft.py`
+(real handlers on a fake client); with the old "keep only the new file" behaviour
+put back, 4 of them fail.
 
 ## 28. Minor gaps in the work / revision flow — FIXED
 
@@ -2144,7 +2160,7 @@ manual check (`bot/pricing.py` docstring, README «Методичка нужна
   - Tests stay offline with fake files. How well the real model pulls requirements out of real
     methodics can only be judged on live traffic.
 
-## 46. A finished order still counts as open and derails the start of a new order — OPEN
+## 46. A finished order still counts as open and derails the start of a new order — FIXED 2026-12-22 (offline tests, not deployed)
 
 The earlier philosophy essay (completed, final-payment check pending) is still in
 `active_orders`: the new order's card says «Открытых заказов у клиента: 2», and the history got
@@ -2216,6 +2232,31 @@ in the two files) while the delivered philosophy essay was still in focus. The t
 `start_new_order`: the guard worked. **Gap in the fix above:** `_NEW_WORK_REQUEST_RE` misses common
 live phrasings («можно заказать работу», «еще» with «е», «один заказ», bare «Курсовая»); handled by
 the classification call in #51, and generally by #53.
+
+**Fixed (2026-12-22, option B, chosen by the collaborator; offline tests, not deployed).** «Delivered
+and fully paid» = status `completed` (nothing due; `awaiting_final_release` and `revision_*` still
+count as current). New helpers in `bot/agent.py`: `_on_guarantee`, `_display_orders` (live orders
+minus those on guarantee; if no current order is left, all live ones), `_shows_several`.
+`_live_orders` / `_is_multi` are unchanged and still drive routing.
+- Switched to the display set:
+  - history labels «[эссе]» (the main loop and the #60 writer);
+  - `_orders_block`: one current order plus delivered ones gives a short block, «[Сданные работы
+    клиента на гарантии]», one line per delivered order («сдан, на гарантии»), with a pointer to
+    `switch_order` for corrections; two current orders keep the full block, the delivered one
+    included;
+  - `_stale_focus_options`: no «по какой работе?» between one current order and a delivered one;
+    still asks between two current orders, or between two delivered ones when nothing else is open;
+  - staff card (`control_bot._other_orders_lines`): no «Открытых заказов у клиента: 2»; the admin
+    sees «🗂 Другие заказы клиента:» with the delivered order and its stage; only delivered orders
+    give «🗂 Сданных заказов на гарантии у клиента: N».
+- Left on the live set on purpose (routing or clarity):
+  - `_remarks_target`, and the reader / intent / extraction calls, so corrections still reach the
+    delivered order;
+  - payment («Предоплата за курсовую…») and scheduler messages, which name the work when two orders
+    exist (harmless, clearer);
+  - `_paused_scope_note`, since the pause does silence the delivered order too.
+
+Tests: `tests/test_guarantee_display.py` (14). Not checked on the real model or live.
 
 ## 47. Details given before the new order was opened were lost — FIXED 2026-12-16; DEPLOYED 2026-12-16 ~23:25 MSK
 
@@ -2591,7 +2632,7 @@ Deployed as master 4ae60c9: tests 550/550 locally and in a server temp copy, bac
   collecting → new order; «не эссе, а курсовая» while collecting → `replace_work`, which the table
   maps to no action there (field capture changes the work type).
 
-## 54. The model repeats its own old replies, true or not — OPEN
+## 54. The model repeats its own old replies, true or not — FIXED 2026-12-22 with a prompt rule (offline tests, not deployed)
 
 Seen across both live-test days. In the diploma chat «У Вас уже есть активный заказ в работе,
 поэтому оформить второй параллельно нельзя. Сейчас разберусь в этом вопросе и вернусь к Вам» went
@@ -2611,6 +2652,21 @@ being *said*. Ideas (not designed yet): show a finished order to the model as on
 instead of its full conversation; store messages the code sends (requisites, payment confirmations)
 in the history as short markers («[реквизиты на 600 ₽ отправлены]»), so there is nothing to copy;
 a guard against sending a reply identical to one of the last N replies.
+
+**Status on 2026-12-22.** Most examples above are now handled by other fixes: «Завожу новый заказ» by
+#52/#59 (code opens the order), the copied requisites and «Работа уже передана исполнителю» by #43/#44,
+the «[label]» prefix by #48. Since #60 the writing call of the details stage sees only the last few
+messages. The live tests of 2026-12-17 and 2026-12-18 (#58–#60) show no copied replies. What is left
+is the habit itself on the old loop (payment, delivery, corrections), which still sends the full history.
+
+**Fixed (2026-12-22, prompt rule only — decision of the collaborator: no new code for a problem not
+seen since).** One line in the tone rules of the static system prompt, next to «На повторный вопрос…»:
+«Не копируй свои прежние сообщения из переписки: они могли устареть или быть ошибочными. Отвечай
+заново, исходя из текущего состояния заказа в блоке «[Состояние заказа]»». The prompt stays the same for
+every chat (cache intact; one cache refill after deploy). Test: `tests/test_no_copy_rule.py`. Not checked
+on the real model. As noted under «Why», a prompt rule may lose to a fresh example in the history; if a
+copied reply shows up again in a live test, the next step is the repeat guard (compare the reply with the
+persona's last ~10 replies, skip short ones and code templates, retry once with a hint).
 
 ## 55. A client's file is attached to the order in focus before the client says which order it is for — FIXED 2026-12-22 (offline tests, not deployed)
 
@@ -2672,7 +2728,7 @@ accounts.
 **Why it matters:** an admin stepping into a real client's chat (the intended way to take over)
 gets talked over by the bot, and admins get no card.
 
-## 57. The control bot fails on every card to a subscriber who never started it — OPEN
+## 57. The control bot fails on every card to a subscriber who never started it — FIXED 2026-12-22 (offline tests, not deployed)
 
 `bots@control` log, 2026-12-15 20:54:41 and 20:54:56 MSK: `Failed to broadcast order_id=… to
 subscriber=…` and `Failed to notify subscriber=… about claim`, both `PeerIdInvalidError` («bots
@@ -2682,6 +2738,25 @@ full traceback in the log each time. Others still get theirs (the loop continues
 `PeerIdInvalidError` / `UserIsBlockedError`, mark the subscriber as unreachable (log once, tell an
 admin «попросите … нажать Start»), and skip them until they write to the bot. Adding a column is a
 schema change (owner's yes); unsubscribing (`subscribed = 0`) needs none.
+
+**Done (`bot/control_bot.py`).** The new-order broadcast and the «заказ забрал(а)» notice catch
+`PeerIdInvalidError` / `UserIsBlockedError` / `InputUserDeactivatedError` separately. The person goes
+into `_unreachable`, a set in process memory, with one warning line in the log and no traceback.
+Every admin gets one message: «⚠️ <имя> не получает карточки заказов … Попросите открыть бота и
+нажать Start». Both loops skip people in that set (`_reachable_subscribers`). Any message from that
+person to the bot (`/start` too, via `_catch_pending_admin_input`) removes them from the set.
+`_send_card` re-raises these errors from the files step instead of logging them, because the card
+would fail the same way. Other errors are logged as before.
+
+Choices:
+- **Memory, not the DB.** No schema change. After a restart the bot tries once more, and the admins
+  get the notice again once.
+- **No unsubscribing.** `subscribed = 0` would keep the person off after they press Start (a repeated
+  `/start` does not turn notices back on, by design).
+- **No resending.** Cards that went out while the person was unreachable are not resent. They can
+  see open orders in «🗂 Заказы».
+
+Tests: `tests/test_unreachable_subscriber.py` (5). Not checked against live Telegram.
 
 ## 58. Router step 1, live: an answer right after the new order opened a second one; the quote question was skipped — FIXED 2026-12-17; DEPLOYED 2026-12-17 ~19:54 MSK
 
@@ -2970,7 +3045,7 @@ needs repro. #19 fixed and verified live, found while re-testing #16 — see
 #19 for the account's separate, unresolved 3 RPM quota constraint. #20 open:
 possible cross-process lost update, detection added, to be checked after
 deployment. #21 fixed in code and verified against the live model on a server
-copy; not deployed yet. #22, #23 and #24 fixed 2026-11-26 (offline tests), not deployed. #25 fixed 2026-11-26 (offline tests, not deployed). #26 fixed 2026-11-26 (offline tests, not deployed). #27–#28 open; #26–#28 were found 2026-11-26 in a review of the
+copy; not deployed yet. #22, #23 and #24 fixed 2026-11-26 (offline tests), not deployed. #25 fixed 2026-11-26 (offline tests, not deployed). #26 fixed 2026-11-26 (offline tests, not deployed). #27 fixed 2026-12-15 (offline tests, not deployed); #28 fixed; #26–#28 were found 2026-11-26 in a review of the
 work-submission / review / revision flow (#22 confirmed against real Telethon,
 the rest from reading the code); #22–#24 were the ones to fix before the next deploy.
 #29 fixed 2026-11-27. Everything through #29 was deployed 2026-11-27 (tests 246/246 on the server); not yet exercised on live Telegram.
