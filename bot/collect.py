@@ -29,6 +29,10 @@ COLLECTING = "collecting"
 QUOTE_STATUSES = ("quoted", "discount_offered")
 REQUIRED = ("work_type", "topic", "deadline", "originality")
 ASK_ONCE = ("methodics", "wishes", "referral")   # необязательные: спрашиваем один раз
+# Ключ в asked: вопросы, которые уже не задаём ни по одному заказу чата. Рекомендацию спрашиваем один раз
+# на клиента, а не на заказ: тот, кто уже заказывал, «новым» не считается и скидку никому не принесёт (#73).
+CHAT_WIDE = "*"
+CHAT_WIDE_ONCE = ("referral",)
 ORDER = ("work_type", "topic", "deadline", "originality", "volume", "methodics", "wishes", "referral")
 MAX_ASKS = 2                           # обязательное поле спросили столько раз без ответа — к человеку
 
@@ -122,7 +126,14 @@ def asked_counts(messages: list[dict]) -> dict[str, Counter]:
     for m in messages:
         if m.get("role") == "assistant" and m.get("asked") and m.get("order"):
             out.setdefault(m["order"], Counter())[m["asked"]] += 1
+            if m["asked"] in CHAT_WIDE_ONCE:
+                out.setdefault(CHAT_WIDE, Counter())[m["asked"]] = 1
     return out
+
+
+def order_asked(asked: dict[str, Counter], order_id: str | None) -> Counter:
+    """Счётчик вопросов по заказу вместе с теми, что больше не задаём во всём чате (#73)."""
+    return asked.get(order_id, Counter()) + asked.get(CHAT_WIDE, Counter())
 
 
 def next_field(collected: dict, asked: Counter) -> str | None:
@@ -163,7 +174,7 @@ def decide(read: "reader.ReadResult | None", orders: list[dict], focus_id: str |
         collected = dict(read.fields)
         plan = Plan(ASK_FIELD, NEW_ORDER, open_new=collected, unpaid_quotes=quotes, cancel_ids=cancel_ids,
                     saved=bool(collected))
-        return _next_step(plan, collected, Counter(), read, client_text, newly={})
+        return _next_step(plan, collected, asked.get(CHAT_WIDE, Counter()), read, client_text, newly={})
 
     if read.kind == reader.REPLACE_WORK:
         target = by_id.get(read.order_id) if read.order_id else None
@@ -205,7 +216,7 @@ def _continue(order: dict, read, client_text: str, asked: dict, cancel_ids: list
             newly[key] = value
     have.update(newly)
     plan = Plan(ASK_FIELD, oid, updates={oid: newly} if newly else {}, cancel_ids=cancel_ids, saved=bool(newly))
-    return _next_step(plan, have, asked.get(oid, Counter()), read, client_text, newly)
+    return _next_step(plan, have, order_asked(asked, oid), read, client_text, newly)
 
 
 def _next_step(plan: Plan, collected: dict, asked: Counter, read, client_text: str, newly: dict) -> Plan:

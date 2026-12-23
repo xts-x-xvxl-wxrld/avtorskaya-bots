@@ -408,6 +408,18 @@ class QuoteQuestion(RouterHarness):
         self.assertEqual(session["messages"][-1]["content"], sent)
         self.assertIn("система допишет", self.chat_state(), "модель знает, что спрашивать не надо")
 
+    async def test_question_is_asked_once_per_quote(self):
+        # issues.md #74: ответ клиента пока ничего не меняет, поэтому второй раз не спрашиваем
+        self.chat_52(history=[{"role": "assistant", "content": "…Вам ещё актуален?", "quote_asked": ["S"]}])
+        event, session = await self.run_turn(LIVE17_ASK, classify("new_order"), text_resp(LIVE17_REPLY))
+        self.assertEqual(event.sent, [LIVE17_REPLY])
+        self.assertNotIn("quote_asked", session["messages"][-1])
+
+    async def test_router_question_marks_the_reply(self):
+        self.chat_52()
+        event, session = await self.run_turn(LIVE17_ASK, classify("new_order"), text_resp(LIVE17_REPLY))
+        self.assertEqual(session["messages"][-1]["quote_asked"], ["S"])
+
     async def test_no_question_without_a_quote(self):
         self.order("A", PHILOSOPHY, "in_progress", focus="A", price=1500, prepaid_amount=750)
         event, session = await self.run_turn("Можно заказать ещё одну работу?", classify("new_order"),

@@ -9,7 +9,7 @@ import shutil
 import time
 import uuid
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dc_field
 from pathlib import Path
 
 from openai import RateLimitError
@@ -1562,7 +1562,7 @@ def _api_message(m: dict, labels: dict | None = None) -> dict:
     """Сообщение истории в том виде, в каком оно уходит модели: без служебных ключей (order —
     к какому заказу отнесено, tg_id — id сообщения в Telegram, asked — какое поле спросил код, #60) и, если у клиента несколько
     открытых заказов, с пометкой работы впереди («[курсовая] …», issues.md #36)."""
-    out = {k: v for k, v in m.items() if k not in ("order", "tg_id", "asked", "files_read")}
+    out = {k: v for k, v in m.items() if k not in ("order", "tg_id", "asked", "files_read", "quote_asked")}
     label = (labels or {}).get(m.get("order"))
     if label and m.get("role") in ("user", "assistant") and isinstance(out.get("content"), str):
         out["content"] = f"[{label}] {out['content']}"
@@ -3216,6 +3216,22 @@ def _fresh_focus_order(session: dict, user_text: str = "") -> str | None:
     return oid
 
 
+def _unasked_quotes(messages: list[dict], order_ids: list[str]) -> list[str]:
+    """Заказы с названной ценой, о которых клиента ещё не спрашивали «ещё актуален?» и которые он сам не
+    отменял (issues.md #74): ответ на этот вопрос пока ничего не меняет, поэтому спрашиваем один раз."""
+    done = {oid for m in messages for oid in m.get("quote_asked") or []}
+    return [oid for oid in order_ids if oid not in done]
+
+
+def _returning_client(chat_id: int) -> bool:
+    """Клиент уже оплачивал заказ или уже ответил про рекомендацию — про рекомендацию не спрашиваем (#73)."""
+    try:
+        return db.has_paid_order(chat_id) or db.get_referral(chat_id) is not None
+    except Exception:
+        logger.exception("returning client check failed chat=%s", chat_id)
+        return False
+
+
 def _quote_question(order_ids: list[str], labels: dict[str, str]) -> str:
     """Вопрос клиенту про неоплаченный расчёт после открытия нового заказа (вопрос 5 владельца, #53).
     Дописывает код: в живом тесте 2026-12-17 модель просьбу из блока состояния пропустила."""
@@ -3276,6 +3292,7 @@ class CollectOutcome:
     read_ok: bool = False         # разбор удался: прежний цикл не зовёт ни свой разбор, ни экстрактор полей
     opened_new: bool = False      # в этом ходу открыт новый заказ (start_new_order модели — «уже открыт»)
     quote_question: str = ""      # вопрос про неоплаченный расчёт — прежний цикл допишет его к ответу
+    quote_ids: list = dc_field(default_factory=list)   # о каких заказах этот вопрос (#74)
 
 
 def _writer_task(plan: "collect.Plan") -> str:
@@ -3429,6 +3446,8 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
         return CollectOutcome()
     messages = session["messages"]
     asked = collect.asked_counts(messages)
+    if _returning_client(chat_id):
+        asked.setdefault(collect.CHAT_WIDE, Counter())["referral"] = 1   # #73
     focus_hints, focus_notes = _order_file_info(messages, session.get("order_id"), user_msg)
     if focus_hints:
         _drop_unsaid_hint_values(read, focus_hints, user_text)
@@ -3448,6 +3467,8 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
         # Отмены заказа с названной ценой пока нет (решение владельца о статусе) — только в журнал.
         logger.warning("client_cancel_request persona=%s chat=%s orders=%s", persona_key, chat_id, plan.cancel_ids)
         usage.record_event("client_cancel_request", meta, orders=plan.cancel_ids, snippet=user_text[:200])
+        # «Реферат пока не нужен» — о нём больше не переспрашиваем (#74)
+        user_msg.setdefault("quote_asked", []).extend(i for i in plan.cancel_ids if i not in user_msg["quote_asked"])
 
     valid = {o["order_id"] for o in orders if o.get("order_id")}
     if plan.step == collect.HAND_OVER:
@@ -3476,7 +3497,8 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
         _switch_to_order(persona_key, chat_id, session, plan.order_id)
 
     labels = _order_labels(_chat_orders(persona_key, chat_id, session))
-    quote_question = _quote_question(plan.unpaid_quotes, labels) if opened and plan.unpaid_quotes else ""
+    quote_ids = _unasked_quotes(messages, plan.unpaid_quotes) if opened else []
+    quote_question = _quote_question(quote_ids, labels) if quote_ids else ""
 
     # Файлы клиента (issues.md #45): краткое содержание методички — в заказ, к которому пришёл ход; ответ на
     # наш вопрос по методичке; вопрос по методичке вместо обычного (предложить число / уточнить расхождение).
@@ -3485,7 +3507,7 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
     if plan.step in (collect.ASK_FIELD, collect.OTHER, collect.PRICE):
         hints, _notes = _order_file_info(messages, session.get("order_id"), user_msg)
         if hints:
-            order_asked = asked.get(session.get("order_id"), Counter())
+            order_asked = collect.order_asked(asked, session.get("order_id"))
             if _resolve_file_answer(session, user_msg, user_text, read.fields, hints):
                 plan.saved = True
                 plan.field = collect.next_field(session["collected"], order_asked)
@@ -3497,7 +3519,7 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
 
     if plan.step == collect.PRICE or (plan.step == collect.ANSWER and not plan.field):
         # Всё для цены известно — цену считает и называет прежний цикл (calculate_price → save_order).
-        return CollectOutcome(read_ok=True, opened_new=opened, quote_question=quote_question)
+        return CollectOutcome(read_ok=True, opened_new=opened, quote_question=quote_question, quote_ids=quote_ids)
 
     if file_question:
         if not session.get("greeted"):
@@ -3513,7 +3535,7 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
         text, asked_field = await _collect_reply(persona_key, persona_name, chat_id, username, session, plan,
                                                  asked, user_text, turn_id)
     if text is None:
-        return CollectOutcome(read_ok=True, opened_new=opened, quote_question=quote_question)
+        return CollectOutcome(read_ok=True, opened_new=opened, quote_question=quote_question, quote_ids=quote_ids)
     if quote_question:
         text = f"{text}\n\n{quote_question}"
     text = _humanize_iso_dates(text)
@@ -3527,6 +3549,8 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
     if asked_field:
         reply_msg["asked"] = asked_field
     reply_msg.update(file_mark)
+    if quote_question:
+        reply_msg["quote_asked"] = quote_ids
     messages.append(reply_msg)
     _finish_turn_attribution(persona_key, chat_id, session, user_msg, reply_msg)
     _persist(persona_key, chat_id, session)
@@ -3775,6 +3799,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     router_note = ""
     # дописывается к ответу, если маршрутизатор (или сбор данных, #60) открыл заказ рядом с расчётом
     quote_question = collected_turn.quote_question if read_ok else ""
+    quote_ids = collected_turn.quote_ids if read_ok else []
     if (not read_ok and ROUTER_NEW_ORDERS and MESSAGE_INTENT
             and _router_should_classify(user_text, session, orders_now)):
         intent = await _classify_intent(persona_key, chat_id, session, orders_now, turn_id)
@@ -3794,8 +3819,10 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
                 if _switch_to_order(persona_key, chat_id, session, decision.target) is not None:
                     decision = router.Decision(router.NONE)
             router_note = _router_note(decision, labels_now)
-            if decision.action == router.OPEN and decision.unpaid_quotes:
-                quote_question = _quote_question(decision.unpaid_quotes, labels_now)
+            quote_ids = (_unasked_quotes(messages, decision.unpaid_quotes)
+                         if decision.action == router.OPEN else [])
+            if quote_ids:
+                quote_question = _quote_question(quote_ids, labels_now)
     if not router_decided:
         open_new_by = "regex" if _wants_new_order(user_text, session, orders_now) else None
     if (open_new_by is None and not router_decided and not ROUTER_NEW_ORDERS
@@ -4459,13 +4486,16 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         reply_text = _strip_order_labels(reply_text)     # «[эссе] Принято» → «Принято» (issues.md #48)
         # «Вызываю подтверждение оплаты» клиенту не уходит (issues.md #49)
         reply_text = _strip_tool_talk(reply_text) or "Секунду, уточню детали и вернусь с ответом."
-        if quote_question and not reply_text.startswith("Секунду"):
+        quote_sent = bool(quote_question) and not reply_text.startswith("Секунду")
+        if quote_sent:
             reply_text = f"{reply_text}\n\n{quote_question}"
         mark_bot_send(persona_key, chat_id)
         sent = await event.respond(reply_text)
         reply_msg = {"role": "assistant", "content": reply_text}
         if isinstance(getattr(sent, "id", None), int):
             reply_msg["tg_id"] = sent.id
+        if quote_sent:
+            reply_msg["quote_asked"] = list(quote_ids)
         messages.append(reply_msg)
 
     _finish_turn_attribution(persona_key, chat_id, session, user_msg, reply_msg)

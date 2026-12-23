@@ -279,7 +279,8 @@ class HandOver(CollectHarness):
         self.assertEqual(event.sent, ["Подскажите, какая нужна оригинальность?"])
 
     async def test_new_work_with_every_detail_only_asks_about_referral(self):
-        self.order("S", SOCIOLOGY, "in_progress", focus="S", price=1200, prepaid_amount=600)
+        # клиент ещё ничего не оплачивал — «новый», про рекомендацию спрашиваем (#73)
+        self.order("S", SOCIOLOGY, "awaiting_prepayment", focus="S", price=1200, prepaid_amount=600)
         full = {"work_type": "Реферат", "topic": "История России", "deadline": FAR, "originality": "60%",
                 "page_count": 10, "methodics": "нет", "wishes": "нет"}
         event, session = await self.run_turn(
@@ -305,6 +306,77 @@ class HandOver(CollectHarness):
         self.assertEqual(session["order_id"], "C", "фокус перешёл на заказ, о котором вопрос")
         self.assertIn("error", self.calls[2]["last_tool"], "модель сама заказ не открывает")
         self.assertEqual(len(db.list_chat_orders("irina", CHAT)), 2)
+
+
+
+REFERAT_FULL = {"work_type": "Реферат", "topic": "История России", "deadline": FAR, "originality": "60%",
+                "page_count": 10, "methodics": "нет", "wishes": "нет"}
+REFERAT_ASK = "ещё реферат, история России, 10 страниц, 60%, к 20 мая, методички и пожеланий нет"
+
+
+class ReferralOncePerClient(CollectHarness):
+    """Повторная живая проверка 2026-12-23 (21:14, 22:07): клиент с оплаченными заказами на каждом новом заказе
+    слышал «Вас к нам кто-то порекомендовал?» (issues.md #73)."""
+
+    async def price_turn(self):
+        return await self.run_turn(REFERAT_ASK, read(reader.NEW_WORK, REFERAT_FULL),
+                                   tool_resp("calculate_price"), tool_resp("save_order"),
+                                   text_resp("Стоимость готова. Подходит?"))
+
+    async def test_client_with_a_paid_order_is_not_asked(self):
+        self.order("S", SOCIOLOGY, "completed", focus="S", price=1200, prepaid_amount=1200)
+        event, session = await self.price_turn()
+        self.assertEqual(event.sent, ["Стоимость готова. Подходит?"], "сразу цена, без вопроса о рекомендации")
+        self.assertEqual(self.plans(), [(reader.NEW_WORK, "price")])
+        self.assertNotIn("referral", session["collected"])
+
+    async def test_asked_on_an_earlier_order_is_not_asked_again(self):
+        history = [{"role": "assistant", "content": phrases.ask("referral", "Эссе"), "order": "S",
+                    "asked": "referral"},
+                   {"role": "user", "content": "нет", "order": "S"}]
+        self.order("S", SOCIOLOGY, "awaiting_prepayment", focus="S", price=1200, prepaid_amount=600,
+                   history=history)
+        event, _ = await self.price_turn()
+        self.assertEqual(event.sent, ["Стоимость готова. Подходит?"])
+
+    def test_returning_client_check(self):
+        self.assertFalse(agent._returning_client(CHAT))
+        self.order("S", SOCIOLOGY, "in_progress", price=1200, prepaid_amount=600)
+        self.assertTrue(agent._returning_client(CHAT))
+
+
+class QuoteQuestionOnce(CollectHarness):
+    """Повторная живая проверка 2026-12-23: на каждый новый заказ — «Уточните, пожалуйста: заказ «реферат»…
+    Вам ещё актуален?», хотя клиент уже ответил «Реферат пока не нужен» (issues.md #74)."""
+
+    QUOTED = {"work_type": "Реферат", "topic": "История развития социологии в России", "deadline": FAR,
+              "originality": "60%", "page_count": 20, "methodics": "нет", "wishes": "нет"}
+
+    async def test_first_new_order_asks_and_marks_the_reply(self):
+        self.order("R", self.QUOTED, "quoted", focus="R", price=4500)
+        event, session = await self.run_turn("Нужно эссе", read(reader.NEW_WORK, {"work_type": "Эссе"}))
+        self.assertTrue(self.reply(event).endswith("Вам ещё актуален?"))
+        self.assertEqual(session["messages"][-1]["quote_asked"], ["R"])
+
+    async def test_already_asked_quote_is_not_asked_again(self):
+        history = [{"role": "assistant", "content": "…Вам ещё актуален?", "order": "E", "quote_asked": ["R"]}]
+        self.order("R", self.QUOTED, "quoted", focus="R", price=4500, history=history)
+        event, _ = await self.run_turn("Нужно эссе", read(reader.NEW_WORK, {"work_type": "Эссе"}))
+        self.assertNotIn("актуален", self.reply(event))
+
+    async def test_client_cancel_counts_as_answered(self):
+        self.order("R", self.QUOTED, "quoted", price=4500)
+        self.order("E", {"work_type": "Эссе"}, "collecting", focus="E")
+        event, session = await self.run_turn(
+            "Тема: влияние удалённой работы на семью. Реферат пока не нужен",
+            read(reader.DETAILS, {"topic": "Влияние удалённой работы на семью"}, "E", cancel=["R"]))
+        client_msg = [m for m in session["messages"] if m.get("role") == "user"][-1]
+        self.assertEqual(client_msg["quote_asked"], ["R"])
+        self.assertEqual(agent._unasked_quotes(session["messages"], ["R"]), [])
+        self.assertEqual(db.get_order("R")["status"], "quoted", "отмены пока нет — только не переспрашиваем (#75)")
+
+    def test_internal_mark_never_reaches_the_model(self):
+        self.assertNotIn("quote_asked", agent._api_message({"role": "assistant", "content": "x", "quote_asked": ["R"]}))
 
 
 if __name__ == "__main__":
