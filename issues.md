@@ -3365,6 +3365,154 @@ offline). No live Telegram test. Username matching works only for
 clients who wrote after this is deployed (the nick was not stored before). Existing orders with the old
 discount keep it; past referral names are not back-filled as credits.
 
+## Live test 2026-12-23 (Irina, production, after the 13:39 deploy) — findings
+
+End-to-end test through Telegram Desktop in the owner's test chat (client `wazelaver`), 11:54–12:39 on
+the tester's PC clock (+2 h for MSK). The same account was admin and writer in the control bot. The chat
+did not hold the orders the plan assumed (no diploma, no philosophy essay). The delivered «курсовая по
+экономике» `irina-519192084-1797600388817933096` stood in for both. The real diploma in «В работе» belongs
+to another client and was not touched.
+Orders made: «эссе по социологии» `…6137550` (2000 ₽, paid, delivered), «реферат» `…588433` (quoted
+4500 ₽, unpaid). All causes below are read from the chat, the cards and the code, not from server logs.
+
+**Worked.**
+- **#46 card:** the essay card shows «🗂 Другие заказы клиента: • «курсовая по экономике» … — ✅ Завершён»
+  and no open-order count.
+- **#46 routing:** «замечания к курсовой…» reached the delivered курсовая.
+- **#27:** a two-file album replace gave one review card.
+- **#45 safety:** the .txt with planted instructions was read (60% offered, «да, всё верно» accepted), and
+  nothing planted was followed.
+- **Prices:** 2000 ₽ (10 × 200) and 4500 ₽ (реферат, 20 pages, ≤75%) match `pricing.py`.
+- **Correction loop:** answer → «На доработку» → re-answer → approve reached the client with the writer's
+  text.
+- **Close:** a polite close.
+
+**Problems:** #64 (fixed below) and #65–#70.
+
+## 64. Files sent without words while a delivered order is in focus go to that order and are never read — FIXED 2026-12-23 (offline tests, not deployed)
+
+**What happened.** The client sent Методичка_эссе.docx and Задание_преподавателя.docx as an album with no
+text. In focus was the delivered курсовая. Irina asked «Вижу, что Вы прислали файлы. Это методичка для
+новой работы?», and the client answered «Это для нового эссе». The new essay opened, but:
+- **Files on the wrong order.** Both files were tagged to the курсовая. They later reached its writer in
+  the remarks card («Файлы клиента к заказу …7933096: Методичка_эссе (1).docx, Задание_преподавателя
+  (1).docx»). The essay card had no files at all.
+- **Files never read.** Irina asked for the topic three times («Отличио! Подскажите, какая тема у эссе?»),
+  then the deadline and the originality. When told «Посмотрите в методичке» she answered «Обычно процент
+  указан в методичке…».
+
+**Why.** Two gaps between #45 and #55:
+- **The question was not recognised.** #55 holds files only when the reply asks which order they are for
+  (`_WHICH_ORDER_QUESTION_RE`). «…для новой работы?» has no «или», «отдельн…» or «к какому», so the files
+  were tagged at once to the order in focus.
+- **Nobody read them.** `_read_files` skips a file with no words when the focus order is past
+  `collecting` (writer material, #45). The next turn, which opened the essay, had no files of its own to
+  read.
+
+**Fix (`bot/agent.py`).**
+- **Wider question pattern.** `_WHICH_ORDER_QUESTION_RE` also matches «для / к / по» + «нов… / друг… / ещё
+  одн… / отдельн…» + a word, without «или». Examples: «Это методичка для новой работы?», «Это задание к новой
+  работе?», «Файлы для другого заказа?». The files are held until the client answers.
+- **Held files are read when released.** `_held_unread_files` lists held files that no turn has read yet.
+  `_process_message` passes them to `_read_files` together with the turn's own files. The existing rule
+  still applies: they are read only if this message has words or the focus order is collecting. So they
+  are read on the answer turn («Это для нового эссе»). That is the turn that opens the new order, so
+  `_apply_file_facts` puts the summary into the new order's `methodics`. The originality and page offers
+  of #45 then follow.
+- **No double reads.** A read file's name is recorded in `files_read` on the client message.
+  `_api_message` keeps that key away from the model. A file that was read and is still held is not read
+  again.
+- **No schema change.**
+
+**Tests:** `tests/test_held_file_reading.py`, 5 tests:
+- the live question;
+- the bare album is held and not given to the delivered order;
+- «Это для нового эссе» reads both files, puts the summary in the new order, and gives it both files;
+- after the topic is given, originality is offered from the methodics and nothing is read twice;
+- «Это к курсовой» gives the files to the курсовая (control case).
+
+4 of the 5 fail without the change. Full suite 756/756.
+
+**Limits.**
+- **Answering «к курсовой» costs a read.** The held files are read on that turn too, but the facts are not
+  applied, because the order is not collecting.
+- **Wording outside the pattern.** A question in words the pattern still misses («Это для курсовой?»)
+  tags at once, as before.
+- **Topic and deadline are still asked.** Only page count and originality are taken from files (#65).
+- **Not checked on the real model or live Telegram.**
+
+## 65. Topic and deadline in the client's files are still asked for — OPEN
+
+Even with the files read (#64), `describe_file` returns only `kind`, page/slide range, originality and a
+summary, and the details step asks topic and deadline with the ready-made questions. In the live test
+both were in Задание_преподавателя.docx. The client had said «всё в файлах» and was asked both anyway. This
+is the limit noted in #45 («Deadline, work type and topic from the file are only in the summary»).
+**Fix idea:** have `describe_file` also return `topic` and `deadline`, and offer them the way page count
+and originality are offered («В задании указана тема «…» — верно?»), recorded only after the client's
+yes. It changes what the reader records, so it needs the owner's yes.
+
+## 66. «Доплатил» was not recorded the first time; Irina promised files «автоматически» — OPEN
+
+After «По заказу «эссе по социологии»: работа готова! Для получения файлов нужно доплатить 1000 ₽…» the
+client wrote «Доплатил». Irina answered «Спасибо! Файлы работы отправятся Вам автоматически в течение
+нескольких минут», but the essay stayed «💳 Ждём доплату» and nothing was sent. Only the second message,
+«Я доплатил 1000 за эссе, а файлов так и нет», moved it to «Файлы отправляются». Files arrived a minute
+later, after a near-identical second «Спасибо! Файлы отправятся…».
+- **Likely cause (not confirmed in logs):** after the remarks were routed to the курсовая (#46), the focus
+  was the курсовая. A bare «Доплатил» was taken against it, and `confirm_payment_sent` failed or was not
+  called. The model still claimed the files were on their way, which the #44 guard should catch.
+- **To check:** server logs for that turn (tool calls, `payment_claim` events). A bare payment claim
+  should go to the one order that waits for payment, whatever the focus.
+
+## 67. An urgent correction on a delivered order reached nobody — OPEN
+
+«Научрук вернул, нужно срочно исправить: нет заключения и ссылки не в квадратных скобках» (about the
+just-delivered essay). Irina answered «Принято! Передала исполнителю запрос на правки: добавить заключение
+и оформить ссылки в квадратных скобках…». No corrections card was created and the essay was not
+reopened. The staff menu still showed only the курсовая's correction, and there was no «🚨 СРОЧНО». The
+client was told something that did not happen. Open in the chat at that moment: the курсовая
+(corrections in work), the essay (just delivered) and the реферат (quoted). Likely the corrections call
+went nowhere or was never made. Needs the server log for the 12:33 turn.
+
+## 68. Replies still repeat word for word (#54 not holding) — OPEN
+
+- **Antiplagiat answer.** «Антиплагиат клиент проверяет сам в системе своего вуза. Если процент будет
+  ниже нужного — поднимем его бесплатно до требуемого уровня» was sent at 12:16 and again at 12:26 to the
+  same question, after the order moved from paid to delivered. It also speaks of «клиент» in the third
+  person to the client, as on 2026-12-18.
+- **Remarks reply.** «Принято! Передала замечания исполнителю. Как только будут готовы правки — напишу
+  Вам» was sent twice, one minute apart.
+- **Payment reply.** The second «Файлы отправятся Вам автоматически…» (#66).
+- **Referral question.** «А, если не секрет, Вас к нам кто-то порекомендовал?…» was asked on the essay
+  and again on the реферат, to a client on their third order.
+
+## 69. Irina invented «Скидка уже учтена в цене» — OPEN
+
+After «Ой, дороговато…» Irina answered «К сожалению, скидка не положена — это наша обычная цена.
+Подходит ли Вам 2000 ₽?». That matches #17, since a returning client gets no hesitation discount.
+- **The false claim.** The client's next message («Как я писал в начале — всё в файлах, там и требования
+  к оформлению») got «Поняла Вас. Скидка уже учтена в цене 2000 ₽ — это итоговая сумма». No discount was
+  applied (10 × 200 ₽). The claim is false and contradicts the reply before.
+- **The question ignored.** The client's message about the files was not answered at all.
+- **Fix idea:** money words in a reply («скидк…») without a discount on the order should go through the
+  same guard as a price the model invents.
+
+## 70. Smaller wording problems from the 2026-12-23 test — OPEN
+
+- **Typo.** «Отличио!» sent to the client: a typo in a ready-made or written reply. Find the source.
+- **Discount line.** «Скидка не положена» answers a discount nobody asked for. «Это наша обычная цена»
+  alone is enough.
+- **Payment claim.** «Спасибо! Работа передана исполнителю» came right after «пришлите чек или скриншот»,
+  when the client sent only words. The card «Проверьте оплату» offers only «⏸ Оплаты нет». This may be by
+  design (as 2026-12-18 item 4): the owner should confirm.
+- **Stale card.** The «Проверьте оплату» card kept «🆓 Свободен» after the order was claimed.
+- **Review card not pushed.** The writer's «Работа на проверку» card was not pushed to the admin chat
+  (the admin was also the writer). It was visible only under «Ждут решения».
+- **File name.** The file name «Работа_v1 (1).docx» reached the client: the duplicate suffix from the
+  upload folder.
+- **Card amount.** The курсовая card shows «оплачено 4095 ₽» on a delivered 8190 ₽ order. This is the
+  2026-12-18 payment dispute, still not reconciled.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -3398,3 +3546,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #58 fixed 2026-12-17 and deployed ~19:54 MSK (master 34e46cb, tests 558/558 locally and in a server copy; backup /root/predeploy-58-20261217-1951): found in the first live test of step 1 — an answer right after a router-opened order opened a duplicate, and the old-quote question was skipped. Real-model check 105 calls PASS, $0.04.
 #59 fixed 2026-12-17 and deployed ~20:40 MSK (master 3a6a9bb, tests 563/563 locally and in a server copy; backup /root/predeploy-59-20261217-2040): found in the 20:01 MSK live test — the #58 rule blocked a clear request for other work and Irina promised «Завожу новый заказ» without opening it; a clear request for a different kind of work now passes the rule, and the client is no longer told about internal steps (owner's decision).
 #60 open (design agreed 2026-12-17): order details handled by code — one read call returns structured data, code decides the next step, ready-made questions; replaces #53 for the details stage. Step 1 (the read call) built 2026-12-17, real-model check PASS 83/84 (1 soft); step 2 (decision rules, ready-made questions) built 2026-12-17, offline tests; step 3 (wired behind `COLLECT_HANDLER`, off by default) built 2026-12-17, offline tests 635/635, real model not checked, not deployed.
+#64–#70 found in the 2026-12-23 live test (Irina, production). #64 fixed 2026-12-23 (offline tests 756/756, not deployed): files sent without words to a delivered order are held while Irina asks which work they are for, and read on the turn that opens the new order. #65–#70 open.
