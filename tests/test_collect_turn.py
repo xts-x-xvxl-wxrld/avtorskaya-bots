@@ -458,5 +458,53 @@ class ClientCancelsQuote(CollectHarness):
                          agent._api_message({"role": "assistant", "content": "x", "cancel_confirm": ["R"]}))
 
 
+
+class CancelKeepsFocus(CollectHarness):
+    """issues.md #76, живая проверка 2026-12-23: «Реферат пока не нужен» при эссе с ценой в фокусе
+    переводило фокус на реферат, и модель отвечала «Поняла! Тогда по какому заказу вопрос?»."""
+
+    QUOTED = QuoteQuestionOnce.QUOTED
+    ESSAY = dict(QuoteQuestionOnce.QUOTED, work_type="Эссе", topic="Влияние удалённой работы на семью",
+                 page_count=7)
+    ASK = ClientCancelsQuote.ASK
+
+    def setup_chat(self, focus="Z", history=None):
+        # Переписка хранится на чат: последним сохраняем заказ в фокусе, иначе она затрётся
+        orders = {"R": (self.QUOTED, 4500), "Z": (self.ESSAY, 1400)}
+        for oid in sorted(orders, key=lambda o: o == focus):
+            collected, price = orders[oid]
+            self.order(oid, collected, "quoted", focus=focus if oid == focus else None, price=price,
+                       history=history if oid == focus else None)
+
+    async def test_cancel_only_is_asked_by_code_and_focus_stays(self):
+        self.setup_chat()
+        event, session = await self.run_turn("Реферат пока не нужен", read(reader.CANCEL, {}, "R", cancel=["R"]),
+                                             text_resp("Поняла! Тогда по какому заказу вопрос?"))
+        self.assertEqual(self.kinds(), ["read"], "переспрашивает код, модель не зовём")
+        self.assertEqual(event.sent, [f"Поняла. {self.ASK}"])
+        self.assertEqual(session["order_id"], "Z", "фокус не уходит на отменяемый заказ")
+        self.assertEqual(session["messages"][-1]["cancel_confirm"], ["R"])
+        self.assertEqual(db.get_order("R")["status"], "quoted")
+
+    async def test_cancel_with_a_question_goes_to_the_model_without_moving_focus(self):
+        self.setup_chat()
+        event, session = await self.run_turn("Реферат не нужен. А эссе когда будет готово?",
+                                             read(reader.CANCEL, {}, "R", cancel=["R"]),
+                                             text_resp("Эссе будет готово к 12 января"))
+        self.assertIn("chat", self.kinds())
+        self.assertEqual(session["order_id"], "Z")
+        self.assertTrue(self.reply(event).endswith(self.ASK))
+
+    async def test_cancelling_the_focused_quote_moves_focus_to_the_other(self):
+        history = [{"role": "user", "content": "Реферат пока не нужен", "order": "R"},
+                   {"role": "assistant", "content": f"Поняла. {self.ASK}", "order": "R", "cancel_confirm": ["R"]}]
+        self.setup_chat(focus="R", history=history)
+        event, session = await self.run_turn("Да", read(reader.OTHER))
+        self.assertEqual(db.get_order("R")["status"], "cancelled")
+        self.assertEqual(session["order_id"], "Z", "следующее «цена подходит» уйдёт к эссе, не к реферату")
+        cancelled = [e for e in self.events() if e["event"] == "client_cancelled"]
+        self.assertTrue(cancelled and cancelled[0].get("turn"), "в журнале событие с номером хода")
+
+
 if __name__ == "__main__":
     unittest.main()

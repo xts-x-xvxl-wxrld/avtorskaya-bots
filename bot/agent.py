@@ -3251,7 +3251,7 @@ def _pending_cancel_confirm(messages: list[dict]) -> list[str]:
 
 
 def _cancel_quotes(persona_key: str, persona_name: str, chat_id: int, username: str | None,
-                   session: dict, order_ids: list[str]) -> list[str]:
+                   session: dict, order_ids: list[str], turn_id: str | None = None) -> list[str]:
     """Закрывает заказы с названной ценой, отмену которых клиент подтвердил (#75): статус cancelled,
     кредит рекомендателя, списанный на заказ, возвращается, строка в таблице обновляется. Блокирующие
     вызовы (Sheets) — запускать через asyncio.to_thread."""
@@ -3268,9 +3268,18 @@ def _cancel_quotes(persona_key: str, persona_name: str, chat_id: int, username: 
             db.save_order_state(oid, **changes)
         sync_order_to_sheet(persona_name, chat_id, username, order)
         logger.info("client_cancelled persona=%s chat=%s order=%s", persona_key, chat_id, oid)
-        usage.record_event("client_cancelled", {"persona": persona_key, "chat_id": chat_id}, order=oid)
+        usage.record_event("client_cancelled", {"persona": persona_key, "chat_id": chat_id, "turn": turn_id,
+                                                "status": "cancelled"}, order=oid)
         done.append(oid)
     return done
+
+
+def _focus_after_cancel(orders: list[dict], cancelled: list[str]) -> str | None:
+    """Заказ в фокусе отменён (#76) — фокус на самый новый заказ, который ещё в работе или ждёт ответа
+    клиента; завершённые и закрытые не берём. None — такого нет, фокус остаётся."""
+    rest = [o["order_id"] for o in orders if o.get("order_id") and o["order_id"] not in cancelled
+            and o.get("status") not in _CLOSED_STATUSES and o.get("status") != "completed"]
+    return max(rest) if rest else None
 
 
 def _unasked_quotes(messages: list[dict], order_ids: list[str]) -> list[str]:
@@ -3543,31 +3552,44 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
     cancel_lead = ""
     if confirmed:
         confirmed = await asyncio.to_thread(_cancel_quotes, persona_key, persona_name, chat_id, username,
-                                            session, confirmed)
+                                            session, confirmed, turn_id)
+        if confirmed and session.get("order_id") in confirmed:
+            # Не оставляем фокус на отменённом заказе: следующее «да, цена подходит» ушло бы к нему (#76)
+            next_focus = _focus_after_cancel(orders, confirmed)
+            if next_focus:
+                _switch_to_order(persona_key, chat_id, session, next_focus)
         if confirmed:
             cancel_lead = f"Хорошо, расчёт по {_quoted_names(confirmed, labels_before)} отменила"
             user_msg.setdefault("quote_asked", []).extend(i for i in confirmed if i not in user_msg["quote_asked"])
     cancel_question = f"Отменяем расчёт по {_quoted_names(cancel_ask, labels_before)}?" if cancel_ask else ""
     cancel_kw = {"lead": cancel_lead, "cancel_question": cancel_question, "cancel_ids": cancel_ask}
 
+    async def code_reply(text: str, **marks) -> CollectOutcome:
+        mark_bot_send(persona_key, chat_id)
+        sent = await event.respond(text)
+        reply_msg = {"role": "assistant", "content": text, **marks}
+        if isinstance(getattr(sent, "id", None), int):
+            reply_msg["tg_id"] = sent.id
+        messages.append(reply_msg)
+        _finish_turn_attribution(persona_key, chat_id, session, user_msg, reply_msg)
+        _persist(persona_key, chat_id, session)
+        _tag_uploads(persona_key, chat_id, session.get("order_id"), attachment_paths, text)
+        return CollectOutcome(done=True, read_ok=True)
+
     valid = {o["order_id"] for o in orders if o.get("order_id")}
     if plan.step == collect.HAND_OVER:
-        if plan.order_id in valid and plan.order_id != session.get("order_id"):
+        # Заказ, от которого клиент отказывается, в фокус не берём: модель отвечала бы про него
+        # («Поняла! Тогда по какому заказу вопрос?» — живая проверка 2026-12-23) (#76)
+        closing = set(plan.cancel_ids) | set(confirmed)
+        if plan.order_id in valid and plan.order_id != session.get("order_id") and plan.order_id not in closing:
             _switch_to_order(persona_key, chat_id, session, plan.order_id)
+        if cancel_question and not cancel_lead and read.kind == reader.CANCEL and "?" not in user_text:
+            # Клиент только отказывается от заказа — переспрашивает код, без модели (#76)
+            return await code_reply(f"Поняла. {cancel_question}", cancel_confirm=cancel_ask)
         if cancel_lead and not cancel_question and len(re.findall(r"\w+", user_text)) <= 3:
             # Голое «да» на наш вопрос об отмене — отвечает код: модель приняла бы его за согласие с
             # ценой другого заказа.
-            text = f"{cancel_lead}. Если понадобится помощь — пишите"
-            mark_bot_send(persona_key, chat_id)
-            sent = await event.respond(text)
-            reply_msg = {"role": "assistant", "content": text}
-            if isinstance(getattr(sent, "id", None), int):
-                reply_msg["tg_id"] = sent.id
-            messages.append(reply_msg)
-            _finish_turn_attribution(persona_key, chat_id, session, user_msg, reply_msg)
-            _persist(persona_key, chat_id, session)
-            _tag_uploads(persona_key, chat_id, session.get("order_id"), attachment_paths, text)
-            return CollectOutcome(done=True, read_ok=True)
+            return await code_reply(f"{cancel_lead}. Если понадобится помощь — пишите")
         return CollectOutcome(read_ok=True, **cancel_kw)
 
     opened = False
