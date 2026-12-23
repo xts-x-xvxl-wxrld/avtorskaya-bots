@@ -214,5 +214,64 @@ class BalancePayment(GuardHarness):
         self.assertEqual(self.events(), [])
 
 
+
+# Дословно из повторной живой проверки 2026-12-23 (21:16): согласие на цену, реквизитов нет (issues.md #71).
+REQUISITES_PROMISE = "Отлично! Сейчас пришлю реквизиты для предоплаты"
+
+
+class RequisitesPromise(GuardHarness):
+    async def run_turn(self, client_text, *responses):
+        with mock.patch.dict(os.environ, ENV):
+            return await super().run_turn(client_text, *responses)
+
+    def test_promises(self):
+        for text in [REQUISITES_PROMISE, "Хорошо, реквизиты сейчас пришлю", "Скину реквизиты через минуту.",
+                     "Принято! Отправлю Вам реквизиты"]:
+            with self.subTest(text):
+                self.assertTrue(agent._promises_requisites(text))
+
+    def test_not_promises(self):
+        for text in [None, "", "Цена эссе — 1400 ₽. Подходит? Если да — пришлю реквизиты.",
+                     "Как только подтвердите, пришлю реквизиты", "Прислать реквизиты для предоплаты?",
+                     "Реквизиты для оплаты — в сообщении выше"]:
+            with self.subTest(text):
+                self.assertFalse(agent._promises_requisites(text))
+
+    async def test_live_promise_is_retried_and_requisites_go_out_via_the_tool(self):
+        self.seed("quoted", price=BASE, prepaid_amount=None, order_id="irina-4242-1")
+        event, session = await self.run_turn(
+            "Да, подходит", text_resp(REQUISITES_PROMISE), tool_resp("request_prepayment"),
+            text_resp(GOOD_REQUISITES))
+        self.assertIn("request_prepayment", self.calls[1]["last_user"])
+        self.assertEqual(event.sent, [GOOD_REQUISITES], "пустое обещание клиенту не ушло")
+        self.assertEqual(session["status"], "awaiting_prepayment")
+        self.assertEqual([e["event"] for e in self.events()], ["requisites_promise_nudge"])
+        self.assertFalse(session["paused"])
+
+    async def test_promise_twice_is_replaced_and_escalated(self):
+        self.seed("quoted", price=BASE, prepaid_amount=None, order_id="irina-4242-1")
+        event, session = await self.run_turn(
+            "Да, подходит", text_resp(REQUISITES_PROMISE), text_resp(REQUISITES_PROMISE))
+        self.assertEqual(len(self.calls), 2, "один повтор, не больше")
+        self.assertEqual(event.sent, [SAFE])
+        self.assertTrue(session["paused"])
+        self.assertIn("реквизиты", session["escalation_reason"])
+        self.assertEqual(session["status"], "quoted")
+        self.assertEqual([e["event"] for e in self.events()],
+                         ["requisites_promise_nudge", "requisites_promise_fallback"])
+
+    async def test_conditional_offer_with_the_price_is_fine(self):
+        self.seed("quoted", price=BASE, prepaid_amount=None, order_id="irina-4242-1")
+        reply = "Подскажите, подходит ли цена? Если да — пришлю реквизиты для предоплаты."
+        event, session = await self.run_turn("А можно подумать?", text_resp(reply))
+        self.assertEqual(event.sent, [reply])
+        self.assertEqual(self.events(), [])
+
+    async def test_promise_after_the_tool_ran_is_fine(self):
+        self.seed("awaiting_prepayment", price=BASE, prepaid_amount=PREPAY, order_id="irina-4242-1")
+        event, session = await self.run_turn("Куда переводить?", text_resp("Сейчас пришлю реквизиты ещё раз"))
+        self.assertEqual(self.events(), [], "заказ уже ждёт оплату — проверка не для этой стадии")
+
+
 if __name__ == "__main__":
     unittest.main()

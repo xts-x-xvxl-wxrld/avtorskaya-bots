@@ -140,6 +140,26 @@ _BALANCE_DONE_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Клиент согласился с ценой, а ответ обещает реквизиты («Отлично! Сейчас пришлю реквизиты для
+# предоплаты»), хотя request_prepayment не вызван: реквизитов нет, заказ остаётся «Названа цена»,
+# клиент ждёт (повторная живая проверка 2026-12-23, issues.md #71). Условное «Если подходит — пришлю
+# реквизиты» и вопрос — не обещание (см. _promises_requisites).
+_REQUISITES_PROMISE_RE = re.compile(
+    r"\b(?:пришлю|отправлю|скину|вышлю|пришлём|пришлем|отправим|скинем|вышлем)\s+(?:\S+\s+){0,2}?реквизит"
+    r"|\bреквизит\w*\s+(?:\S+\s+){0,2}?(?:сейчас|скоро|пришлю|отправлю|скину|вышлю|будут)",
+    re.IGNORECASE,
+)
+
+
+def _promises_requisites(text: str | None) -> bool:
+    """В ответе есть утверждение, что реквизиты сейчас придут, — не условие и не вопрос."""
+    for sentence in re.findall(r"[^.!?\n]+[.!?]*", text or ""):
+        if (_REQUISITES_PROMISE_RE.search(sentence) and "?" not in sentence
+                and not re.search(r"\b(?:если|когда|как\s+только)\b", sentence, re.IGNORECASE)):
+            return True
+    return False
+
+
 # 4) Клиент не знает, какая нужна оригинальность, а модель сообщает, что выбрала её сама: «Хорошо,
 #    поставлю стандартный уровень оригинальности» (issues.md #32). Экстрактор такое значение не
 #    запишет (#21), но клиенту уже пообещано решение за него. Ловим только утверждение от первого
@@ -3597,11 +3617,16 @@ HELD_FILE_TAG = "?held"
 # дёшево — файл привяжется на следующем ходу, а не на этом.
 _WHICH_ORDER_QUESTION_RE = re.compile(
     r"отдельн\w*\s+(?:работ|заказ)"
-    r"|(?:к|для|по|о)\s+(?:какому|какого|какой|какую|каким|которому|которой)\s+(?:заказ|работ)"
+    # «по какому-то новому заказу» (повторная живая проверка 2026-12-23, #64): «-то» и слово между ними
+    r"|(?:к|для|по|о)\s+(?:какому|какого|какой|какую|каким|которому|которой)(?:-то|-либо|-нибудь)?"
+    r"\s+(?:\S+\s+){0,2}?(?:заказ|работ)"
     r"|(?:текущ|этого|этой|этому|прошл|предыдущ)\w*\s+[^?]{0,40}?\bили\b"
     r"|\bили\s+(?:для\s+|к\s+|по\s+)?(?:нов|друг|ещё\s+одн)\w*\s+(?:работ|заказ|задани)"
     # без «или»: «Это методичка для новой работы?» (живая проверка 2026-12-23, #64)
-    r"|\b(?:для|к|по)\s+(?:нов|друг|ещё\s+одн|отдельн)\w*\s+\w+",
+    r"|\b(?:для|к|по)\s+(?:нов|друг|ещё\s+одн|отдельн)\w*\s+\w+"
+    # «…или Вы хотели что-то уточнить по уже сданным работам?» — вопрос о новом или прежнем заказе
+    r"|\b(?:нов|сданн|прошл|предыдущ)\w*\s+(?:\S+\s+)?(?:заказ|работ)\w*\s+(?:\S+\s+)?или\b"
+    r"|\bили\s+(?:\S+\s+){0,5}?(?:по|к|для|о)\s+(?:уже\s+)?(?:сданн|прошл|предыдущ|текущ)\w*\s+(?:заказ|работ)",
     re.IGNORECASE,
 )
 
@@ -3822,6 +3847,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     payment_nudge_sent = False
     price_guard_sent = False
     requisites_guard_sent = False       # issues.md #43
+    requisites_promise_sent = False     # issues.md #71
     payment_claim_guard_sent = False    # issues.md #44
     volume_nudge_sent = False
     assumed_volume = None   # (страниц, цена) из последнего calculate_price этого хода, если объём подставлен
@@ -3860,7 +3886,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
             "status": session["status"], "tool_choice": tool_choice,
             "nudge": nudge_sent or payment_nudge_sent or price_guard_sent or volume_nudge_sent or originality_nudge_sent
                      or draft_nudge_sent or correction_nudge_sent or stale_nudge_sent
-                     or requisites_guard_sent or payment_claim_guard_sent,
+                     or requisites_guard_sent or payment_claim_guard_sent or requisites_promise_sent,
             "history_msgs": len(working_messages) - 1,
         }
         try:
@@ -4212,6 +4238,51 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
                 "Автоэскалация: модель дважды подряд написала клиенту реквизиты для оплаты, хотя ни один его "
                 "заказ не ждёт оплаты (request_prepayment не сработал) — клиенту отправлено: "
                 f"«{_SAFE_HANDOFF_REPLY}». Ответ модели: «{text[:300]}». Сообщение клиента: «{user_text[:500]}»",
+            )
+            text = _SAFE_HANDOFF_REPLY
+
+        # Заказ всё ещё ждёт согласия на цену, а ответ обещает реквизиты, хотя request_prepayment не
+        # сработал (issues.md #71): клиенту ничего не придёт, а заказ так и останется «Названа цена».
+        # Один повтор с подсказкой; если опять — безопасная фраза и разбор администратором (согласие
+        # на цену и сумму решает код, не модель, — реквизиты кодом без инструмента не шлём).
+        if (
+            not session["paused"]
+            and session["status"] in _QUOTE_STATUSES
+            and "request_prepayment" not in tools_succeeded
+            and _promises_requisites(text)
+            and not _reply_has_requisites(text, persona_key)
+        ):
+            if not requisites_promise_sent:
+                requisites_promise_sent = True
+                usage.record_event("requisites_promise_nudge", usage_meta, snippet=text[:200])
+                logger.warning(
+                    "requisites_promise_nudge persona=%s chat=%s status=%s — обещаны реквизиты без "
+                    "request_prepayment: %r", persona_key, chat_id, session["status"], text[:200],
+                )
+                working_messages.append({"role": "assistant", "content": text})
+                working_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Ты пишешь, что пришлёшь реквизиты, но request_prepayment не вызван — клиенту "
+                            "ничего не придёт, и оплату потом некуда будет записать. Если клиент согласился "
+                            "с ценой — вызови request_prepayment прямо сейчас и пришли реквизиты и сумму из "
+                            "его ответа. Если не согласился — перепиши ответ без обещания реквизитов."
+                        ),
+                    }
+                )
+                continue
+            usage.record_event("requisites_promise_fallback", usage_meta, snippet=text[:200])
+            logger.warning(
+                "requisites_promise_fallback persona=%s chat=%s — реквизиты обещаны и после повтора, "
+                "request_prepayment не вызван, ответ заменён: %r", persona_key, chat_id, text[:200],
+            )
+            await asyncio.to_thread(
+                _tool_escalate_to_admin, persona_name, chat_id, username, session,
+                "Автоэскалация: модель дважды подряд пообещала клиенту прислать реквизиты, но предоплату "
+                "не запросила (request_prepayment не вызван, заказ ждёт согласия на цену) — клиенту "
+                f"отправлено: «{_SAFE_HANDOFF_REPLY}». Ответ модели: «{text[:300]}». "
+                f"Сообщение клиента: «{user_text[:500]}»",
             )
             text = _SAFE_HANDOFF_REPLY
 
