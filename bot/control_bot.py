@@ -8,6 +8,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from telethon import Button, TelegramClient, events
+from telethon.errors import InputUserDeactivatedError, PeerIdInvalidError, UserIsBlockedError
 
 # .env — до импорта модулей бота: переключатели agent (COLLECT_HANDLER и др.) читаются при импорте (issues.md #61)
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
@@ -499,6 +500,39 @@ async def _display_name(client: TelegramClient, telegram_id: int) -> str:
     return name or f"id {telegram_id}"
 
 
+# Боту Telegram не даёт писать первым: подписчик, который ни разу не нажал Start (например, его
+# добавили через «👥 Команда»), заблокировал бота или удалил аккаунт, ломал каждую рассылку с полным
+# трейсбеком в логе (issues.md #57). Такой человек попадает сюда: рассылки его пропускают, админам
+# один раз уходит просьба попросить его нажать Start. Любое его сообщение боту (/start тоже)
+# убирает его отсюда. Память процесса, не БД: после рестарта бот один раз попробует снова.
+_UNREACHABLE_ERRORS = (PeerIdInvalidError, UserIsBlockedError, InputUserDeactivatedError)
+_unreachable: set[int] = set()
+
+
+async def _mark_unreachable(client: TelegramClient, telegram_id: int, exc: Exception) -> None:
+    if telegram_id in _unreachable:
+        return
+    _unreachable.add(telegram_id)
+    logger.warning("subscriber_unreachable id=%s error=%s — skipped until they write to the bot",
+                   telegram_id, type(exc).__name__)
+    name = await _display_name(client, telegram_id)
+    text = (f"⚠️ {name} не получает карточки заказов: бот не может написать ему первым "
+            "(он не нажимал Start в этом боте или заблокировал его). Попросите открыть бота и "
+            "нажать Start — после этого карточки снова начнут приходить.")
+    for admin_id in _admin_ids():
+        if admin_id == telegram_id:
+            continue
+        try:
+            await client.send_message(admin_id, text)
+        except Exception as notice_exc:
+            logger.warning("Failed to tell admin=%s about unreachable id=%s: %s",
+                           admin_id, telegram_id, type(notice_exc).__name__)
+
+
+def _reachable_subscribers() -> list[int]:
+    return [telegram_id for telegram_id in db.list_subscribers() if telegram_id not in _unreachable]
+
+
 async def _apply_claim(client: TelegramClient, order_id: str, sender_id: int) -> bool:
     """Общая логика для /claim и кнопки «Взять заказ»: атомарный захват, короткое
     "занято" — остальным подписчикам (чтобы не пытались забрать тот же заказ), и
@@ -509,11 +543,13 @@ async def _apply_claim(client: TelegramClient, order_id: str, sender_id: int) ->
     if not won:
         return False
     claimant_name = await _display_name(client, sender_id)
-    for telegram_id in db.list_subscribers():
+    for telegram_id in _reachable_subscribers():
         if telegram_id == sender_id:
             continue
         try:
             await client.send_message(telegram_id, f"Заказ {order_id} забрал(а) {claimant_name}.")
+        except _UNREACHABLE_ERRORS as exc:
+            await _mark_unreachable(client, telegram_id, exc)
         except Exception:
             logger.exception("Failed to notify subscriber=%s about claim", telegram_id)
 
@@ -1570,6 +1606,8 @@ async def _send_card(client: TelegramClient, to: int, text: str, buttons, files=
     if files:
         try:
             await client.send_file(to, list(files), caption=files_caption)
+        except _UNREACHABLE_ERRORS:
+            raise   # карточка тоже не дойдёт — пусть вызывающий отметит человека (issues.md #57)
         except Exception:
             logger.exception("Failed to send card files to=%s", to)
             text += "\n\n⚠️ Файлы к этой карточке отправить не удалось."
@@ -1582,7 +1620,7 @@ async def _broadcast_new_orders(client: TelegramClient) -> None:
     for session in db.list_unbroadcast_orders():
         files = _uploaded_files(session["persona"], session["chat_id"], session.get("order_started_at"), session.get("order_id"))
         buttons = [Button.inline("✅ Взять заказ", f"claim:{session['order_id']}")]
-        for telegram_id in db.list_subscribers():
+        for telegram_id in _reachable_subscribers():
             role = _role_for(telegram_id)
             if role is None:
                 continue
@@ -1590,6 +1628,8 @@ async def _broadcast_new_orders(client: TelegramClient) -> None:
             try:
                 await _send_card(client, telegram_id, text, buttons, files,
                                  f"Файлы клиента к заказу {session['order_id']}")
+            except _UNREACHABLE_ERRORS as exc:
+                await _mark_unreachable(client, telegram_id, exc)
             except Exception:
                 logger.exception("Failed to broadcast order_id=%s to subscriber=%s", session["order_id"], telegram_id)
 
@@ -3210,6 +3250,10 @@ def run_control_bot() -> None:
         command still routes normally once the pending state is cleared here."""
         sender_id = event.sender_id
         text = (event.raw_text or "").strip()
+        if sender_id in _unreachable:
+            # Написал боту — теперь бот может писать ему (issues.md #57).
+            _unreachable.discard(sender_id)
+            logger.info("subscriber_reachable_again id=%s", sender_id)
 
         pending = db.get_pending_admin_input(sender_id)
         if pending is None:

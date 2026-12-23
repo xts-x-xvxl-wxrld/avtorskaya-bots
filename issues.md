@@ -2667,7 +2667,7 @@ accounts.
 **Why it matters:** an admin stepping into a real client's chat (the intended way to take over)
 gets talked over by the bot, and admins get no card.
 
-## 57. The control bot fails on every card to a subscriber who never started it — OPEN
+## 57. The control bot fails on every card to a subscriber who never started it — FIXED 2026-12-22 (offline tests, not deployed)
 
 `bots@control` log, 2026-12-15 20:54:41 and 20:54:56 MSK: `Failed to broadcast order_id=… to
 subscriber=…` and `Failed to notify subscriber=… about claim`, both `PeerIdInvalidError` («bots
@@ -2677,6 +2677,25 @@ full traceback in the log each time. Others still get theirs (the loop continues
 `PeerIdInvalidError` / `UserIsBlockedError`, mark the subscriber as unreachable (log once, tell an
 admin «попросите … нажать Start»), and skip them until they write to the bot. Adding a column is a
 schema change (owner's yes); unsubscribing (`subscribed = 0`) needs none.
+
+**Done (`bot/control_bot.py`).** The new-order broadcast and the «заказ забрал(а)» notice catch
+`PeerIdInvalidError` / `UserIsBlockedError` / `InputUserDeactivatedError` separately. The person goes
+into `_unreachable`, a set in process memory, with one warning line in the log and no traceback.
+Every admin gets one message: «⚠️ <имя> не получает карточки заказов … Попросите открыть бота и
+нажать Start». Both loops skip people in that set (`_reachable_subscribers`). Any message from that
+person to the bot (`/start` too, via `_catch_pending_admin_input`) removes them from the set.
+`_send_card` re-raises these errors from the files step instead of logging them, because the card
+would fail the same way. Other errors are logged as before.
+
+Choices:
+- **Memory, not the DB.** No schema change. After a restart the bot tries once more, and the admins
+  get the notice again once.
+- **No unsubscribing.** `subscribed = 0` would keep the person off after they press Start (a repeated
+  `/start` does not turn notices back on, by design).
+- **No resending.** Cards that went out while the person was unreachable are not resent. They can
+  see open orders in «🗂 Заказы».
+
+Tests: `tests/test_unreachable_subscriber.py` (5). Not checked against live Telegram.
 
 ## 58. Router step 1, live: an answer right after the new order opened a second one; the quote question was skipped — FIXED 2026-12-17; DEPLOYED 2026-12-17 ~19:54 MSK
 
