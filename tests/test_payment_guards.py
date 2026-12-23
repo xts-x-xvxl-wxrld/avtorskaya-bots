@@ -146,5 +146,73 @@ class PaymentClaimGuardFlow(GuardHarness):
         self.assertEqual(self.events(), [])
 
 
+class BalancePayment(GuardHarness):
+    """Живая проверка 2026-12-23 (issues.md #66): эссе ждёт доплату, клиент пишет «Доплатил», модель
+    отвечает «Файлы отправятся автоматически» без confirm_payment_sent. «Доплатил» не узнавался как
+    сообщение об оплате, а страховка #44 не смотрела на доплату."""
+    FILES_COMING = "Спасибо! Файлы работы отправятся Вам автоматически в течение нескольких минут"
+
+    def seed_final(self):
+        self.seed("awaiting_final_payment", price=BASE, prepaid_amount=PREPAY, order_id="irina-4242-1")
+
+    def test_balance_words_count_as_paid(self):
+        for text in ["Доплатил", "доплатила только что", "Предоплатил вчера", "Я доплатил 1000 за эссе"]:
+            with self.subTest(text):
+                self.assertRegex(text, agent._PAYMENT_SENT_RE)
+        for text in ["Ещё не доплатил", "Сколько доплатить?"]:
+            with self.subTest(text):
+                self.assertNotRegex(text, agent._PAYMENT_SENT_RE)
+
+    def test_files_promise_is_a_claim(self):
+        for text in [self.FILES_COMING, "Файлы скоро придут", "Сейчас отправлю Вам файлы"]:
+            with self.subTest(text):
+                self.assertRegex(text, agent._FILES_COMING_CLAIM_RE)
+        for text in ["Пришлите, пожалуйста, чек", "После доплаты файлы отправятся автоматически"]:
+            with self.subTest(text):
+                self.assertNotRegex(text, agent._FILES_COMING_CLAIM_RE)
+
+    async def test_bare_doplatil_gets_the_payment_nudge_and_is_recorded(self):
+        self.seed_final()
+        event, session = await self.run_turn(
+            "Доплатил", text_resp(self.FILES_COMING), tool_resp("confirm_payment_sent"),
+            text_resp(self.FILES_COMING))
+        self.assertIn("confirm_payment_sent", self.calls[1]["last_user"])
+        self.assertEqual(session["status"], "awaiting_final_release", "доплата записана — файлы уйдут")
+        self.assertEqual(event.sent, [self.FILES_COMING])
+
+    async def test_files_promise_without_a_recorded_balance_is_replaced_and_escalated(self):
+        self.seed_final()
+        event, session = await self.run_turn("Доплатил", text_resp(self.FILES_COMING), text_resp(self.FILES_COMING))
+        self.assertEqual(event.sent, [SAFE], "обещание файлов без записанной доплаты клиенту не ушло")
+        self.assertTrue(session["paused"])
+        self.assertIn("Проверьте поступление", session["escalation_reason"])
+        self.assertEqual(session["status"], "awaiting_final_payment")
+        self.assertIn("payment_claim_guard_fallback", [e["event"] for e in self.events()])
+
+    async def test_files_promise_after_failed_confirm_gets_one_retry(self):
+        self.seed_final()
+        honest = "Поняла, сейчас проверю поступление и вернусь к Вам"
+        with mock.patch.object(agent, "_tool_confirm_payment_sent_multi", return_value={"error": "нет заказа"}):
+            event, session = await self.run_turn(
+                "Доплатил", tool_resp("confirm_payment_sent"), text_resp(self.FILES_COMING), text_resp(honest))
+        self.assertIn("НЕ записана", self.calls[2]["last_user"])
+        self.assertIn("файлы", self.calls[2]["last_user"])
+        self.assertEqual(event.sent, [honest])
+        self.assertEqual([e["event"] for e in self.events()], ["payment_claim_guard"])
+
+    def test_only_the_balance_counts_as_received(self):
+        self.assertRegex("Доплату получила, спасибо!", agent._BALANCE_DONE_CLAIM_RE)
+        self.assertNotRegex("Предоплата получена, осталось доплатить — пришлите, пожалуйста, чек",
+                            agent._BALANCE_DONE_CLAIM_RE)
+
+    async def test_true_files_promise_after_a_recorded_balance_is_sent(self):
+        self.seed_final()
+        event, session = await self.run_turn(
+            "Доплатил", tool_resp("confirm_payment_sent"), text_resp(self.FILES_COMING))
+        self.assertEqual(session["status"], "awaiting_final_release")
+        self.assertEqual(event.sent, [self.FILES_COMING])
+        self.assertEqual(self.events(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

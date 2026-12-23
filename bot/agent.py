@@ -97,7 +97,7 @@ _HANDOFF_CLAIM_RE = re.compile(
 )
 _SAFE_HANDOFF_REPLY = "Сейчас разберусь в этом вопросе и вернусь к Вам"
 _PAYMENT_SENT_RE = re.compile(
-    r"(?<!не )\b(?:перевёл|перевел|оплатил|заплатил)(?:а|и)?\b"
+    r"(?<!не )\b(?:перевёл|перевел|оплатил|доплатил|предоплатил|заплатил)(?:а|и)?\b"   # «Доплатил» — #66
     r"|(?<!не )\b(?:отправил|скинул|кинул|закинул|внёс|внес)(?:а|и)?(?:\s+\S+){0,2}?\s+"
     r"(?:деньги|оплату|предоплату|доплату|остаток|платёж|платеж|перевод)\b"
     r"|\b(?:оплата|предоплата|доплата)\s+прошла\b",
@@ -126,6 +126,19 @@ _PAYMENT_DONE_CLAIM_RE = re.compile(
 )
 # Стадии, на которых заявление «оплата получена / работа у исполнителя» про заказ в фокусе — неправда.
 _PRE_PAYMENT_STATUSES = ("collecting", "quoted", "discount_offered", "awaiting_prepayment")
+# Доплата не записана, а ответ обещает файлы («Файлы работы отправятся Вам автоматически…», живая
+# проверка 2026-12-23, issues.md #66). «После доплаты файлы отправятся» — условие, не обещание.
+_FILES_COMING_CLAIM_RE = re.compile(
+    r"(?<!после доплаты )(?<!после оплаты )\bфайл\w*\s+(?:\S+\s+){0,3}?(?:отправ|при(?:дут|шлю)|уйдут|скоро)"
+    r"|\b(?:отправлю|пришлю|скину)\s+(?:\S+\s+){0,2}?(?:файл|работ)",
+    re.IGNORECASE,
+)
+# Предоплата при доплате действительно получена — ловим только «доплата получена / записала доплату».
+_BALANCE_DONE_CLAIM_RE = re.compile(
+    r"\bдоплат\w*\s+(?:\S+\s+)?(?:получен|получила|зафиксирован|записан|подтвержд|принят)"
+    r"|\b(?:получила|зафиксировала|записала|подтвердила)\s+(?:\S+\s+)?доплат",
+    re.IGNORECASE,
+)
 
 # 4) Клиент не знает, какая нужна оригинальность, а модель сообщает, что выбрала её сама: «Хорошо,
 #    поставлю стандартный уровень оригинальности» (issues.md #32). Экстрактор такое значение не
@@ -1140,6 +1153,14 @@ def _named_orders(text: str, orders: list[dict]) -> set[str]:
     """Заказы, вид работы которых клиент назвал в сообщении (явная подсказка, правило 1)."""
     low = text.lower()
     return {o["order_id"] for o in orders if o.get("order_id") and _work_stem(o) and _work_stem(o) in low}
+
+
+# Ответ уверяет, что замечания / правки уже переданы исполнителю или будут переданы (issues.md #67).
+_PASSED_ON_CLAIM_RE = re.compile(
+    r"\b(?:передал[аи]?|передам|отправил[аи]?|отправлю|переслал[аи]?|перешлю)\s+(?:\S+\s+){0,4}?исполнител",
+    re.IGNORECASE,
+)
+_URGENT_RE = re.compile(r"\bсрочн|\bкак\s+можно\s+скорее|\bгорит\b", re.IGNORECASE)
 
 
 def _remarks_target(user_text: str, orders: list[dict]) -> dict | None:
@@ -4020,6 +4041,36 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         if remarks_target and correction_nudge_sent and "request_correction" not in tools_called:
             usage.record_event("correction_nudge_ignored", usage_meta, order=remarks_target["order_id"],
                                snippet=text[:200])
+            # Повтор проигнорирован, а ответ обещает, что замечания переданы (живая проверка 2026-12-23,
+            # issues.md #67): обещание выполняет код — правки к заказу из подсказки, текстом клиента.
+            # Не вышло (нет исполнителя и т.п.) — безопасная фраза и разбор администратором.
+            if _PASSED_ON_CLAIM_RE.search(text):
+                target_id = remarks_target["order_id"]
+                result = await asyncio.to_thread(
+                    _run_tool, "request_correction",
+                    {"order_id": target_id, "description": user_text.strip(),
+                     "urgent": bool(_URGENT_RE.search(user_text))},
+                    persona_name, persona_key, chat_id, username, session,
+                )
+                tools_called.add("request_correction")
+                if isinstance(result, dict) and result.get("ok"):
+                    tools_succeeded.add("request_correction")
+                    usage.record_event("correction_by_code", usage_meta, order=target_id, snippet=text[:200])
+                    logger.warning("correction_by_code persona=%s chat=%s order=%s — повтор проигнорирован, "
+                                   "правки переданы кодом", persona_key, chat_id, target_id)
+                else:
+                    usage.record_event("correction_by_code_failed", usage_meta, order=target_id,
+                                       error=str((result or {}).get("error"))[:200])
+                    logger.warning("correction_by_code_failed persona=%s chat=%s order=%s result=%r",
+                                   persona_key, chat_id, target_id, result)
+                    await asyncio.to_thread(
+                        _tool_escalate_to_admin, persona_name, chat_id, username, session,
+                        "Автоэскалация: клиент прислал замечания к сданной работе, модель написала, что "
+                        "передала их исполнителю, но правки не оформлены "
+                        f"({(result or {}).get('error')}) — клиенту отправлено: «{_SAFE_HANDOFF_REPLY}». "
+                        f"Сообщение клиента: «{user_text[:500]}»",
+                    )
+                    text = _SAFE_HANDOFF_REPLY
             remarks_target = None   # одно событие за ход
 
         # Фокус устарел, у клиента несколько заказов, он задал вопрос, не назвав работу, а модель
@@ -4169,12 +4220,15 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         # исполнителю» (issues.md #44). Ложное обещание: команда о заказе не знает. Один повтор с
         # подсказкой; если опять — безопасная фраза и разбор администратором (оплату, о которой
         # пишет клиент, должен проверить человек).
+        # Доплата (#66): то же для «файлы отправятся», пока заказ ждёт доплату.
+        balance_claim = session["status"] == "awaiting_final_payment" and bool(
+            _FILES_COMING_CLAIM_RE.search(text) or _BALANCE_DONE_CLAIM_RE.search(text))
         if (
             not session["paused"]
-            and session["status"] in _PRE_PAYMENT_STATUSES
+            and ((session["status"] in _PRE_PAYMENT_STATUSES and _PAYMENT_DONE_CLAIM_RE.search(text))
+                 or balance_claim)
             and "confirm_payment_sent" not in tools_succeeded
             and ("confirm_payment_sent" in tools_called or _PAYMENT_SENT_RE.search(user_text))
-            and _PAYMENT_DONE_CLAIM_RE.search(text)
         ):
             # Повтор с подсказкой про оплату в этом ходу уже был (payment_nudge) — второй не делаем.
             if not payment_claim_guard_sent and not payment_nudge_sent:
@@ -4186,18 +4240,18 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
                     persona_key, chat_id, session["status"], text[:200],
                 )
                 working_messages.append({"role": "assistant", "content": text})
-                working_messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            "Оплата по этому заказу НЕ записана, и работа исполнителю НЕ передана — не пиши "
+                if balance_claim:
+                    hint = ("Доплата по этому заказу НЕ записана, и файлы работы клиенту НЕ уйдут — не пиши, "
+                            "что файлы отправятся или что оплата получена. Если клиент пишет, что доплатил, — "
+                            "вызови confirm_payment_sent; если он вернул ошибку — сделай то, что в ней сказано, "
+                            "или вызови escalate_to_admin, и затем коротко ответь клиенту.")
+                else:
+                    hint = ("Оплата по этому заказу НЕ записана, и работа исполнителю НЕ передана — не пиши "
                             "клиенту, что оплата получена или что работа уже у исполнителя. Если "
                             "confirm_payment_sent вернул ошибку с указанием, что сделать, — сделай это. "
                             "Если клиент пишет, что уже перевёл деньги, а оплата сейчас не ожидается — "
-                            "вызови escalate_to_admin с кратким описанием и затем коротко ответь клиенту."
-                        ),
-                    }
-                )
+                            "вызови escalate_to_admin с кратким описанием и затем коротко ответь клиенту.")
+                working_messages.append({"role": "user", "content": hint})
                 continue
             usage.record_event("payment_claim_guard_fallback", usage_meta, snippet=text[:200])
             logger.warning(
@@ -4206,8 +4260,11 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
             )
             await asyncio.to_thread(
                 _tool_escalate_to_admin, persona_name, chat_id, username, session,
-                "Автоэскалация: клиент пишет об оплате, а она не записана (заказ ещё до оплаты), и модель "
-                "дважды подряд ответила, что оплата получена / работа передана исполнителю — клиенту "
+                "Автоэскалация: клиент пишет об оплате, а она не записана "
+                + ("(заказ ждёт доплату), и модель дважды подряд пообещала файлы работы — клиенту "
+                   if balance_claim else
+                   "(заказ ещё до оплаты), и модель дважды подряд ответила, что оплата получена / работа "
+                   "передана исполнителю — клиенту ") +
                 f"отправлено: «{_SAFE_HANDOFF_REPLY}». Проверьте поступление. Ответ модели: «{text[:300]}». "
                 f"Сообщение клиента: «{user_text[:500]}»",
             )

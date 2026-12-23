@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from bot import agent, db  # noqa: E402
-from test_multi_order_agent import COURSE, MultiHarness, hours_ago  # noqa: E402
+from test_multi_order_agent import CHAT, COURSE, ESSAY, MultiHarness, hours_ago  # noqa: E402
 from test_tool_skip_guards import text_resp, tool_resp  # noqa: E402
 
 DELIVERED_B = {"claimed_by": 22, "delivered_at": hours_ago(1), "price": 3000}
@@ -76,6 +76,58 @@ class RemarksAfterDelivery(MultiHarness):
     async def test_no_retry_for_a_plain_thank_you(self):
         await self.run_turn("Спасибо большое!", text_resp("Пожалуйста! Обращайтесь"))
         self.assertEqual(len(self.calls), 1)
+
+
+class IgnoredRemarksReachTheWriter(MultiHarness):
+    """Живая проверка 2026-12-23 (issues.md #67): курсовая на правках, эссе только что сдано, в фокусе
+    реферат с названной ценой. Модель дважды ответила «Передала исполнителю запрос на правки» без
+    request_correction — клиенту ушло неправдивое обещание, а исполнитель ничего не получил."""
+    LIVE = "Научрук вернул, нужно срочно исправить: нет заключения и ссылки не в квадратных скобках"
+    PASSED_ON = "Принято! Передала исполнителю запрос на правки: добавить заключение и оформить ссылки"
+
+    def setUp(self):
+        super().setUp()
+        self.order("A", COURSE, "revision_in_progress", price=8190, prepaid_amount=8190, claimed_by=11,
+                   correction_text="Замечания научрука")
+        self.order("B", ESSAY, "completed", **DELIVERED_B)
+        self.order("C", {"work_type": "Реферат", "topic": "История"}, "quoted", focus="C", price=4500)
+
+    def event_names(self):
+        return [e["event"] for e in self.events()]
+
+    async def test_promise_after_an_ignored_nudge_is_kept_by_code(self):
+        event, session = await self.run_turn(self.LIVE, text_resp(self.PASSED_ON), text_resp(self.PASSED_ON))
+        essay = db.get_order("B")
+        self.assertEqual(essay["status"], "revision_requested", "замечания дошли до исполнителя эссе")
+        self.assertEqual(essay["correction_text"], self.LIVE)
+        self.assertTrue(essay["correction_urgent"], "«срочно» в сообщении клиента")
+        self.assertEqual(db.get_order("C")["status"], "quoted")
+        self.assertEqual(db.get_order("A")["correction_text"], "Замечания научрука", "курсовую не тронули")
+        self.assertEqual(event.sent, [self.PASSED_ON])
+        self.assertIn("correction_by_code", self.event_names())
+
+    async def test_reply_without_a_promise_is_left_as_it_was(self):
+        reply = "Подскажите, это замечания к эссе или к курсовой?"
+        event, session = await self.run_turn(self.LIVE, text_resp(reply), text_resp(reply))
+        self.assertEqual(db.get_order("B")["status"], "completed")
+        self.assertEqual(event.sent, [reply])
+        self.assertNotIn("correction_by_code", self.event_names())
+
+    async def test_failed_correction_is_replaced_and_escalated(self):
+        db.save_order_state("B", claimed_by=None)   # исполнителя нет — request_correction вернёт ошибку
+        event, session = await self.run_turn(self.LIVE, text_resp(self.PASSED_ON), text_resp(self.PASSED_ON))
+        self.assertEqual(event.sent, [agent._SAFE_HANDOFF_REPLY])
+        self.assertTrue(db.get_session("irina", CHAT)["paused"])
+        self.assertIn("correction_by_code_failed", self.event_names())
+
+    def test_passed_on_claims(self):
+        for text in [self.PASSED_ON, "Принято! Передала замечания исполнителю", "Передам исполнителю",
+                     "Отправила правки исполнителю"]:
+            with self.subTest(text):
+                self.assertRegex(text, agent._PASSED_ON_CLAIM_RE)
+        for text in ["Это замечания к эссе?", "Исполнитель посмотрит, когда Вы пришлёте замечания?"]:
+            with self.subTest(text):
+                self.assertNotRegex(text, agent._PASSED_ON_CLAIM_RE)
 
 
 class RemarksSingleOrder(MultiHarness):
