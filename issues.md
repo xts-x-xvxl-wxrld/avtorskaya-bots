@@ -2607,7 +2607,7 @@ Deployed as master 4ae60c9: tests 550/550 locally and in a server temp copy, bac
   collecting → new order; «не эссе, а курсовая» while collecting → `replace_work`, which the table
   maps to no action there (field capture changes the work type).
 
-## 54. The model repeats its own old replies, true or not — OPEN
+## 54. The model repeats its own old replies, true or not — FIXED 2026-12-22 with a prompt rule (offline tests, not deployed)
 
 Seen across both live-test days. In the diploma chat «У Вас уже есть активный заказ в работе,
 поэтому оформить второй параллельно нельзя. Сейчас разберусь в этом вопросе и вернусь к Вам» went
@@ -2627,6 +2627,21 @@ being *said*. Ideas (not designed yet): show a finished order to the model as on
 instead of its full conversation; store messages the code sends (requisites, payment confirmations)
 in the history as short markers («[реквизиты на 600 ₽ отправлены]»), so there is nothing to copy;
 a guard against sending a reply identical to one of the last N replies.
+
+**Status on 2026-12-22.** Most examples above are now handled by other fixes: «Завожу новый заказ» by
+#52/#59 (code opens the order), the copied requisites and «Работа уже передана исполнителю» by #43/#44,
+the «[label]» prefix by #48. Since #60 the writing call of the details stage sees only the last few
+messages. The live tests of 2026-12-17 and 2026-12-18 (#58–#60) show no copied replies. What is left
+is the habit itself on the old loop (payment, delivery, corrections), which still sends the full history.
+
+**Fixed (2026-12-22, prompt rule only — decision of the collaborator: no new code for a problem not
+seen since).** One line in the tone rules of the static system prompt, next to «На повторный вопрос…»:
+«Не копируй свои прежние сообщения из переписки: они могли устареть или быть ошибочными. Отвечай
+заново, исходя из текущего состояния заказа в блоке «[Состояние заказа]»». The prompt stays the same for
+every chat (cache intact; one cache refill after deploy). Test: `tests/test_no_copy_rule.py`. Not checked
+on the real model. As noted under «Why», a prompt rule may lose to a fresh example in the history; if a
+copied reply shows up again in a live test, the next step is the repeat guard (compare the reply with the
+persona's last ~10 replies, skip short ones and code templates, retry once with a hint).
 
 ## 55. A client's file is attached to the order in focus before the client says which order it is for — OPEN
 
