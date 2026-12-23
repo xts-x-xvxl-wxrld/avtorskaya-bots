@@ -3595,7 +3595,7 @@ After «Ой, дороговато…» Irina answered «К сожалению, 
   2026-12-18 payment dispute, still not reconciled.
 - **Referral question to a returning client** (retest, 21:14 MSK). After «Всё по методичке» Irina asked
   «А, если не секрет, Вас к нам кто-то порекомендовал?…». The same chat had already answered «Нет, я же у
-  вас уже заказывал» on an earlier order.
+  вас уже заказывал» on an earlier order. → #73.
 
 ## Live retest 2026-12-23 evening (Irina, production, after the ~18:22 deploy) — findings
 
@@ -3698,6 +3698,90 @@ came, and the order stayed «Названа цена». Only after «Жду ре
 **Limits.** Pattern-based: other wording («Минутку, реквизиты на подходе») passes. Not checked on the real
 model or live Telegram.
 
+## 73. «Вас к нам кто-то порекомендовал?» on every new order, even to a client who already paid — FIXED 2026-12-23 (offline tests, not deployed)
+
+**What happened.** In the evening retests (21:14 and 22:07 MSK) the test client, who has three paid
+orders, was asked the referral question on each new essay. They answered «Нет, я же у вас уже заказывал»
+every time.
+
+**Why.** The question is one of the ready-made questions in `bot/collect.py`. It is marked "ask once"
+(`ASK_ONCE`), but the count was kept per order (`asked_counts` by order id), so every new order started from
+zero. Nothing looked at the client's history. The question is also useless for such a client: under #63 a
+client with a paid order is not "new", and their answer never earns anyone a credit (`record_referral` →
+`ineligible`).
+
+**Fix.**
+- **`bot/collect.py`.** A chat-wide counter `CHAT_WIDE` in `asked`. `asked_counts` puts the referral there as
+  soon as it has been asked on any order. `order_asked()` adds it to every order's counter, new orders
+  included, so `next_field` skips it.
+- **`bot/agent.py`.** `_returning_client(chat_id)`: the client has any paid order (`db.has_paid_order`, open
+  or in history) or already has a referral record. Then `_collect_turn` marks the referral as asked for the
+  whole chat.
+- A truly new client is asked once, as before. No change to discounts, prices or the schema.
+
+**Tests (`tests/test_collect_turn.py`, `ReferralOncePerClient`).**
+- A client with a paid order gets the price straight away, with no referral question.
+- A question already asked on another order is not asked again.
+- `_returning_client` is False for a new chat and True once an order is paid.
+- The old test «every detail → only the referral is asked» now uses an unpaid client.
+
+**Limits.** Only the code-led question (`COLLECT_HANDLER`). Not checked on live Telegram.
+
+## 74. «…заказ «реферат», по которому уже названа цена, Вам ещё актуален?» on every new order — FIXED 2026-12-23 (offline tests, not deployed)
+
+**What happened.** In both evening retests a new essay opened while the реферат sat at «Названа цена».
+Both times Irina appended «Уточните, пожалуйста: заказ «реферат», по которому уже названа цена, Вам ещё
+актуален?». The first time the client had answered «Реферат пока не нужен».
+
+**Why.** When a new order opens next to an unpaid quote, the code appends this question (#58, `_quote_question`)
+every time. Nothing recorded that it had been asked or answered. The answer itself changes nothing either:
+«не нужен» is recognised as a cancellation (`client_cancel_request`), but only logged, because a client
+cancellation has no order status yet (#75). So the quote stays open and the next new order asks again.
+
+**Fix (`bot/agent.py`).**
+- The reply that carries the question is marked `quote_asked: [order ids]`, on both paths: the code-led
+  collect turn and the old loop after the router.
+- A client message with a cancellation is marked the same way.
+- `_unasked_quotes` leaves out marked orders, so the question is asked at most once per quoted order.
+- `_api_message` keeps the mark away from the model.
+
+**Tests.**
+- `tests/test_collect_turn.py`, `QuoteQuestionOnce`: the first new order asks and marks the reply; a quote
+  already asked is not asked again; «Реферат пока не нужен» counts as answered (the order stays quoted);
+  the mark never reaches the model.
+- `tests/test_router.py`: the router path asks once and marks the reply.
+
+All 9 new tests fail without the change. Full suite 783/783.
+
+**Limits.** The quote stays at quoted after «не нужен», and its silence reminder still goes out (#75).
+
+## 75. A client cannot cancel an order at «Названа цена» — OPEN (owner's decision)
+
+**What happens.** «Реферат пока не нужен» is recognised (`client_cancel_request` in the log) but changes
+nothing. The order stays at quoted, stays in the client's open orders and in «Ждём клиента». It gets a
+silence reminder 20 h later («уточните, какое вы приняли решение»), and its Sheet row stays «Названа цена».
+Since #74 Irina no longer re-asks about it, but the order is never closed.
+
+**Why.** There is no status for "the client cancelled". `declined` («🚫 Отказано (техническая тема)») is our own
+refusal, with its own admin notification (`decline_notified`), so it should not be reused. The code leaves it
+to the owner (comment in `_collect_turn`).
+
+**Proposal (needs the owner's yes: order status, Sheet and staff bot).**
+- **New status** `cancelled` («Отменён клиентом»). It is set when the client says a quoted (or
+  `discount_offered`) order is not needed.
+  - Only from quote statuses. Paid orders go to an admin as now.
+  - An order in collecting keeps the current escalation.
+- **Effects:**
+  - out of the open orders and «Ждём клиента»;
+  - no silence reminder;
+  - the Sheet status «Отменён клиентом»;
+  - a staff-bot label and a short note to admins.
+- **Undo.** If the client comes back to it, a new order starts as usual.
+- **Additive.** A text status value, so no column changes. The migration test covers old rows.
+
+Decide before building: cancel by code on the reader's `cancel_order_ids` alone, or ask «Отменяем расчёт по
+реферату?» first.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -3736,3 +3820,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #64, #66 and #67 deployed 2026-12-23 ~18:22 MSK (master 9b09a08; only bot/agent.py changed at runtime; tests 767/767 locally and in a server staging copy; backup /root/predeploy-64-67-20261223-1819). Not yet exercised on live Telegram.
 #71 and #72 fixed 2026-12-23 (offline tests 774/774, not deployed): found in the evening retest of #64/#66/#67 (#66 PASS, #64 FAIL). The «which order?» question «по какому-то новому заказу…» now holds the file, and a promise of requisites without request_prepayment is retried, then escalated.
 #71 and #72 deployed 2026-12-23 ~21:41 MSK (master 0a80ab0; only bot/agent.py changed at runtime; tests 774/774 locally and in a server staging copy; backup /root/predeploy-71-72-20261223-2137). Not yet exercised on live Telegram.
+#73 and #74 fixed 2026-12-23 (offline tests 783/783, not deployed): the referral question is asked once per client and never to a client with a paid order; the «ещё актуален?» question is asked once per quoted order. #75 open: client cancellation of a quoted order needs the owner's decision on the status.
