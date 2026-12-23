@@ -3755,7 +3755,7 @@ All 9 new tests fail without the change. Full suite 783/783.
 
 **Limits.** The quote stays at quoted after «не нужен», and its silence reminder still goes out (#75).
 
-## 75. A client cannot cancel an order at «Названа цена» — FIXED 2026-12-23 (offline tests, not deployed)
+## 75. A client cannot cancel an order at «Названа цена» — FIXED 2026-12-23; DEPLOYED 2026-12-23 ~23:39 MSK
 
 **What happens.** «Реферат пока не нужен» is recognised (`client_cancel_request` in the log) but changes
 nothing. The order stays at quoted, stays in the client's open orders and in «Ждём клиента». It gets a
@@ -3867,3 +3867,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #73 and #74 fixed 2026-12-23 (offline tests 783/783, not deployed): the referral question is asked once per client and never to a client with a paid order; the «ещё актуален?» question is asked once per quoted order. #75 open: client cancellation of a quoted order needs the owner's decision on the status.
 #73 and #74 deployed 2026-12-23 ~23:27 MSK (master 0ccbe06; bot/agent.py and bot/collect.py changed at runtime; tests 783/783 locally and in a server staging copy; backup /root/predeploy-73-74-20261223-2324). Not yet exercised on live Telegram.
 #75 fixed 2026-12-23 (offline tests 790/790, not deployed): owner chose «confirm first»; a confirmed client cancellation closes a quoted order with the new status `cancelled` («✖️ Отменён клиентом»), with no silence reminder.
+#75 deployed 2026-12-23 ~23:39 MSK (master 0737997; bot/agent.py, bot/db.py and bot/control_bot.py changed at runtime; tests 790/790 locally and in a server staging copy; backup /root/predeploy-75-20261223-2336). Not yet exercised on live Telegram.
