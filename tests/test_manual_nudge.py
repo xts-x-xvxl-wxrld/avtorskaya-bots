@@ -15,6 +15,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest import mock
 
@@ -128,7 +129,10 @@ class StalledCard(NudgeBase):
         text, rows = self.card()
         self.assertIn("📨 Ручное напоминание отправляется · @boss", text)
         self.assertNotIn(NUDGE_BUTTON, _texts(rows))
-        self.stalled(manual_nudge_at=hours_ago(0.5), manual_nudge_by=ADMIN)
+        # Полночь сегодняшнего дня: всегда «сегодня» и никогда не в будущем. С hours_ago(0.5) тест
+        # падал с 00:00 до 00:30 — полчаса назад было вчера, и карточка верно писала «вчера в …».
+        today_midnight = f"{date.today():%Y-%m-%d} 00:00:00"
+        self.stalled(manual_nudge_at=today_midnight, manual_nudge_by=ADMIN)
         text, rows = self.card()
         self.assertIn("📨 Напомнено вручную · @boss, сегодня в", text)
         self.assertNotIn(NUDGE_BUTTON, _texts(rows))
