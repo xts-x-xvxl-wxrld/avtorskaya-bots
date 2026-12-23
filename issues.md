@@ -3567,7 +3567,7 @@ Without the change: 3 fail or error (the no-promise case passes as it should).
 - **Referral question.** «А, если не секрет, Вас к нам кто-то порекомендовал?…» was asked on the essay
   and again on the реферат, to a client on their third order.
 
-## 69. Irina invented «Скидка уже учтена в цене» — FIXED 2026-12-24 (offline tests, not deployed)
+## 69. Irina invented «Скидка уже учтена в цене» — FIXED 2026-12-24; DEPLOYED 2026-12-24 ~02:10 MSK
 
 After «Ой, дороговато…» Irina answered «К сожалению, скидка не положена — это наша обычная цена.
 Подходит ли Вам 2000 ₽?». That matches #17, since a returning client gets no hesitation discount.
@@ -3982,3 +3982,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #78 fixed 2026-12-24 (offline tests 800/800, not deployed): after a confirmed cancel, an order still collecting details gets its next question repeated instead of a goodbye.
 #78 deployed 2026-12-24 ~01:10 MSK (master 75ae440; only bot/agent.py changed at runtime; tests 800/800 locally and in a server staging copy; backup /root/predeploy-78-20261224-0108). Not yet exercised on live Telegram.
 #69 fixed 2026-12-24 (offline tests 806/806, not deployed): a reply claiming a discount the client's orders do not have is retried once, then the claim is removed (or the reply replaced and escalated).
+#69 deployed 2026-12-24 ~02:10 MSK (master 3e448c7; only bot/agent.py changed at runtime; tests 806/806 locally and in a server staging copy; backup /root/predeploy-69-20261224-0208). Not yet exercised on live Telegram.
