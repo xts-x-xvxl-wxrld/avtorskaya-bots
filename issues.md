@@ -3826,7 +3826,7 @@ Decide before building: cancel by code on the reader's `cancel_order_ids` alone,
 
 **Limits.** Only on the code-led path (`COLLECT_HANDLER`). Not checked on the real model or live Telegram.
 
-## 76. A cancel request moved the focus to the cancelled order — FIXED 2026-12-23 (offline tests, not deployed)
+## 76. A cancel request moved the focus to the cancelled order — FIXED 2026-12-23; DEPLOYED 2026-12-24 ~00:02 MSK
 
 **Found in the live test of #75 (2026-12-23, 23:42–23:45 MSK, test chat).** The chat had a quoted реферат and
 a quoted essay in focus.
@@ -3906,3 +3906,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #75 fixed 2026-12-23 (offline tests 790/790, not deployed): owner chose «confirm first»; a confirmed client cancellation closes a quoted order with the new status `cancelled` («✖️ Отменён клиентом»), with no silence reminder.
 #75 deployed 2026-12-23 ~23:39 MSK (master 0737997; bot/agent.py, bot/db.py and bot/control_bot.py changed at runtime; tests 790/790 locally and in a server staging copy; backup /root/predeploy-75-20261223-2336). Not yet exercised on live Telegram.
 #76 fixed 2026-12-23 (offline tests 793/793, not deployed): a cancel request no longer moves the focus to the cancelled order; a cancel-only message is asked by code; after a cancellation the focus moves to the newest open order.
+#76 deployed 2026-12-24 ~00:02 MSK (master 7ead651; only bot/agent.py changed at runtime; tests 793/793 locally and in a server staging copy; backup /root/predeploy-76-20261223-2359). Not yet exercised on live Telegram.
