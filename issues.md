@@ -3888,7 +3888,7 @@ topics, the which-order question, and a label that still fits the filter. Full s
 Client-visible: only how an order is named when a client has two orders of the same type. Not checked on
 live Telegram.
 
-## 78. After a confirmed cancel Irina said goodbye while another order was still collecting — FIXED 2026-12-24 (offline tests, not deployed)
+## 78. After a confirmed cancel Irina said goodbye while another order was still collecting — FIXED 2026-12-24; DEPLOYED 2026-12-24 ~01:10 MSK
 
 **Found in the live test of #77 (2026-12-24, 00:36–00:41 MSK, test chat).**
 - The client had a quoted essay («Роль социальных сетей…») and opened a second one («Экология города»). Irina asked
@@ -3961,3 +3961,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #77 fixed 2026-12-24 (offline tests 798/798, not deployed): an order name with the topic no longer ends on a preposition; long topics end with «…» and fit the label filter.
 #77 deployed 2026-12-24 ~00:19 MSK (master 6cfe11a; only bot/agent.py changed at runtime; tests 798/798 locally and in a server staging copy; backup /root/predeploy-77-20261224-0016).
 #78 fixed 2026-12-24 (offline tests 800/800, not deployed): after a confirmed cancel, an order still collecting details gets its next question repeated instead of a goodbye.
+#78 deployed 2026-12-24 ~01:10 MSK (master 75ae440; only bot/agent.py changed at runtime; tests 800/800 locally and in a server staging copy; backup /root/predeploy-78-20261224-0108). Not yet exercised on live Telegram.
