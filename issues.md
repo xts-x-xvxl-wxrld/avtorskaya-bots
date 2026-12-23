@@ -3593,6 +3593,110 @@ After «Ой, дороговато…» Irina answered «К сожалению, 
   upload folder.
 - **Card amount.** The курсовая card shows «оплачено 4095 ₽» on a delivered 8190 ₽ order. This is the
   2026-12-18 payment dispute, still not reconciled.
+- **Referral question to a returning client** (retest, 21:14 MSK). After «Всё по методичке» Irina asked
+  «А, если не секрет, Вас к нам кто-то порекомендовал?…». The same chat had already answered «Нет, я же у
+  вас уже заказывал» on an earlier order.
+
+## Live retest 2026-12-23 evening (Irina, production, after the ~18:22 deploy) — findings
+
+Test chat «Ирина Авторская», 21:05–21:24 MSK. In focus: the delivered курсовая. Also open: the delivered
+essay and the quoted реферат. No money was moved; «Оплатил» and «Доплатил» were text only.
+
+| Check | Result |
+|---|---|
+| #64: a bare методичка is held and read once the client says it is for a new work | **FAIL** → #71 |
+| #66: a bare «Доплатил» is recorded the first time | **PASS** |
+| #67 | not run: two delivered orders in the chat, so `_remarks_target` is None |
+
+- **#66 PASS.** The balance request came after approval («По заказу «эссе»: работа готова! Для получения
+  файлов нужно доплатить 700 ₽ …»). «Доплатил» → `payment_nudge` → `confirm_payment_sent` ok on the same
+  turn → «Оплата записана! Файлы отправятся Вам в течение нескольких минут». The card showed «Файлы
+  отправляются», 1400 of 1400 ₽ paid. Работа_v1.docx reached the client a minute later.
+- **#64 FAIL** — see #71.
+- **New:** requisites promised and not sent — see #72.
+- **Referral question repeated** — added to #70.
+- **Side note.** «Реферат пока не нужен» was logged as `client_cancel_request` (a warning only). The
+  реферат stays quoted.
+
+## 71. The «which order?» question «по какому-то новому заказу…» was not recognised; the new essay lost its методичка — FIXED 2026-12-23 (offline tests, not deployed)
+
+**What happened (retest, 21:05 MSK).** The client sent Методичка_эссе.docx with no text. Irina asked:
+«Подскажите, пожалуйста, это по какому-то новому заказу или Вы хотели что-то уточнить по уже сданным
+работам?». The client answered «Это для нового эссе», and the essay opened. Then:
+- **Never read.** Irina asked the originality («Хорошо! Подскажите, какая требуется оригинальность
+  эссе?»). After «Там же в методичке написано» she asked again: «Принято! А какая нужна оригинальность?
+  Обычно процент указан в методичке или его называет научный руководитель».
+- **Wrong order.** The server's `order_files` row put «Методичка_эссе (2).docx» under the delivered
+  курсовая. The essay card named the file in «Методичка», but had no «📎 Файлы» button. The essay's
+  writer could not open it.
+
+**Why.** The log has no `files_held` line at 21:06. `_WHICH_ORDER_QUESTION_RE` did not match the
+question:
+- «по какому-то новому заказу»: the «-то» after «какому» broke the `\s+` that followed;
+- «новому заказу или»: no alternative had «нов…» before «или»;
+- «по уже сданным работам»: no alternative had that either.
+
+So #55 tagged the file at once to the course order in focus. With no words and the focus past
+`collecting`, `_read_files` skipped it (#45). It was no longer held on the next turn, so #64's
+held-file reading did not pick it up.
+
+**Fix (`bot/agent.py`, `_WHICH_ORDER_QUESTION_RE` only).**
+- «к / для / по / о какому(-то / -либо / -нибудь)» + up to two words + «заказ / работ».
+- «нов… / сданн… / прошл… / предыдущ…» + «заказ / работ» + «или».
+- «или … по / к / для / о (уже) сданн… / прошл… / предыдущ… / текущ…» + «заказ / работ».
+
+A false match is cheap: the file is tagged on the next turn instead of this one (#55).
+
+**Not done: moving files already tagged to a delivered order.** Considered and dropped. A bare file
+sent to a delivered order is often remarks for that order. Moving it to a new order would take it away
+from the revision writer. Holding on the question is the safe path.
+
+**Tests (`tests/test_held_file_reading.py`).**
+- The live question and two more phrasings count as «which order?».
+- The live question holds the file. «Это для нового эссе» reads it into the new order's `methodics`,
+  and the new essay gets both files; the курсовая gets none.
+
+Both fail without the change. Full suite 774/774.
+
+**Limits.** Still a pattern: a question in words it misses tags at once, as before. Not checked on the
+real model or live Telegram.
+
+## 72. «Сейчас пришлю реквизиты» without request_prepayment — the client waits for nothing — FIXED 2026-12-23 (offline tests, not deployed)
+
+**What happened (retest, 21:16 MSK).** Quote «Цена эссе — 1400 ₽ из расчёта 7 страниц. Подходит ли Вам эта
+цена?» → client «Да, подходит» → Irina «Отлично! Сейчас пришлю реквизиты для предоплаты». No requisites
+came, and the order stayed «Названа цена». Only after «Жду реквизиты» (21:18) did Irina call
+`request_prepayment` and send the 700 ₽ requisites.
+
+**Why.** The log shows a plain-text reply with no tool call (`plain_text_reply … text='Отлично! Сейчас
+пришлю реквизиты для предоплаты'`). No guard covers it:
+- #43 catches requisites written by the model, not a promise of them.
+- #44 catches «оплата получена», not this.
+
+**Fix (`bot/agent.py`).**
+- **`_REQUISITES_PROMISE_RE` and `_promises_requisites`.** A sentence that says requisites are coming
+  («пришлю / отправлю / скину / вышлю … реквизиты», «реквизиты сейчас / скоро …»). A question or a
+  condition («Если да — пришлю реквизиты», «Как только подтвердите…») is not a promise.
+- **New guard in the old loop, after #43.** It fires when the order is still `quoted` /
+  `discount_offered`, `request_prepayment` did not succeed this turn, the reply promises requisites, and
+  it has no real requisites (#43 handles those).
+  - First time: one retry with the hint «вызови request_prepayment прямо сейчас… или перепиши ответ без
+    обещания реквизитов» (event `requisites_promise_nudge`).
+  - Second time: `_SAFE_HANDOFF_REPLY` and an auto-escalation (event `requisites_promise_fallback`).
+- **Code never sends requisites without the tool.** Whether the client agreed is still the model's call
+  through `request_prepayment`; the amount comes from code.
+
+**Tests (`tests/test_payment_guards.py`, class `RequisitesPromise`, 6 tests).**
+- What counts as a promise and what does not.
+- The live reply is retried, `request_prepayment` runs, the requisites go out, and the order becomes
+  `awaiting_prepayment`.
+- A second promise is replaced and escalated; the order stays `quoted`.
+- A conditional offer with the price, and a repeat while payment is already awaited, pass untouched.
+
+4 fail without the change. Full suite 774/774.
+
+**Limits.** Pattern-based: other wording («Минутку, реквизиты на подходе») passes. Not checked on the real
+model or live Telegram.
 
 ---
 
@@ -3630,3 +3734,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #64–#70 found in the 2026-12-23 live test (Irina, production). #64 fixed 2026-12-23 (offline tests 756/756, not deployed): files sent without words to a delivered order are held while Irina asks which work they are for, and read on the turn that opens the new order. #65–#70 open.
 #66 and #67 fixed 2026-12-23 (offline tests 767/767, not deployed): a bare «Доплатил» now gets the payment nudge, the false-promise guard covers balance payments («файлы отправятся»), and remarks the model said it passed on but did not are passed on by code.
 #64, #66 and #67 deployed 2026-12-23 ~18:22 MSK (master 9b09a08; only bot/agent.py changed at runtime; tests 767/767 locally and in a server staging copy; backup /root/predeploy-64-67-20261223-1819). Not yet exercised on live Telegram.
+#71 and #72 fixed 2026-12-23 (offline tests 774/774, not deployed): found in the evening retest of #64/#66/#67 (#66 PASS, #64 FAIL). The «which order?» question «по какому-то новому заказу…» now holds the file, and a promise of requisites without request_prepayment is retried, then escalated.

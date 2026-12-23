@@ -22,6 +22,9 @@ from test_multi_order_agent import CHAT, COURSE  # noqa: E402
 from test_tool_skip_guards import FakeEvent, text_resp, tool_resp  # noqa: E402
 
 ASK = "Вижу, что Вы прислали файлы. Это методичка для новой работы?"     # дословно из живой проверки
+# Дословно из повторной живой проверки 2026-12-23 (21:06): «-то» ломало проверку, файл ушёл к курсовой.
+ASK_RETEST = ("Подскажите, пожалуйста, это по какому-то новому заказу или Вы хотели что-то уточнить "
+              "по уже сданным работам?")
 SUMMARY = "Эссе по социологии, 6–7 стр., оригинальность от 70%"
 ESSAY = {"work_type": "Эссе", "topic": "Влияние социальных сетей на идентичность подростков"}
 
@@ -63,13 +66,30 @@ class HeldFileReading(CollectHarness):
     def file_calls(self):
         return sum(1 for m in self.seen_messages if m[0]["content"] == methodics.SYSTEM)
 
-    async def bare_album(self):
-        return await self.turn("", read(reader.OTHER), text_resp(ASK), files=[self.metodichka, self.zadanie])
+    async def bare_album(self, ask=ASK):
+        return await self.turn("", read(reader.OTHER), text_resp(ask), files=[self.metodichka, self.zadanie])
 
     def test_live_question_counts_as_which_order(self):
         self.assertTrue(agent._asks_which_order(ASK))
         self.assertTrue(agent._asks_which_order("Это задание к новой работе?"))
         self.assertTrue(agent._asks_which_order("Файлы для другого заказа?"))
+        self.assertTrue(agent._asks_which_order(ASK_RETEST))
+        self.assertTrue(agent._asks_which_order("Это по какому-нибудь из Ваших заказов?"))
+        self.assertTrue(agent._asks_which_order("Это для нового заказа или по прошлой работе?"))
+
+    async def test_retest_question_holds_the_file_and_the_new_essay_gets_it(self):
+        event, _ = await self.bare_album(ASK_RETEST)
+        self.assertEqual(event.sent, [ASK_RETEST])
+        self.assertEqual(set(db.file_order_tags("irina", CHAT).values()), {agent.HELD_FILE_TAG})
+        event, session = await self.turn("Это для нового эссе", describe(), describe("other"),
+                                         read(reader.NEW_WORK, {"work_type": "Эссе"}))
+        new_order = session["order_id"]
+        self.assertNotEqual(new_order, "C")
+        self.assertEqual(self.file_calls(), 2, "методичка прочитана — Ирина не спросит, что в ней написано")
+        self.assertEqual(session["collected"]["methodics"], f"Методичка_эссе.docx: {SUMMARY}")
+        self.assertEqual(self.files_of(new_order), {"Методичка_эссе.docx", "Задание_преподавателя.docx"},
+                         "исполнитель нового эссе получает методичку")
+        self.assertEqual(self.files_of("C"), set())
 
     async def test_bare_album_is_held_and_not_given_to_the_delivered_order(self):
         event, _ = await self.bare_album()
