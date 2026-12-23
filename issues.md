@@ -3826,6 +3826,43 @@ Decide before building: cancel by code on the reader's `cancel_order_ids` alone,
 
 **Limits.** Only on the code-led path (`COLLECT_HANDLER`). Not checked on the real model or live Telegram.
 
+## 76. A cancel request moved the focus to the cancelled order — FIXED 2026-12-23 (offline tests, not deployed)
+
+**Found in the live test of #75 (2026-12-23, 23:42–23:45 MSK, test chat).** The chat had a quoted реферат and
+a quoted essay in focus.
+- Client: «Реферат пока не нужен». Irina: «Поняла! Тогда по какому заказу вопрос?\n\nОтменяем расчёт по
+  заказу «реферат»?». The code's question was right, but the model's line before it made no sense: the
+  client had named the order.
+- Client: «Да». Irina (code): «Хорошо, расчёт по заказу «реферат» отменила. Если понадобится помощь — пишите».
+  The реферат became `cancelled`, but the chat's focus stayed on it.
+
+**Cause.**
+- For `kind=cancel` the reader names the cancelled order as `order_id`. `collect.decide` returned `HAND_OVER`
+  to that order, and `_collect_turn` switched the focus to it. The model then answered with the реферат in
+  focus while the code asked whether to cancel it.
+- After a confirmed cancellation nothing moved the focus off the cancelled order. A following «да, цена
+  подходит» would have been read against the cancelled реферат instead of the quoted essay.
+- Minor: the `client_cancelled` usage event had `turn=None`.
+
+**Fix (`bot/agent.py`, `_collect_turn`).**
+- `HAND_OVER` no longer switches the focus to an order the client is cancelling (or has just cancelled).
+- A message that only cancels (`kind=cancel`, no «?») is answered by code: «Поняла. Отменяем расчёт по заказу
+  «реферат»?», marked `cancel_confirm`. No model call. A cancel with a question still goes to the model,
+  with the focus unchanged and the code's question appended.
+- If the cancelled order was in focus, the focus moves to the newest order that is neither completed nor
+  closed (`_focus_after_cancel`). With none left, it stays.
+- `client_cancelled` now carries the turn id and the status.
+
+**Tests (`tests/test_collect_turn.py`, `CancelKeepsFocus`, 3 tests, all fail on master).**
+- The live chat replayed: a code-only question, no model call, the focus stays on the essay.
+- A cancel with a question goes to the model, keeps the focus, and gets the question appended.
+- «Да» with the cancelled order in focus moves the focus to the essay; the event has a turn id.
+
+Full suite 793/793. Not checked on the real model or live Telegram.
+
+**Also seen in that test, not changed.** The staff bot's client card drops a cancelled order from «Другие
+заказы клиента» (the list shows live orders only), so the «✖️ Отменён клиентом» label is not visible there.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -3868,3 +3905,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #73 and #74 deployed 2026-12-23 ~23:27 MSK (master 0ccbe06; bot/agent.py and bot/collect.py changed at runtime; tests 783/783 locally and in a server staging copy; backup /root/predeploy-73-74-20261223-2324). Not yet exercised on live Telegram.
 #75 fixed 2026-12-23 (offline tests 790/790, not deployed): owner chose «confirm first»; a confirmed client cancellation closes a quoted order with the new status `cancelled` («✖️ Отменён клиентом»), with no silence reminder.
 #75 deployed 2026-12-23 ~23:39 MSK (master 0737997; bot/agent.py, bot/db.py and bot/control_bot.py changed at runtime; tests 790/790 locally and in a server staging copy; backup /root/predeploy-75-20261223-2336). Not yet exercised on live Telegram.
+#76 fixed 2026-12-23 (offline tests 793/793, not deployed): a cancel request no longer moves the focus to the cancelled order; a cancel-only message is asked by code; after a cancellation the focus moves to the newest open order.
