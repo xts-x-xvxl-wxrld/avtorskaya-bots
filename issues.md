@@ -3451,7 +3451,7 @@ is the limit noted in #45 («Deadline, work type and topic from the file are onl
 and originality are offered («В задании указана тема «…» — верно?»), recorded only after the client's
 yes. It changes what the reader records, so it needs the owner's yes.
 
-## 66. «Доплатил» was not recorded the first time; Irina promised files «автоматически» — OPEN
+## 66. «Доплатил» was not recorded the first time; Irina promised files «автоматически» — FIXED 2026-12-23 (offline tests, not deployed)
 
 After «По заказу «эссе по социологии»: работа готова! Для получения файлов нужно доплатить 1000 ₽…» the
 client wrote «Доплатил». Irina answered «Спасибо! Файлы работы отправятся Вам автоматически в течение
@@ -3471,8 +3471,36 @@ later, after a near-identical second «Спасибо! Файлы отправя
   - **Code records the claim.** The reader already says `payment` for the one order that waits for the
     balance, so code could call `confirm_payment_sent` itself. That is a money action (#53 money step)
     and needs the owner's yes.
+- **One more gap found while fixing.** `_PAYMENT_SENT_RE` did not match «Доплатил» at all («оплатил»
+  sits inside the word, so `\b` fails). So the existing payment nudge (one retry with the tool forced)
+  never fired for a bare «Доплатил». The second message, «Я доплатил…», did not match either; the model
+  called the tool on its own that time.
 
-## 67. An urgent correction on a delivered order reached nobody — OPEN
+**Fix (`bot/agent.py`), the guard option, no money logic.**
+- **The pattern.** `_PAYMENT_SENT_RE` also matches «доплатил(а/и)» and «предоплатил(а/и)». A bare
+  «Доплатил» now gets the payment nudge: one retry with `confirm_payment_sent` forced.
+- **The guard.** The #44 guard also runs while the focus order is in `awaiting_final_payment`. There it
+  looks for a promise of files (`_FILES_COMING_CLAIM_RE`: «файлы … отправятся / придут / уйдут / скоро»,
+  «отправлю / пришлю файлы», not «после доплаты файлы отправятся») or «доплата получена»
+  (`_BALANCE_DONE_CLAIM_RE`; «предоплата получена» is true at that stage and is not caught).
+- **Retry, then fallback.** It works as #44 does: one retry with a hint written for the balance. If the
+  promise comes again, or the payment nudge was already spent, the client gets
+  «Сейчас разберусь в этом вопросе и вернусь к Вам» and the admins get an escalation («заказ ждёт
+  доплату… Проверьте поступление»).
+
+**Tests:** `tests/test_payment_guards.py`, class `BalancePayment`, 7 tests:
+- the payment words, the files promise and the balance-only «получена»;
+- the live «Доплатил» gets the nudge and is recorded (`awaiting_final_release`);
+- a repeated promise is replaced and escalated;
+- a failed confirm gets one retry with the balance hint;
+- a true promise after a recorded balance is sent unchanged.
+
+Without the change: 6 fail or error, 1 passes (the true-promise control).
+
+**Limits.** Not checked on the real model. The code still does not record a payment itself (the second
+option above, which needs the owner's yes).
+
+## 67. An urgent correction on a delivered order reached nobody — FIXED 2026-12-23 (offline tests, not deployed)
 
 «Научрук вернул, нужно срочно исправить: нет заключения и ссылки не в квадратных скобках» (about the
 just-delivered essay). Irina answered «Принято! Передала исполнителю запрос на правки: добавить заключение
@@ -3498,6 +3526,34 @@ client was told something that did not happen. Open in the chat at that moment: 
 does what the reply says: it calls `request_correction` for the nudge's order with the client's text
 (the target is already known, `remarks_target`). Without a clear target it sends the safe reply and escalates, as
 #44 does. The urgent flag («срочно») goes with it. No money involved.
+
+**Fix (`bot/agent.py`).**
+- **When code acts.** The correction nudge has been ignored, and the reply still says the remarks were
+  passed on (`_PASSED_ON_CLAIM_RE`: «передала / передам / отправила / переслала … исполнител…», up to four
+  words between). Code then calls `request_correction` itself, through `_run_tool`.
+- **What it sends.** The order is the nudge's target, the description is the client's own text, and
+  `urgent` is set when the text says «срочн…», «как можно скорее» or «горит». The order becomes
+  `revision_requested`, and the writer gets the card as if the model had made the call.
+- **If it fails** (for example the order has no writer): the client gets the safe reply instead of the
+  promise, and the admins get an escalation that quotes the client's remarks.
+- **When code stays out.** If the reply makes no such promise, for example the model asks which work
+  the remarks are for, nothing changes.
+
+**Tests:** `tests/test_two_order_guards.py`, class `IgnoredRemarksReachTheWriter`, using the live layout
+(курсовая on corrections, essay just delivered, реферат quoted in focus):
+- the promise is kept by code: the essay is `revision_requested` with the client's text and urgent, and
+  the реферат and the курсовая are untouched;
+- a reply without a promise is left as it was;
+- a failed correction is replaced and escalated;
+- the claim pattern.
+
+Without the change: 3 fail or error (the no-promise case passes as it should).
+
+**Limits.**
+- **Only one delivered order.** It covers only turns where `_remarks_target` already names one target:
+  several open orders, exactly one delivered. With a single order there is no nudge, and so no code
+  correction.
+- **Not checked** on the real model.
 
 ## 68. Replies still repeat word for word (#54 not holding) — OPEN
 
@@ -3572,3 +3628,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #59 fixed 2026-12-17 and deployed ~20:40 MSK (master 3a6a9bb, tests 563/563 locally and in a server copy; backup /root/predeploy-59-20261217-2040): found in the 20:01 MSK live test — the #58 rule blocked a clear request for other work and Irina promised «Завожу новый заказ» without opening it; a clear request for a different kind of work now passes the rule, and the client is no longer told about internal steps (owner's decision).
 #60 open (design agreed 2026-12-17): order details handled by code — one read call returns structured data, code decides the next step, ready-made questions; replaces #53 for the details stage. Step 1 (the read call) built 2026-12-17, real-model check PASS 83/84 (1 soft); step 2 (decision rules, ready-made questions) built 2026-12-17, offline tests; step 3 (wired behind `COLLECT_HANDLER`, off by default) built 2026-12-17, offline tests 635/635, real model not checked, not deployed.
 #64–#70 found in the 2026-12-23 live test (Irina, production). #64 fixed 2026-12-23 (offline tests 756/756, not deployed): files sent without words to a delivered order are held while Irina asks which work they are for, and read on the turn that opens the new order. #65–#70 open.
+#66 and #67 fixed 2026-12-23 (offline tests 767/767, not deployed): a bare «Доплатил» now gets the payment nudge, the false-promise guard covers balance payments («файлы отправятся»), and remarks the model said it passed on but did not are passed on by code.
