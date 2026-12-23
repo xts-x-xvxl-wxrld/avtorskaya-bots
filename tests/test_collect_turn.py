@@ -379,5 +379,84 @@ class QuoteQuestionOnce(CollectHarness):
         self.assertNotIn("quote_asked", agent._api_message({"role": "assistant", "content": "x", "quote_asked": ["R"]}))
 
 
+
+class ClientCancelsQuote(CollectHarness):
+    """issues.md #75, решение владельца 2026-12-23: отмену расчёта клиентом сначала переспрашиваем,
+    заказ закрываем только по ясному согласию."""
+
+    QUOTED = QuoteQuestionOnce.QUOTED
+    ASK = "Отменяем расчёт по заказу «реферат»?"
+    LEAD = "Хорошо, расчёт по заказу «реферат» отменила"
+
+    def setup_chat(self, focus="E", history=None):
+        self.order("R", self.QUOTED, "quoted", focus="R" if focus == "R" else None, price=4500,
+                   history=history if focus == "R" else None)
+        if focus != "R":
+            self.order("E", {"work_type": "Эссе"}, "collecting", focus="E", history=history)
+
+    def asked_history(self):
+        return [{"role": "user", "content": "Реферат пока не нужен", "order": "E"},
+                {"role": "assistant", "content": f"Подскажите тему\n\n{self.ASK}", "order": "E",
+                 "cancel_confirm": ["R"]}]
+
+    async def test_first_cancel_is_asked_and_nothing_closes(self):
+        self.setup_chat()
+        event, session = await self.run_turn(
+            "Тема: влияние удалённой работы на семью. Реферат пока не нужен",
+            read(reader.DETAILS, {"topic": "Влияние удалённой работы на семью"}, "E", cancel=["R"]))
+        reply = self.reply(event)
+        self.assertTrue(reply.endswith(self.ASK))
+        self.assertEqual(session["messages"][-1]["cancel_confirm"], ["R"])
+        self.assertEqual(db.get_order("R")["status"], "quoted", "без подтверждения не закрываем")
+
+    async def test_yes_closes_the_quote_and_says_so(self):
+        self.setup_chat(history=self.asked_history())
+        event, session = await self.run_turn("Да, тема — влияние удалённой работы на семью",
+                                             read(reader.DETAILS, {"topic": "Влияние удалённой работы на семью"},
+                                                  "E"))
+        reply = self.reply(event)
+        self.assertTrue(reply.startswith(self.LEAD), reply)
+        self.assertNotIn("Отменяем", reply, "второй раз не спрашиваем")
+        self.assertEqual(db.get_order("R")["status"], "cancelled")
+        self.assertEqual(session["order_id"], "E")
+        self.assertEqual(session["collected"]["topic"], "Влияние удалённой работы на семью")
+        self.assertIn("client_cancelled", [e["event"] for e in self.events()])
+
+    async def test_bare_yes_with_the_quote_in_focus_is_answered_by_code(self):
+        self.setup_chat(focus="R", history=self.asked_history())
+        event, session = await self.run_turn("Да", read(reader.OTHER))
+        self.assertEqual(self.kinds(), ["read"], "модель не видит «да» — не примет его за согласие с ценой")
+        self.assertEqual(event.sent, [f"{self.LEAD}. Если понадобится помощь — пишите"])
+        self.assertEqual(session["status"], "cancelled")
+
+    async def test_no_keeps_the_quote(self):
+        self.setup_chat(history=self.asked_history())
+        await self.run_turn("Нет, пока оставьте", read(reader.OTHER, order_id="E"),
+                            text_resp("Хорошо"))
+        self.assertEqual(db.get_order("R")["status"], "quoted")
+
+    async def test_cancelled_quote_is_out_of_reminders_and_open_orders(self):
+        self.setup_chat(history=self.asked_history())
+        await self.run_turn("Да, отменяйте", read(reader.OTHER, order_id="E"), text_resp("Хорошо"))
+        from bot import scheduler
+        self.assertNotIn("cancelled", scheduler._SILENCE_NUDGE_TEXT_BY_STATUS, "без напоминания о тишине")
+        self.assertNotIn("R", [o["order_id"] for o in db.list_stalled_quotes_and_invoices()])
+        orders = db.list_chat_orders("irina", CHAT)
+        self.assertNotIn("R", [o["order_id"] for o in agent._live_orders(orders)])
+        self.assertTrue(agent._order_is_finished(db.get_order("R")), "уходит в историю при новом заказе")
+
+    def test_what_counts_as_yes(self):
+        for text in ["Да", "да, отменяйте", "Отменяйте", "Нет, не нужен", "ок", "Не актуален уже"]:
+            with self.subTest(text):
+                self.assertTrue(agent._confirms_cancel(text))
+        for text in ["Нет", "Нет, пока оставьте", "Не отменяйте", "Ещё подумаю", "Всё-таки нужен", ""]:
+            with self.subTest(text):
+                self.assertFalse(agent._confirms_cancel(text))
+
+    def test_mark_never_reaches_the_model(self):
+        self.assertNotIn("cancel_confirm",
+                         agent._api_message({"role": "assistant", "content": "x", "cancel_confirm": ["R"]}))
+
+
 if __name__ == "__main__":
     unittest.main()

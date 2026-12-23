@@ -3755,7 +3755,7 @@ All 9 new tests fail without the change. Full suite 783/783.
 
 **Limits.** The quote stays at quoted after «не нужен», and its silence reminder still goes out (#75).
 
-## 75. A client cannot cancel an order at «Названа цена» — OPEN (owner's decision)
+## 75. A client cannot cancel an order at «Названа цена» — FIXED 2026-12-23 (offline tests, not deployed)
 
 **What happens.** «Реферат пока не нужен» is recognised (`client_cancel_request` in the log) but changes
 nothing. The order stays at quoted, stays in the client's open orders and in «Ждём клиента». It gets a
@@ -3781,6 +3781,50 @@ to the owner (comment in `_collect_turn`).
 
 Decide before building: cancel by code on the reader's `cancel_order_ids` alone, or ask «Отменяем расчёт по
 реферату?» first.
+
+**Owner's decision (2026-12-23): confirm first.**
+
+**Fix.**
+- **New status `cancelled`.**
+  - `bot/agent.py`: «отменён клиентом» in `_STATUS_HUMAN`. A new `_CLOSED_STATUSES` (`declined`,
+    `cancelled`) is used by `_live_orders`, `_order_is_finished` (archived at the next new order) and
+    `_SAFE_TO_RESTART_STATUSES`. The stage instruction says: no price, no payment, and
+    `start_new_order` if the client changes their mind.
+  - `bot/control_bot.py`: label «✖️ Отменён клиентом».
+  - `bot/db.py`: a cancelled order no longer uses up the hesitation discount.
+  - The scheduler's silence reminder and «⏳ Ждём клиента» already list only named statuses, so a
+    cancelled order drops out of both.
+  - The Sheet shows the raw code `cancelled`, like the other statuses.
+  - No schema change: `status` is a text column.
+- **Confirm first (`_collect_turn`).**
+  - When the reader reports a cancellation of an order at `quoted` / `discount_offered`, the reply ends
+    with «Отменяем расчёт по заказу «реферат»?» and is marked `cancel_confirm`.
+  - On the next client message, a clear yes closes the order. A yes is «да», «ок», «отменяйте», «нет, не
+    нужен», «не актуален». «Нет», «оставьте», «не отменяйте», «ещё подумаю» and «всё-таки нужен» are not
+    (`_confirms_cancel`).
+  - Repeating «отменяйте» about an order already asked closes it as well. The question is never asked twice.
+  - On closing: `_cancel_quotes` sets the status, returns a referral credit reserved on the order, syncs
+    the Sheet (in a thread), and logs `client_cancelled`. The reply starts with «Хорошо, расчёт по заказу
+    «реферат» отменила.»
+  - A bare «да» while the quoted order is in focus is answered by code («… отменила. Если понадобится
+    помощь — пишите»). The model would read it as agreeing to a price.
+- **Unchanged.** Paid orders still go to an admin. An order still collecting details keeps its existing
+  escalation.
+- **Not built: the admin note.** It needs a notification flag column like `decline_notified`. The staff
+  bot shows the label instead.
+
+**Tests (`tests/test_collect_turn.py`, `ClientCancelsQuote`, 7 tests).**
+- The first cancellation asks and closes nothing.
+- «Да, тема — …» closes the quote, says so, and still saves the topic.
+- A bare «Да» with the quote in focus is answered by code, with no model call.
+- «Нет, пока оставьте» keeps the quote.
+- A cancelled order is out of reminders, «Ждём клиента» and the open orders, and is archived at the next
+  new order.
+- What counts as a yes, and the mark never reaching the model.
+
+6 of the 7 fail without the change («нет» keeps the quote either way). Full suite 790/790.
+
+**Limits.** Only on the code-led path (`COLLECT_HANDLER`). Not checked on the real model or live Telegram.
 
 ---
 
@@ -3822,3 +3866,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #71 and #72 deployed 2026-12-23 ~21:41 MSK (master 0a80ab0; only bot/agent.py changed at runtime; tests 774/774 locally and in a server staging copy; backup /root/predeploy-71-72-20261223-2137). Not yet exercised on live Telegram.
 #73 and #74 fixed 2026-12-23 (offline tests 783/783, not deployed): the referral question is asked once per client and never to a client with a paid order; the «ещё актуален?» question is asked once per quoted order. #75 open: client cancellation of a quoted order needs the owner's decision on the status.
 #73 and #74 deployed 2026-12-23 ~23:27 MSK (master 0ccbe06; bot/agent.py and bot/collect.py changed at runtime; tests 783/783 locally and in a server staging copy; backup /root/predeploy-73-74-20261223-2324). Not yet exercised on live Telegram.
+#75 fixed 2026-12-23 (offline tests 790/790, not deployed): owner chose «confirm first»; a confirmed client cancellation closes a quoted order with the new status `cancelled` («✖️ Отменён клиентом»), with no silence reminder.
