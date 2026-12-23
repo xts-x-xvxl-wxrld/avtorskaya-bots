@@ -2160,7 +2160,7 @@ manual check (`bot/pricing.py` docstring, README «Методичка нужна
   - Tests stay offline with fake files. How well the real model pulls requirements out of real
     methodics can only be judged on live traffic.
 
-## 46. A finished order still counts as open and derails the start of a new order — OPEN
+## 46. A finished order still counts as open and derails the start of a new order — FIXED 2026-12-22 (offline tests, not deployed)
 
 The earlier philosophy essay (completed, final-payment check pending) is still in
 `active_orders`: the new order's card says «Открытых заказов у клиента: 2», and the history got
@@ -2232,6 +2232,31 @@ in the two files) while the delivered philosophy essay was still in focus. The t
 `start_new_order`: the guard worked. **Gap in the fix above:** `_NEW_WORK_REQUEST_RE` misses common
 live phrasings («можно заказать работу», «еще» with «е», «один заказ», bare «Курсовая»); handled by
 the classification call in #51, and generally by #53.
+
+**Fixed (2026-12-22, option B, chosen by the collaborator; offline tests, not deployed).** «Delivered
+and fully paid» = status `completed` (nothing due; `awaiting_final_release` and `revision_*` still
+count as current). New helpers in `bot/agent.py`: `_on_guarantee`, `_display_orders` (live orders
+minus those on guarantee; if no current order is left, all live ones), `_shows_several`.
+`_live_orders` / `_is_multi` are unchanged and still drive routing.
+- Switched to the display set:
+  - history labels «[эссе]» (the main loop and the #60 writer);
+  - `_orders_block`: one current order plus delivered ones gives a short block, «[Сданные работы
+    клиента на гарантии]», one line per delivered order («сдан, на гарантии»), with a pointer to
+    `switch_order` for corrections; two current orders keep the full block, the delivered one
+    included;
+  - `_stale_focus_options`: no «по какой работе?» between one current order and a delivered one;
+    still asks between two current orders, or between two delivered ones when nothing else is open;
+  - staff card (`control_bot._other_orders_lines`): no «Открытых заказов у клиента: 2»; the admin
+    sees «🗂 Другие заказы клиента:» with the delivered order and its stage; only delivered orders
+    give «🗂 Сданных заказов на гарантии у клиента: N».
+- Left on the live set on purpose (routing or clarity):
+  - `_remarks_target`, and the reader / intent / extraction calls, so corrections still reach the
+    delivered order;
+  - payment («Предоплата за курсовую…») and scheduler messages, which name the work when two orders
+    exist (harmless, clearer);
+  - `_paused_scope_note`, since the pause does silence the delivered order too.
+
+Tests: `tests/test_guarantee_display.py` (14). Not checked on the real model or live.
 
 ## 47. Details given before the new order was opened were lost — FIXED 2026-12-16; DEPLOYED 2026-12-16 ~23:25 MSK
 
