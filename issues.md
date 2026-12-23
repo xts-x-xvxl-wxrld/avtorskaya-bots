@@ -3698,7 +3698,7 @@ came, and the order stayed «Названа цена». Only after «Жду ре
 **Limits.** Pattern-based: other wording («Минутку, реквизиты на подходе») passes. Not checked on the real
 model or live Telegram.
 
-## 73. «Вас к нам кто-то порекомендовал?» on every new order, even to a client who already paid — FIXED 2026-12-23 (offline tests, not deployed)
+## 73. «Вас к нам кто-то порекомендовал?» on every new order, even to a client who already paid — FIXED 2026-12-23; DEPLOYED 2026-12-23 ~23:27 MSK
 
 **What happened.** In the evening retests (21:14 and 22:07 MSK) the test client, who has three paid
 orders, was asked the referral question on each new essay. They answered «Нет, я же у вас уже заказывал»
@@ -3727,7 +3727,7 @@ client with a paid order is not "new", and their answer never earns anyone a cre
 
 **Limits.** Only the code-led question (`COLLECT_HANDLER`). Not checked on live Telegram.
 
-## 74. «…заказ «реферат», по которому уже названа цена, Вам ещё актуален?» on every new order — FIXED 2026-12-23 (offline tests, not deployed)
+## 74. «…заказ «реферат», по которому уже названа цена, Вам ещё актуален?» on every new order — FIXED 2026-12-23; DEPLOYED 2026-12-23 ~23:27 MSK
 
 **What happened.** In both evening retests a new essay opened while the реферат sat at «Названа цена».
 Both times Irina appended «Уточните, пожалуйста: заказ «реферат», по которому уже названа цена, Вам ещё
@@ -3821,3 +3821,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #71 and #72 fixed 2026-12-23 (offline tests 774/774, not deployed): found in the evening retest of #64/#66/#67 (#66 PASS, #64 FAIL). The «which order?» question «по какому-то новому заказу…» now holds the file, and a promise of requisites without request_prepayment is retried, then escalated.
 #71 and #72 deployed 2026-12-23 ~21:41 MSK (master 0a80ab0; only bot/agent.py changed at runtime; tests 774/774 locally and in a server staging copy; backup /root/predeploy-71-72-20261223-2137). Not yet exercised on live Telegram.
 #73 and #74 fixed 2026-12-23 (offline tests 783/783, not deployed): the referral question is asked once per client and never to a client with a paid order; the «ещё актуален?» question is asked once per quoted order. #75 open: client cancellation of a quoted order needs the owner's decision on the status.
+#73 and #74 deployed 2026-12-23 ~23:27 MSK (master 0ccbe06; bot/agent.py and bot/collect.py changed at runtime; tests 783/783 locally and in a server staging copy; backup /root/predeploy-73-74-20261223-2324). Not yet exercised on live Telegram.
