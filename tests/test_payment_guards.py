@@ -328,5 +328,59 @@ class DiscountClaim(GuardHarness):
         self.assertEqual(self.events(), [])
 
 
+class RepeatedReply(GuardHarness):
+    """issues.md #68, живой тест 2026-12-23: на тот же вопрос про антиплагиат ушёл тот же ответ слово в слово
+    (12:16 и 12:26), «Принято! Передала замечания исполнителю…» — дважды за минуту."""
+
+    ANTIPLAGIAT = ("Антиплагиат клиент проверяет сам в системе своего вуза. Если процент будет ниже нужного — "
+                   "поднимем его бесплатно до требуемого уровня")
+    REWORDED = "Как и писала выше: проверка — в системе Вашего вуза, а если процент не хватит, поднимем бесплатно."
+    QUESTION = "А антиплагиат кто проверяет?"
+
+    def history(self, *replies):
+        out = []
+        for r in replies:
+            out += [{"role": "user", "content": self.QUESTION}, {"role": "assistant", "content": r}]
+        return out
+
+    def test_detection(self):
+        hist = self.history(self.ANTIPLAGIAT)
+        self.assertEqual(agent._repeats_earlier_reply(self.ANTIPLAGIAT, hist), self.ANTIPLAGIAT)
+        self.assertTrue(agent._repeats_earlier_reply(self.ANTIPLAGIAT.replace("—", "-") + "!", hist), "почти дословно")
+        self.assertTrue(agent._repeats_earlier_reply("[эссе] " + self.ANTIPLAGIAT, hist), "метка заказа не мешает")
+        self.assertIsNone(agent._repeats_earlier_reply(self.REWORDED, hist))
+        self.assertIsNone(agent._repeats_earlier_reply("Хорошо, спасибо!", self.history("Хорошо, спасибо!")),
+                          "короткие ответы законно повторяются")
+        old = self.history(self.ANTIPLAGIAT) + self.history(*[f"Другой ответ номер {i}, достаточно длинный текст"
+                                                              for i in range(agent.REPEAT_LOOKBACK)])
+        self.assertIsNone(agent._repeats_earlier_reply(self.ANTIPLAGIAT, old), "дальше окна не смотрим")
+
+    async def test_live_repeat_is_retried(self):
+        self.seed("in_progress", history=self.history(self.ANTIPLAGIAT))
+        event, _ = await self.run_turn(self.QUESTION, text_resp(self.ANTIPLAGIAT), text_resp(self.REWORDED))
+        self.assertIn("повторяет", self.calls[1]["last_user"])
+        self.assertEqual(event.sent, [self.REWORDED])
+        self.assertEqual([e["event"] for e in self.events()], ["repeat_nudge"])
+
+    async def test_repeat_twice_goes_out_and_is_logged(self):
+        self.seed("in_progress", history=self.history(self.ANTIPLAGIAT))
+        event, session = await self.run_turn(self.QUESTION, text_resp(self.ANTIPLAGIAT), text_resp(self.ANTIPLAGIAT))
+        self.assertEqual(len(self.calls), 2, "один повтор, не больше")
+        self.assertEqual(event.sent, [self.ANTIPLAGIAT])
+        self.assertFalse(session["paused"], "без эскалации")
+        self.assertEqual([e["event"] for e in self.events()], ["repeat_nudge", "repeat_reply_sent"])
+
+    async def test_new_reply_is_untouched(self):
+        self.seed("in_progress", history=self.history(self.ANTIPLAGIAT))
+        event, _ = await self.run_turn(self.QUESTION, text_resp(self.REWORDED))
+        self.assertEqual(event.sent, [self.REWORDED])
+        self.assertEqual(self.events(), [])
+
+    def test_prompt_line_is_safe_to_copy(self):
+        prompt = agent._static_system_prompt()
+        self.assertNotIn("Оригинальность клиент проверяет", prompt)
+        self.assertIn("Оригинальность Вы проверяете сами", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

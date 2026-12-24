@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import difflib
 import json
 import logging
 import os
@@ -172,6 +173,31 @@ _DISCOUNT_CLAIM_RE = re.compile(
     r"|\bс\s+учётом\s+скидки|\bс\s+учетом\s+скидки",
     re.IGNORECASE,
 )
+
+
+# Ответ почти дословно повторяет одно из прежних сообщений Ирины (issues.md #68, после #54): модель берёт
+# готовый текст из переписки. Сравниваем с последними REPEAT_LOOKBACK её сообщениями в чате (все заказы);
+# короткие ответы («Хорошо!») не считаем — они законно повторяются.
+REPEAT_LOOKBACK = 10
+REPEAT_MIN_CHARS = 40
+REPEAT_SIMILARITY = 0.9
+
+
+def _norm_reply(text: str) -> str:
+    return re.sub(r"\s+", " ", _strip_order_labels(text or "").lower().replace("ё", "е")).strip(" .!?…")
+
+
+def _repeats_earlier_reply(text: str | None, messages: list[dict]) -> str | None:
+    """Прежнее сообщение Ирины, которое ответ text повторяет дословно или почти (≥ REPEAT_SIMILARITY), из
+    последних REPEAT_LOOKBACK её сообщений; None — не повторяет или ответ короткий."""
+    new = _norm_reply(text)
+    if len(new) < REPEAT_MIN_CHARS:
+        return None
+    earlier = [m["content"] for m in messages if m.get("role") == "assistant" and isinstance(m.get("content"), str)]
+    for old in reversed(earlier[-REPEAT_LOOKBACK:]):
+        if difflib.SequenceMatcher(None, new, _norm_reply(old)).ratio() >= REPEAT_SIMILARITY:
+            return old
+    return None
 
 
 def _claims_discount(text: str | None) -> list[str]:
@@ -1486,8 +1512,8 @@ def _static_system_prompt() -> str:
   плана (правки формулировок, структуры, логики, аргументации). Смена темы, новые
   разделы или существенное увеличение объёма — это отдельная договорённость, цену на
   неё не называй сам, скажи, что это нужно обсудить отдельно.
-- Оригинальность клиент проверяет сам, в системе антиплагиата своего вуза. Если
-  показатель ниже нужного — поднимаем его до требуемого уровня бесплатно.
+- Оригинальность Вы проверяете сами в системе антиплагиата своего вуза; если показатель
+  окажется ниже нужного — поднимем его до требуемого уровня бесплатно.
 - Гарантия на работу — {guarantee_days} дней с момента передачи готовой работы.
 - Скидка за рекомендации: за каждого приведённого клиента, который оформит и оплатит
   заказ, тот, кто порекомендовал, получает скидку 1000 ₽ на свой следующий заказ (на один
@@ -4074,6 +4100,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     requisites_promise_sent = False     # issues.md #71
     payment_claim_guard_sent = False    # issues.md #44
     discount_claim_sent = False         # issues.md #69
+    repeat_nudge_sent = False           # issues.md #68
     volume_nudge_sent = False
     assumed_volume = None   # (страниц, цена) из последнего calculate_price этого хода, если объём подставлен
     originality_nudge_sent = False
@@ -4112,7 +4139,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
             "nudge": nudge_sent or payment_nudge_sent or price_guard_sent or volume_nudge_sent or originality_nudge_sent
                      or draft_nudge_sent or correction_nudge_sent or stale_nudge_sent
                      or requisites_guard_sent or payment_claim_guard_sent or requisites_promise_sent
-                     or discount_claim_sent,
+                     or discount_claim_sent or repeat_nudge_sent,
             "history_msgs": len(working_messages) - 1,
         }
         try:
@@ -4680,6 +4707,31 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
                 persona_key, chat_id, text[:200],
             )
             text = f"{text.rstrip()}\n\n{_volume_note_reply(pages)}"
+
+        # Ответ почти дословно повторяет прежнее сообщение Ирины (issues.md #68): один повтор с подсказкой;
+        # если опять — ответ уходит как есть (повтор верного ответа лучше, чем звать администратора), в журнал.
+        repeated = None if text == _SAFE_HANDOFF_REPLY else _repeats_earlier_reply(text, session["messages"])
+        if repeated is not None:
+            if not repeat_nudge_sent:
+                repeat_nudge_sent = True
+                usage.record_event("repeat_nudge", usage_meta, snippet=text[:200])
+                logger.warning("repeat_nudge persona=%s chat=%s — ответ повторяет прежнее сообщение: %r",
+                               persona_key, chat_id, text[:200])
+                working_messages.append({"role": "assistant", "content": text})
+                working_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Этот ответ почти дословно повторяет твоё прежнее сообщение — клиент его уже видел. "
+                            "Не повторяй его. Ответь на то новое, что есть в последнем сообщении клиента; если "
+                            "ответ по сути тот же — скажи это коротко и другими словами."
+                        ),
+                    }
+                )
+                continue
+            usage.record_event("repeat_reply_sent", usage_meta, snippet=text[:200])
+            logger.warning("repeat_reply_sent persona=%s chat=%s — повтор и после подсказки, отправлен как есть: %r",
+                           persona_key, chat_id, text[:200])
 
         # Ответ обещает «передать»/«разобраться и вернуться», а escalate_to_admin не вызван
         # (в этом ходу и раньше: после вызова чат уже на паузе) — эскалируем кодом, см.
