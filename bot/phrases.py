@@ -94,7 +94,7 @@ def ack(variant: int = 0) -> str:
 
 
 def price(work_type: str | None, amount: int, credit: int = 0) -> str:
-    """Цена, которую посчитал и сохранил код, — если модель её клиенту не назвала (issues.md #84)."""
+    """Цена, которую посчитал и сохранил код, — если модель её клиенту не назвала (issues.md #88)."""
     text = f"Стоимость {forms(work_type)[1]} — {amount} ₽"
     return f"{text}. В цену уже входит скидка {credit} ₽ за рекомендацию" if credit else text
 

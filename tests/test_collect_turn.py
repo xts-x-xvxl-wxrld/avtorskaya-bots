@@ -234,7 +234,7 @@ class Price(CollectHarness):
         return [e["event"] for e in self.events()]
 
     async def test_code_saves_the_price_and_the_model_only_tells_it(self):
-        """issues.md #84: calculate_price и save_order вызывает код, у модели — один вызов без принуждения."""
+        """issues.md #88: calculate_price и save_order вызывает код, у модели — один вызов без принуждения."""
         event, session = await self.last_field(text_resp("Стоимость курсовой — 7000 ₽ из расчёта 40 страниц"))
         self.assertEqual(self.kinds(), ["read", "chat"], "ни прежнего разбора, ни экстрактора, ни вызовов ради цены")
         self.assertIsNone(self.calls[1]["tool_choice"], "цена сохранена — заставлять вызывать инструмент незачем")

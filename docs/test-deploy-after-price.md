@@ -6,7 +6,7 @@ For the owner: puts the branch on the server, with the new after-price loop swit
 **What reaches whom**
 
 - Your test chat: the new loop with Luna (`AGENT_LOOP=test`, issues.md #87).
-- **Everyone who writes to Irina:** the three fixes #84–#86 (price, corrections, payment amounts). They follow
+- **Everyone who writes to Irina:** the three fixes #85, #86 and #88 (corrections, payment amounts, price). They follow
   `COLLECT_HANDLER`, which is already on. Offline tests pass; they have not run in a live chat yet.
 - Albert and the staff bot keep the old code until they restart. If one restarts by itself it loads the new files, which
   is fine: the loop stays limited to your chat.
@@ -19,36 +19,59 @@ step 6.
 
 ## 1. On your PC (PowerShell, in the repo folder)
 
+First make sure the branch contains everything that is on `master`:
+
+```powershell
+git fetch origin; git log --oneline code-decides..origin/master
+```
+
+This must print **nothing**. If it lists commits, `master` has moved: merge it into `code-decides` and test again first,
+or this deploy would undo what those commits fixed.
+
+Then pack two versions: the branch, and the `master` it is built on (used only for comparison).
+
 ```powershell
 git -c core.autocrlf=false archive --format=tar.gz -o "$env:TEMP\bots-test.tgz" code-decides
 ```
 
 ```powershell
-scp "$env:TEMP\bots-test.tgz" root@SERVER:/root/bots-test.tgz
+git -c core.autocrlf=false archive --format=tar.gz -o "$env:TEMP\bots-base.tgz" origin/master
+```
+
+```powershell
+scp "$env:TEMP\bots-test.tgz" "$env:TEMP\bots-base.tgz" root@SERVER:/root/
 ```
 
 ```powershell
 ssh root@SERVER
 ```
 
-Everything below runs on the server, **in this one session** (it uses the variables `APP`, `NEW` and `CHAT`).
+Everything below runs on the server, **in this one session** (it uses the variables `APP`, `NEW`, `BASE` and
+`CHAT`).
 
-## 2. Unpack next to the live bot and test there
+## 2. Unpack next to the live bot and check
 
 ```bash
-APP=/opt/avtorskaya-bots; NEW=$(mktemp -d /root/bots-test-XXXX); cd $APP
-tar -xzf /root/bots-test.tgz -C $NEW
+APP=/opt/avtorskaya-bots; NEW=$(mktemp -d /root/bots-test-XXXX); BASE=$(mktemp -d /root/bots-base-XXXX); cd $APP
+tar -xzf /root/bots-test.tgz -C $NEW && tar -xzf /root/bots-base.tgz -C $BASE
+```
+
+**The server must run exactly the `master` this branch is built on:**
+
+```bash
+diff -r --strip-trailing-cr -x __pycache__ $BASE/bot $APP/bot && echo "SAME AS MASTER"
+```
+
+Must print only `SAME AS MASTER`. **Anything else: stop.** The server then has code this branch does not know about, and
+installing would silently remove it.
+
+Now run the branch's tests:
+
+```bash
 (cd $NEW && PYTHONDONTWRITEBYTECODE=1 $APP/.venv/bin/python -m unittest discover -s tests 2>&1 | tail -3)
 ```
 
-Must end with `OK`. Then compare with what is live now:
-
-```bash
-diff -rq --strip-trailing-cr -x __pycache__ $APP/bot $NEW/bot
-```
-
-Exactly six lines: `agent.py`, `ai_client.py`, `collect.py`, `phrases.py`, `reader.py` differ, and `turn_loop.py` is
-only in the new folder. Anything else means the server is not on the `master` this branch started from: stop.
+Must end with `OK`.
 
 ## 3. Check the current settings (shows no keys)
 
@@ -163,5 +186,5 @@ If Albert or the staff bot restarted in the meantime, restart them too: `systemc
 
 - The server now runs code that is not in `master`. The next normal deploy from `master` would undo it, so either merge
   the branch or roll back before then.
-- `$NEW`, `/root/bots-test.tgz` and `/root/predeploy-87` can be deleted once you are sure. The last one holds a copy of
+- `$NEW`, `$BASE`, `/root/bots-test.tgz`, `/root/bots-base.tgz` and `/root/predeploy-87` can be deleted once you are sure. The last one holds a copy of
   `.env` with the keys.

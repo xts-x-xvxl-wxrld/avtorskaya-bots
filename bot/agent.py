@@ -256,6 +256,22 @@ def _doubts_price(text: str | None) -> bool:
     return bool(text and _PRICE_DOUBT_RE.search(text) and not _NOT_PRICE_DOUBT_RE.search(text))
 
 
+# 3f) Цена названа на этом же ходу — клиент её ещё не видел и не соглашался (issues.md #84).
+_PRICE_NOT_SEEN_ERROR = (
+    "Клиент ещё не видел цену: она названа только сейчас. request_prepayment не вызывай и реквизиты не пиши — "
+    "назови клиенту цену утвердительно и дождись его ответа."
+)
+
+
+def _price_named_this_turn(session: dict, tools_succeeded: set[str], started_status: str,
+                           started_order: str | None) -> bool:
+    """Цену по заказу в фокусе клиент увидит только в ответе этого хода: заказ сохранён с ценой сейчас
+    (save_order) или ход начался со сбора данных по этому же заказу."""
+    if "save_order" in tools_succeeded:
+        return True
+    return started_status == "collecting" and session.get("order_id") == started_order
+
+
 def _has_discount(orders: list[dict]) -> bool:
     """Хоть у одного из заказов скидка записана кодом (calculate_price / рекомендация). Гарды #69 и #80
     передают только заказ в фокусе: скидка давно закрытого заказа не разрешает обещать её новому (#80)."""
@@ -3525,7 +3541,7 @@ class CollectOutcome:
     lead: str = ""                # «Хорошо, расчёт по … отменила» — прежний цикл начнёт с этого ответ (#75)
     cancel_question: str = ""     # «Отменяем расчёт по …?» — прежний цикл допишет к ответу (#75)
     cancel_ids: list = dc_field(default_factory=list)
-    price_ready: bool = False     # всё для цены известно — цену считает и сохраняет код, до модели (#84)
+    price_ready: bool = False     # всё для цены известно — цену считает и сохраняет код, до модели (#88)
 
 
 _BARE_WORD_RE = re.compile(r"[А-Яа-яЁё]+[!.…]*")
@@ -3977,7 +3993,7 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
                 plan.step = collect.ASK_FIELD
 
     if plan.step == collect.PRICE or (plan.step == collect.ANSWER and not plan.field):
-        # Всё для цены известно — цену считает и сохраняет код в прежнем цикле (_price_by_code, #84),
+        # Всё для цены известно — цену считает и сохраняет код в прежнем цикле (_price_by_code, #88),
         # модель её только называет.
         return CollectOutcome(read_ok=True, opened_new=opened, quote_question=quote_question, quote_ids=quote_ids,
                               price_ready=True, **cancel_kw)
@@ -4276,7 +4292,7 @@ def _persist(persona_key: str, chat_id: int, session: dict) -> None:
 
 def _price_by_code(persona_name: str, persona_key: str, chat_id: int, username: str | None,
                    session: dict) -> list[tuple[str, dict]]:
-    """calculate_price и save_order вместо модели, когда сбор данных закончен (issues.md #84). Возвращает
+    """calculate_price и save_order вместо модели, когда сбор данных закончен (issues.md #88). Возвращает
     выполненные инструменты с результатами — они уходят в сообщения хода, как если бы их вызвала модель.
     Технической теме и цене «вручную» (price=None) заказ не сохраняем: дальше решает модель, как раньше."""
     args = ({}, persona_name, persona_key, chat_id, username, session)
@@ -4570,6 +4586,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     tools_called: set[str] = set()      # какие инструменты уже выполнены в этом ходу (для проверок в конце)
     tools_succeeded: set[str] = set()   # из них — без {"error": ...} в ответе (issues.md #42)
     turn_started_status = session["status"]  # стадия на входе: инструменты внутри хода её меняют
+    turn_started_order = session.get("order_id")
     # Ждал ли оплаты на входе хотя бы один открытый заказ клиента (не обязательно тот, что в фокусе)
     turn_started_awaiting = any(o.get("status") in _AWAITING_PAYMENT_STATUSES for o in orders) \
         or turn_started_status in _AWAITING_PAYMENT_STATUSES
@@ -4582,7 +4599,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     stale_nudge_sent = False
     rate_limit_retries = [_RATE_LIMIT_MAX_RETRIES]
 
-    # Все данные собраны — цену считает и сохраняет код, до модели (issues.md #84): модель только называет её.
+    # Все данные собраны — цену считает и сохраняет код, до модели (issues.md #88): модель только называет её.
     # Раньше модель должна была сама вызвать calculate_price и save_order и могла крутиться, не сохранив цену.
     price_saved: dict | None = None     # ответ save_order, если цену на этом ходу сохранил код
     if (collected_turn is not None and collected_turn.price_ready and session["status"] == "collecting"
@@ -4682,7 +4699,16 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
                 # confirm_payment_sent ещё и vision-запрос к модели) — в поток. Это безопасно:
                 # session принадлежит этому ходу (замок чата), общих dict'ов агента инструменты
                 # не трогают, а SQLite-соединения создаются внутри каждого вызова.
-                if router_decided and tc.function.name == "start_new_order":
+                if tc.function.name == "request_prepayment" and _price_named_this_turn(
+                        session, tools_succeeded, turn_started_status, turn_started_order):
+                    # Цену клиент ещё не видел — она названа на этом же ходу. Без «Подходит?» (#82) модель шла
+                    # сразу к реквизитам: клиент получал предоплату без итоговой цены и без своего согласия
+                    # (живой тест 2026-12-24, issues.md #84). Согласие — только следующим сообщением клиента.
+                    result = {"error": _PRICE_NOT_SEEN_ERROR}
+                    usage.record_event("prepayment_before_quote", usage_meta, snippet=user_text[:200])
+                    logger.warning("prepayment_before_quote persona=%s chat=%s — request_prepayment на ходу, где "
+                                   "цена только названа: отказ", persona_key, chat_id)
+                elif router_decided and tc.function.name == "start_new_order":
                     # Новые заказы этого хода уже решил маршрутизатор (issues.md #53) — второй раз не
                     # открываем и без его решения не открываем.
                     result = ({"ok": True, "note": "новый заказ уже открыт системой и в фокусе — собирай по нему данные"}
@@ -4975,17 +5001,18 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
                     persona_key, chat_id, session["status"], text[:200],
                 )
                 working_messages.append({"role": "assistant", "content": text})
-                working_messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            "В твоём ответе реквизиты для оплаты, но ни один заказ клиента сейчас не ждёт "
+                if _price_named_this_turn(session, tools_succeeded, turn_started_status, turn_started_order):
+                    # Цена названа только сейчас — клиент с ней ещё не соглашался (issues.md #84): не толкаем к
+                    # request_prepayment, а просим одну цену.
+                    hint = ("Клиент ещё не видел цену: она названа только сейчас, и он с ней не соглашался. "
+                            "Реквизиты и предоплату не пиши. Перепиши ответ: только цена, утвердительно, без "
+                            "вопроса «подходит?». Реквизиты будут после ответа клиента.")
+                else:
+                    hint = ("В твоём ответе реквизиты для оплаты, но ни один заказ клиента сейчас не ждёт "
                             "оплаты — такой перевод нельзя будет записать. Реквизиты сама не пиши. Если "
                             "клиент согласился с ценой — вызови request_prepayment прямо сейчас и бери "
-                            "реквизиты и сумму из его ответа. Иначе перепиши ответ без реквизитов."
-                        ),
-                    }
-                )
+                            "реквизиты и сумму из его ответа. Иначе перепиши ответ без реквизитов.")
+                working_messages.append({"role": "user", "content": hint})
                 continue
             usage.record_event("requisites_guard_fallback", usage_meta, snippet=text[:200])
             logger.warning(
@@ -5312,7 +5339,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         reply_text = "Секунду, уточню детали и вернусь с ответом."
 
     # Цена сохранена кодом, а модель её не назвала (сбой, пустой ответ, забыла) — называет код: иначе заказ
-    # стоит на «Названа цена», а клиент её не слышал (issues.md #84). Чат на паузе ведёт администратор.
+    # стоит на «Названа цена», а клиент её не слышал (issues.md #88). Чат на паузе ведёт администратор.
     if (price_saved and not session["paused"] and session.get("order_id") == price_saved["order_id"]
             and session["status"] == "quoted" and session.get("price") is not None
             and not _names_price(reply_text or "", price_saved)):
