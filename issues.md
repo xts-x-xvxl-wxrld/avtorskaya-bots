@@ -2398,7 +2398,7 @@ dropped; the rest of the reply is kept («Хорошо, поняла.»). If not
 «Секунду, уточню детали и вернусь с ответом.» Tests: `tests/test_reply_leaks.py` (the live reply
 replayed). Full suite 504/504. Not verified on the real model.
 
-## 50. An admin cannot close or cancel an order that waits for the client — FIXED 2026-12-24 (offline tests, not deployed)
+## 50. An admin cannot close or cancel an order that waits for the client — FIXED 2026-12-24; DEPLOYED 2026-12-24 ~03:47 MSK
 
 The «⏳ Ждём клиента» card has only «📖 Подробнее», «⏸ Пауза бота», «◀️ Назад», «🏠 Меню». A
 test or abandoned order cannot be closed from the staff bot, so it sits in the list (and gets the
@@ -4008,3 +4008,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #69 fixed 2026-12-24 (offline tests 806/806, not deployed): a reply claiming a discount the client's orders do not have is retried once, then the claim is removed (or the reply replaced and escalated).
 #69 deployed 2026-12-24 ~02:10 MSK (master 3e448c7; only bot/agent.py changed at runtime; tests 806/806 locally and in a server staging copy; backup /root/predeploy-69-20261224-0208). Not yet exercised on live Telegram.
 #50 fixed 2026-12-24 (offline tests 816/816, not deployed): admins can cancel a quoted order from its staff card, after a confirm; the client gets no message.
+#50 deployed 2026-12-24 ~03:47 MSK (master 9548bc3; bot/control_bot.py, bot/agent.py, bot/db.py changed at runtime; tests 816/816 locally and in a server staging copy; backup /root/predeploy-50-20261224-0344). Not yet exercised on live Telegram.
