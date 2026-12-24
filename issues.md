@@ -3676,6 +3676,31 @@ prompt is unchanged, so the provider cache is not affected.
   «А, если не секрет, Вас к нам кто-то порекомендовал?…». The same chat had already answered «Нет, я же у
   вас уже заказывал» on an earlier order. → #73.
 
+**Status 2026-12-24 (items in the order above).**
+- **Typo — FIXED (offline tests, not deployed).** Not in code: «Хорошо / Отлично / Принято» in `phrases.ACKS`
+  are spelled right. The reply came from the model on the code-led path, where the model writes a short line
+  and code adds the next question. Its whole line was the one word «Отличио!». Now, on a non-question turn
+  (`collect.OTHER`), a one-word model line is replaced by the code's own `phrases.ack`. A one-word answer to a
+  client's question («Да!») is kept. Tests: `tests/test_collect_turn.py` `Details` +2.
+- **Discount line — OPEN.** A client-facing wording change; the new wording goes to the owner first.
+- **Payment claim — BY DESIGN (owner, 2026-12-24).** Work starts on the client's word «Оплатил»; the admin
+  checks afterwards on the «Проверьте оплату» card. Not a bug.
+- **Stale card — OPEN, needs the owner's yes.** The card is a one-time push, correct when sent (the order
+  was free then). The bot keeps no ids of sent cards, so updating it after a claim needs a new stored field
+  (a schema change).
+- **Review card not pushed — OPEN,** not yet investigated.
+- **File name — FIXED (offline tests, not deployed).** Writer files were downloaded into one folder per order,
+  and Telethon adds « (1)» when the name is already there (a replaced file, a second correction round). Each
+  file now goes into its own folder (`<order>/<8 hex>/`, or `<order>/corrections/<8 hex>/`) and keeps the
+  writer's name. Paths are stored in the order, so nothing else changes; existing files stay where they are.
+  Discarding a draft file also removes its now-empty folder. Client uploads (`data/uploads/<chat>/`) are not
+  changed: that folder is listed as a whole, and the suffix there reaches only staff. Tests:
+  `tests/test_submit_button.py` `SameFileNameTwice` (2), one existing test updated to the new layout.
+- **Card amount — OPEN,** a data check of the 2026-12-18 test order.
+- **Referral question** — fixed by #73.
+
+Full suite 831/831.
+
 ## Live retest 2026-12-23 evening (Irina, production, after the ~18:22 deploy) — findings
 
 Test chat «Ирина Авторская», 21:05–21:24 MSK. In focus: the delivered курсовая. Also open: the delivered
@@ -4089,3 +4114,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #68 deployed 2026-12-24 ~14:47 MSK (master f0b357a; only bot/agent.py changed at runtime, only bots@irina restarted; tests 825/825 locally and in a server staging copy; backup /root/predeploy-68-20261224-1445). Not yet exercised on live Telegram.
 #69 cause fix 2026-12-24 (offline tests 827/827, not deployed): the state block now tells the model the named price and whether it includes a discount.
 #69 cause fix deployed 2026-12-24 ~15:46 MSK (master 2b38585; only bot/agent.py changed at runtime, only bots@irina restarted; tests 827/827 locally and in a server staging copy; backup /root/predeploy-69b-20261224-1543).
+#70 partly fixed 2026-12-24 (offline tests 831/831, not deployed): one-word model line replaced by the code ack; writer files keep their names (own folder each). Payment-on-word confirmed by design.

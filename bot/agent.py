@@ -3471,6 +3471,9 @@ class CollectOutcome:
     cancel_ids: list = dc_field(default_factory=list)
 
 
+_BARE_WORD_RE = re.compile(r"[А-Яа-яЁё]+[!.…]*")
+
+
 def _writer_task(plan: "collect.Plan") -> str:
     rules = ("Ничего не спрашивай: вопрос по заказу система допишет сама. Не здоровайся. Инструменты не "
              "вызывай. Цены и суммы не называй — стоимость считается, когда известны все данные. Не пиши, "
@@ -3587,6 +3590,10 @@ async def _collect_reply(persona_key: str, persona_name: str, chat_id: int, user
         if answer is None:
             return None, None
         statement = _drop_trailing_question(answer)
+        if plan.step == collect.OTHER and _BARE_WORD_RE.fullmatch(statement.strip()):
+            # Одно слово от модели ничего не добавляет к вопросу кода, а раз она написала «Отличио!»
+            # (issues.md #70) — берём своё «Хорошо/Отлично/Принято». На вопрос клиента (ANSWER) «Да» не трогаем.
+            statement = phrases.ack(len(session["messages"])) + "!"
         if not statement:
             return _with_lead(greeting, answer), None   # весь ответ — встречный вопрос модели: второй не добавляем
         return f"{_with_lead(greeting, statement)}\n\n{question}", plan.field

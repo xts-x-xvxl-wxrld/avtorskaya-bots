@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import time
+import uuid
 from datetime import date, datetime
 from pathlib import Path
 
@@ -1089,8 +1090,14 @@ async def _store_files(order: dict, messages: list, corrections: bool = False) -
     dest_dir = DELIVERABLES_DIR / order["persona"] / order["order_id"]
     if corrections:
         dest_dir = dest_dir / "corrections"
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    return [await m.download_media(file=str(dest_dir)) for m in files], None
+    # У каждого файла своя папка: в общей Telethon дописывал « (1)» к повторному «Работа_v1.docx», и это имя
+    # уходило клиенту (issues.md #70). Пути хранятся в заказе, папку целиком никто не перебирает.
+    paths = []
+    for m in files:
+        own = dest_dir / uuid.uuid4().hex[:8]
+        own.mkdir(parents=True, exist_ok=True)
+        paths.append(await m.download_media(file=str(own)))
+    return paths, None
 
 
 def _finalize_delivery(order: dict, new_paths: list[str], note: str | None) -> None:
@@ -1235,6 +1242,9 @@ def _submit_draft_view(order_id: str, letter: str, payload: dict, intro: bool = 
     return text, buttons
 
 
+_OWN_FILE_DIR_RE = re.compile(r"[0-9a-f]{8}")
+
+
 def _discard_draft_files(paths: list[str] | None) -> None:
     """Удаляет с диска файлы брошенного/отменённого черновика — только внутри
     DELIVERABLES_DIR, и только те, что мы сами скачали в этом черновике."""
@@ -1244,6 +1254,8 @@ def _discard_draft_files(paths: list[str] | None) -> None:
             path = Path(p).resolve()
             if root in path.parents:
                 path.unlink(missing_ok=True)
+                if _OWN_FILE_DIR_RE.fullmatch(path.parent.name) and not any(path.parent.iterdir()):
+                    path.parent.rmdir()   # своя папка файла (issues.md #70), опустела
         except OSError:
             logger.exception("Failed to delete draft file %s", p)
 

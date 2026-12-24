@@ -142,6 +142,22 @@ class Details(CollectHarness):
         self.assertIn("Маркетинг в соцсетях", writer[-1]["content"], "и всё состояние заказа")
         self.assertEqual(session["messages"][-1]["asked"], "deadline")
 
+    async def test_a_one_word_model_reply_is_replaced_by_the_codes_ack(self):
+        """issues.md #70, живой тест 2026-12-23: «Отличио! Подскажите, какая тема у эссе?» — опечатка модели."""
+        self.seed_course()
+        event, session = await self.run_turn("Тема написана в файле", read(reader.OTHER, order_id="C"),
+                                             text_resp("Отличио!"))
+        reply = self.reply(event)
+        self.assertNotIn("Отличио", reply)
+        self.assertRegex(reply, r"^(Хорошо|Отлично|Принято)!\n\n")
+
+    async def test_a_one_word_answer_to_a_question_is_kept(self):
+        self.seed_course()
+        event, _ = await self.run_turn("А презентацию тоже можно?",
+                                       read(reader.QUESTION, order_id="C", question="презентацию можно"),
+                                       text_resp("Да!"))
+        self.assertTrue(self.reply(event).startswith("Да!"))
+
     async def test_models_own_trailing_question_is_replaced_by_the_codes(self):
         """Живая модель (проверка шага 3): «…пару деталей. Подскажите, к какому числу нужен реферат?» —
         вопрос задаёт код, с пометкой, иначе счёт вопросов сбивается."""
