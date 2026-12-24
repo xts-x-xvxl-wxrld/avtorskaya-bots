@@ -3695,7 +3695,10 @@ prompt is unchanged, so the provider cache is not affected.
   (message deleted, unchanged) is logged as a warning and does not affect the claim. Cards sent before the
   deploy have no stored ids and stay as they are. Not in the Google Sheet. Tests:
   `tests/test_payment_card_refresh.py` (7, including the migration).
-- **Review card not pushed — OPEN,** not yet investigated.
+- **Review card not pushed — NOT A BUG.** Server records: the work was submitted at 14:18:22; at 14:19:11–13 the
+  staff bot uploaded the work file to the admins with no send errors, and the order has
+  `deliverable_review_notified=1`. The card goes out on the next 60-second tick of the control loop, so it
+  most likely arrived after the tester looked. The evening submission (21:21) was pushed the same way.
 - **File name — FIXED (offline tests, not deployed).** Writer files were downloaded into one folder per order,
   and Telethon adds « (1)» when the name is already there (a replaced file, a second correction round). Each
   file now goes into its own folder (`<order>/<8 hex>/`, or `<order>/corrections/<8 hex>/`) and keeps the
@@ -3703,10 +3706,15 @@ prompt is unchanged, so the provider cache is not affected.
   Discarding a draft file also removes its now-empty folder. Client uploads (`data/uploads/<chat>/`) are not
   changed: that folder is listed as a whole, and the suffix there reaches only staff. Tests:
   `tests/test_submit_button.py` `SameFileNameTwice` (2), one existing test updated to the new layout.
-- **Card amount — OPEN,** a data check of the 2026-12-18 test order.
+- **Card amount — FIXED (offline tests, not deployed).** The data is right (price 8190, prepayment 4095, the
+  balance claimed on 2026-12-18; the order is `completed` and the card now shows «оплачено 8190 ₽»). On
+  2026-12-23 the order was in corrections, and `FULLY_PAID_STATUSES` held only `awaiting_final_release` and
+  `completed`, so the card fell back to the prepayment. Corrections start only from `completed`, so
+  `revision_requested` and `revision_in_progress` are now fully paid too. Display only. Tests:
+  `tests/test_paid_amount_and_payment_card.py` +2.
 - **Referral question** — fixed by #73.
 
-Full suite 838/838.
+Full suite 840/840.
 
 ## Live retest 2026-12-23 evening (Irina, production, after the ~18:22 deploy) — findings
 
@@ -4123,3 +4131,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #69 cause fix deployed 2026-12-24 ~15:46 MSK (master 2b38585; only bot/agent.py changed at runtime, only bots@irina restarted; tests 827/827 locally and in a server staging copy; backup /root/predeploy-69b-20261224-1543).
 #70 partly fixed 2026-12-24 (offline tests 831/831, not deployed): one-word model line replaced by the code ack; writer files keep their names (own folder each). Payment-on-word confirmed by design.
 #70 stale payment card fixed 2026-12-24 (offline tests 838/838, not deployed): new column active_orders.payment_card_msgs; cards are re-rendered on claim and reassign.
+#70 card amount fixed 2026-12-24 (offline tests 840/840, not deployed): orders in corrections show the full price as paid; the missing review card was the 60 s tick, not a bug.

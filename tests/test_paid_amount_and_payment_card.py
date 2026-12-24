@@ -32,6 +32,16 @@ class PaidAmount(unittest.TestCase):
         for status in ("awaiting_final_release", "completed"):
             self.assertEqual(control_bot._money_line(self.order(status)), "💰 1000 ₽ · оплачено 1000 ₽", status)
 
+    def test_corrections_after_full_payment_show_the_full_price(self):
+        """issues.md #70, живой тест 2026-12-23: курсовая 8190 ₽ на правках — «оплачено 4095 ₽»."""
+        for status in ("revision_requested", "revision_in_progress"):
+            self.assertEqual(control_bot._money_line(self.order(status)), "💰 1000 ₽ · оплачено 1000 ₽", status)
+
+    def test_every_correction_status_counts_as_fully_paid(self):
+        from bot import agent
+        for status in agent._CORRECTION_STATUSES:
+            self.assertIn(status, control_bot.FULLY_PAID_STATUSES)
+
     def test_no_price_falls_back_to_prepayment(self):
         self.assertEqual(control_bot._paid_amount({"status": "completed", "price": None, "prepaid_amount": 500}), 500)
 

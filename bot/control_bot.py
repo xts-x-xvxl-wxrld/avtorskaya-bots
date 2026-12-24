@@ -2518,7 +2518,9 @@ def _client_label(session: dict) -> str:
     return f"{client} · {persona}"
 
 
-FULLY_PAID_STATUSES = ("awaiting_final_release", "completed")
+# Правки бывают только после сдачи и доплаты (agent._CORRECTION_STATUSES начинаются с completed), так что
+# на них тоже оплачена вся цена — раньше карточка показывала одну предоплату (issues.md #70, «оплачено 4095 ₽»).
+FULLY_PAID_STATUSES = ("awaiting_final_release", "completed", "revision_requested", "revision_in_progress")
 
 
 def _paid_amount(session: dict):
