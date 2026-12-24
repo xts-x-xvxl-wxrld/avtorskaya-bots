@@ -425,7 +425,9 @@ class DiscountOffer(GuardHarness):
 
     LIVE = "Понимаю. Могу предложить разовую скидку на первый заказ — пересчитаю цену?"
     GOOD = f"Понимаю. Это наша обычная цена — подходит ли Вам {BASE} ₽?"
-    HESITATE = "Ой, дороговато…"
+    # «Ой, дороговато…» теперь сразу ведёт к вызову инструмента кодом (#83, DiscountToolByCode). Гард #80 —
+    # на случай, когда модель предлагает скидку без сомнения клиента в цене.
+    HESITATE = "Хм, надо подумать"
 
     def setUp(self):
         super().setUp()
@@ -465,12 +467,14 @@ class DiscountOffer(GuardHarness):
         self.assertEqual(event.sent, [SAFE])
         self.assertTrue(session["paused"])
 
-    async def test_after_the_tool_the_reply_is_not_checked(self):
-        """Инструмент на этом ходу уже решил про скидку — ответ по его результату не трогаем."""
+    async def test_after_a_refusing_tool_an_offer_is_still_caught(self):
+        """issues.md #83: инструмент скидку не дал (повторный клиент) — предлагать её всё равно нельзя."""
+        seed_old_discounted_order()
         reply = "Могу предложить скидку — пересчитаю цену."
-        event, _ = await self.run_turn(self.HESITATE, tool_resp("offer_decline_discount"), text_resp(reply))
-        self.assertNotIn("discount_offer_nudge", [e["event"] for e in self.events()])
-        self.assertEqual(event.sent, [reply])
+        event, _ = await self.run_turn(self.HESITATE, tool_resp("offer_decline_discount"), text_resp(reply),
+                                       text_resp(self.GOOD))
+        self.assertIn("discount_offer_nudge", [e["event"] for e in self.events()])
+        self.assertEqual(event.sent, [self.GOOD])
 
     async def test_old_order_discount_does_not_switch_it_off(self):
         """Ретест 2026-12-24: «Могу пересчитать со скидкой для первого заказа. Проверить?» ушло, потому что
@@ -487,6 +491,62 @@ class DiscountOffer(GuardHarness):
         event, _ = await self.run_turn(self.HESITATE, text_resp(self.LIVE))
         self.assertEqual(event.sent, [self.LIVE])
         self.assertEqual(self.events(), [])
+
+
+class DiscountToolByCode(GuardHarness):
+    """issues.md #83: на сомнение в названной цене offer_decline_discount вызывает код, до модели. Живые тесты
+    2026-12-24: модель на «Ой, дороговато…» трижды сама предлагала скидку вместо вызова инструмента."""
+
+    HESITATE = "Ой, дороговато…"
+
+    def setUp(self):
+        super().setUp()
+        self.seed("quoted", price=BASE, prepaid_amount=None, order_id="irina-4242-1")
+
+    def test_doubts(self):
+        for text in [self.HESITATE, "Ой, дороговато за реферат…", "А можно подешевле?", "Есть скидка?",
+                     "Многовато для меня", "Не потяну такую сумму", "У меня бюджет 8000 рублей"]:
+            with self.subTest(text):
+                self.assertTrue(agent._doubts_price(text))
+        for text in [None, "", "Хорошо, подходит. Как оплатить?", "Недорого, беру", "Без скидки нормально",
+                     "Дороговато, но давайте оплачу", "Когда будет готово?", "Хм, надо подумать"]:
+            with self.subTest(text):
+                self.assertFalse(agent._doubts_price(text))
+
+    async def test_new_client_gets_the_tool_result_before_the_model_writes(self):
+        reply = "Понимаю! Могу сделать скидку 10% на первый заказ."
+        event, session = await self.run_turn(self.HESITATE, text_resp(reply))
+        self.assertEqual(len(self.calls), 1, "одного вызова модели хватает")
+        self.assertIn('"discount_amount"', self.calls[0]["last_tool"], "результат инструмента модель видит сразу")
+        self.assertEqual(session["status"], "discount_offered")
+        self.assertEqual(session["discount_type"], "decline_offer")
+        self.assertLess(session["price"], BASE)
+        self.assertEqual(event.sent, [reply], "скидка записана кодом — о ней можно говорить")
+        self.assertEqual([e["event"] for e in self.events()], ["discount_tool_by_code"])
+
+    async def test_returning_client_is_refused_and_an_offer_is_caught(self):
+        seed_old_discounted_order()
+        offer = "Понимаю. Могу предложить разовую скидку на первый заказ — пересчитаю цену?"
+        good = f"Это наша обычная цена — {BASE} ₽."
+        event, session = await self.run_turn(self.HESITATE, text_resp(offer), text_resp(good))
+        self.assertIn("Скидки по этому заказу нет", self.calls[0]["last_tool"])
+        self.assertEqual(session["status"], "discount_offered")
+        self.assertEqual(session["price"], BASE)
+        self.assertEqual(event.sent, [good])
+        self.assertEqual([e["event"] for e in self.events()], ["discount_tool_by_code", "discount_offer_nudge"])
+
+    async def test_agreement_is_not_a_doubt(self):
+        reply = "Хорошо, договорились"
+        event, session = await self.run_turn("Дороговато, но давайте оплачу", text_resp(reply))
+        self.assertNotIn("discount_tool_by_code", [e["event"] for e in self.events()])
+        self.assertEqual(session["status"], "quoted")
+
+    async def test_only_at_the_quoted_stage(self):
+        db.save_order_state("irina-4242-1", status="discount_offered")
+        reply = f"Понимаю. Цена остаётся {BASE} ₽."
+        event, session = await self.run_turn(self.HESITATE, text_resp(reply))
+        self.assertNotIn("discount_tool_by_code", [e["event"] for e in self.events()])
+        self.assertEqual(self.calls[0]["last_tool"], "")
 
 
 if __name__ == "__main__":
