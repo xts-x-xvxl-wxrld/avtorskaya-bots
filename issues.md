@@ -3676,6 +3676,54 @@ prompt is unchanged, so the provider cache is not affected.
   «А, если не секрет, Вас к нам кто-то порекомендовал?…». The same chat had already answered «Нет, я же у
   вас уже заказывал» on an earlier order. → #73.
 
+**Status 2026-12-24 (items in the order above).**
+- **Typo — FIXED (offline tests, not deployed).** Not in code: «Хорошо / Отлично / Принято» in `phrases.ACKS`
+  are spelled right. The reply came from the model on the code-led path, where the model writes a short line
+  and code adds the next question. Its whole line was the one word «Отличио!». Now, on a non-question turn
+  (`collect.OTHER`), a one-word model line is replaced by the code's own `phrases.ack`. A one-word answer to a
+  client's question («Да!») is kept. Tests: `tests/test_collect_turn.py` `Details` +2.
+- **Discount line — FIXED (offline tests, not deployed; wording approved by the owner 2026-12-24).** The source
+  was the note `offer_decline_discount` returns when no discount is due: «Скидки нет: разовая скидка бывает
+  только на первый заказ, а по этому заказу она не положена…». The model passed «не положена» on to a client
+  who never asked for a discount. New note: «Скидки по этому заказу нет, цена остаётся прежней. Если клиент
+  сам не просил скидку — о скидке не упоминай вовсе: спокойно скажи, что это наша обычная цена, и спроси,
+  подходит ли. Если просил — коротко скажи, что на этот заказ скидку сделать не можем. Если клиент всё равно
+  недоволен ценой — вызови escalate_to_admin.» Prices and discount rules unchanged; the referral note is
+  unchanged. Test: `tests/test_discount_rules.py` (the note assertion updated to the new wording). Not checked
+  on the real model.
+- **Payment claim — BY DESIGN (owner, 2026-12-24).** Work starts on the client's word «Оплатил»; the admin
+  checks afterwards on the «Проверьте оплату» card. Not a bug.
+- **Stale card — FIXED (offline tests, not deployed; owner's yes to the column 2026-12-24).** The card is a
+  one-time push, correct when sent (the order was free then), and was never updated. New column
+  `active_orders.payment_card_msgs` (JSON `[[chat_id, message_id], …]`, default `[]`, added automatically on
+  start; existing orders get `[]`). `_notify_payment_reviews` stores the ids of the cards it sends (only a
+  card that fits one message). `_refresh_payment_cards` re-renders them after `_apply_claim` and
+  `_apply_reassign`, so they show the writer (or «🆓 Свободен» again after «↩️ В свободные»), with the same
+  buttons. After «⏸ Оплаты нет» the ids are cleared, so the stamped card is never turned back. A failed edit
+  (message deleted, unchanged) is logged as a warning and does not affect the claim. Cards sent before the
+  deploy have no stored ids and stay as they are. Not in the Google Sheet. Tests:
+  `tests/test_payment_card_refresh.py` (7, including the migration).
+- **Review card not pushed — NOT A BUG.** Server records: the work was submitted at 14:18:22; at 14:19:11–13 the
+  staff bot uploaded the work file to the admins with no send errors, and the order has
+  `deliverable_review_notified=1`. The card goes out on the next 60-second tick of the control loop, so it
+  most likely arrived after the tester looked. The evening submission (21:21) was pushed the same way.
+- **File name — FIXED (offline tests, not deployed).** Writer files were downloaded into one folder per order,
+  and Telethon adds « (1)» when the name is already there (a replaced file, a second correction round). Each
+  file now goes into its own folder (`<order>/<8 hex>/`, or `<order>/corrections/<8 hex>/`) and keeps the
+  writer's name. Paths are stored in the order, so nothing else changes; existing files stay where they are.
+  Discarding a draft file also removes its now-empty folder. Client uploads (`data/uploads/<chat>/`) are not
+  changed: that folder is listed as a whole, and the suffix there reaches only staff. Tests:
+  `tests/test_submit_button.py` `SameFileNameTwice` (2), one existing test updated to the new layout.
+- **Card amount — FIXED (offline tests, not deployed).** The data is right (price 8190, prepayment 4095, the
+  balance claimed on 2026-12-18; the order is `completed` and the card now shows «оплачено 8190 ₽»). On
+  2026-12-23 the order was in corrections, and `FULLY_PAID_STATUSES` held only `awaiting_final_release` and
+  `completed`, so the card fell back to the prepayment. Corrections start only from `completed`, so
+  `revision_requested` and `revision_in_progress` are now fully paid too. Display only. Tests:
+  `tests/test_paid_amount_and_payment_card.py` +2.
+- **Referral question** — fixed by #73.
+
+Full suite 840/840.
+
 ## Live retest 2026-12-23 evening (Irina, production, after the ~18:22 deploy) — findings
 
 Test chat «Ирина Авторская», 21:05–21:24 MSK. In focus: the delivered курсовая. Also open: the delivered
@@ -4089,3 +4137,7 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #68 deployed 2026-12-24 ~14:47 MSK (master f0b357a; only bot/agent.py changed at runtime, only bots@irina restarted; tests 825/825 locally and in a server staging copy; backup /root/predeploy-68-20261224-1445). Not yet exercised on live Telegram.
 #69 cause fix 2026-12-24 (offline tests 827/827, not deployed): the state block now tells the model the named price and whether it includes a discount.
 #69 cause fix deployed 2026-12-24 ~15:46 MSK (master 2b38585; only bot/agent.py changed at runtime, only bots@irina restarted; tests 827/827 locally and in a server staging copy; backup /root/predeploy-69b-20261224-1543).
+#70 partly fixed 2026-12-24 (offline tests 831/831, not deployed): one-word model line replaced by the code ack; writer files keep their names (own folder each). Payment-on-word confirmed by design.
+#70 stale payment card fixed 2026-12-24 (offline tests 838/838, not deployed): new column active_orders.payment_card_msgs; cards are re-rendered on claim and reassign.
+#70 card amount fixed 2026-12-24 (offline tests 840/840, not deployed): orders in corrections show the full price as paid; the missing review card was the 60 s tick, not a bug.
+#70 discount line fixed 2026-12-24 (offline tests 840/840, not deployed): the no-discount note no longer says «не положена»; no discount talk unless the client asked.

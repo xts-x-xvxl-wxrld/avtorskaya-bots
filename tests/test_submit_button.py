@@ -293,7 +293,8 @@ class RevisionReplyFlow(SubmitButtonBase):
         await control_bot._submit_start(WRITER, "r", ORDER)
         await control_bot._submit_collect(FakeEvent(), [FakeMessage("fixed.docx")], "")
         self.assertIsNone(await control_bot._submit_confirm(WRITER, ORDER))
-        self.assertEqual(Path(self.order()["worker_reply_paths"][0]).parent.name, "corrections")
+        # С #70 у каждого файла своя папка внутри corrections
+        self.assertEqual(Path(self.order()["worker_reply_paths"][0]).parent.parent.name, "corrections")
 
     async def test_empty_reply_is_refused(self):
         self.seed(status="revision_in_progress")
@@ -579,6 +580,31 @@ class PendingInputPayload(SubmitButtonBase):
         conn.commit()
         conn.close()
         self.assertEqual(db.get_pending_admin_input(5), {"kind": "reject_delivery", "order_id": "o1", "payload": None})
+
+
+
+class SameFileNameTwice(SubmitButtonBase):
+    """issues.md #70, живой тест 2026-12-23: клиенту ушёл «Работа_v1 (1).docx». В общей папке заказа Telethon
+    дописывает « (1)» к повторному имени; у каждого файла теперь своя папка, и имя остаётся как у исполнителя."""
+
+    async def test_second_upload_keeps_its_name_and_does_not_overwrite(self):
+        order = {"persona": "irina", "order_id": ORDER}
+        first, _ = await control_bot._store_files(order, [FakeMessage("Работа_v1.docx")])
+        second, _ = await control_bot._store_files(order, [FakeMessage("Работа_v1.docx")], corrections=True)
+        third, _ = await control_bot._store_files(order, [FakeMessage("Работа_v1.docx")])
+        paths = first + second + third
+        self.assertEqual([Path(p).name for p in paths], ["Работа_v1.docx"] * 3)
+        self.assertEqual(len(set(paths)), 3, "файлы не затирают друг друга")
+        root = control_bot.DELIVERABLES_DIR.resolve()
+        self.assertTrue(all(root in Path(p).resolve().parents for p in paths), "всё внутри папки сдачи")
+
+    def test_discarded_file_takes_its_empty_folder_with_it(self):
+        own = control_bot.DELIVERABLES_DIR / "irina" / ORDER / "0a1b2c3d"
+        own.mkdir(parents=True)
+        (own / "Работа_v1.docx").write_bytes(b"x")
+        control_bot._discard_draft_files([str(own / "Работа_v1.docx")])
+        self.assertFalse(own.exists())
+        self.assertTrue(own.parent.exists(), "папка заказа остаётся")
 
 
 if __name__ == "__main__":
