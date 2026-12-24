@@ -103,7 +103,11 @@ class HesitationOnlyOnFirstOrder(Base):
         self.assertEqual(saved["price"], 7000)
         offer, pay = self.hesitate_then_pay(session)
         self.assertEqual(offer["price"], 7000, "на повторный заказ скидки за сомнение нет")
-        self.assertIn("только на первый заказ", offer["note"])
+        # issues.md #70: без причины («только на первый заказ») и без «не положена» — модель пересказывала это
+        # клиенту, который скидку не просил
+        self.assertIn("Если клиент сам не просил скидку — о скидке не упоминай вовсе", offer["note"])
+        self.assertIn("на этот заказ скидку сделать не можем", offer["note"])
+        self.assertNotIn("не положена", offer["note"])
         self.assertIn("escalate_to_admin", offer["note"])
         self.assertEqual(pay["amount"], 3500)
         self.assertEqual(session["status"], "awaiting_prepayment")

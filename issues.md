@@ -3682,7 +3682,15 @@ prompt is unchanged, so the provider cache is not affected.
   and code adds the next question. Its whole line was the one word «Отличио!». Now, on a non-question turn
   (`collect.OTHER`), a one-word model line is replaced by the code's own `phrases.ack`. A one-word answer to a
   client's question («Да!») is kept. Tests: `tests/test_collect_turn.py` `Details` +2.
-- **Discount line — OPEN.** A client-facing wording change; the new wording goes to the owner first.
+- **Discount line — FIXED (offline tests, not deployed; wording approved by the owner 2026-12-24).** The source
+  was the note `offer_decline_discount` returns when no discount is due: «Скидки нет: разовая скидка бывает
+  только на первый заказ, а по этому заказу она не положена…». The model passed «не положена» on to a client
+  who never asked for a discount. New note: «Скидки по этому заказу нет, цена остаётся прежней. Если клиент
+  сам не просил скидку — о скидке не упоминай вовсе: спокойно скажи, что это наша обычная цена, и спроси,
+  подходит ли. Если просил — коротко скажи, что на этот заказ скидку сделать не можем. Если клиент всё равно
+  недоволен ценой — вызови escalate_to_admin.» Prices and discount rules unchanged; the referral note is
+  unchanged. Test: `tests/test_discount_rules.py` (the note assertion updated to the new wording). Not checked
+  on the real model.
 - **Payment claim — BY DESIGN (owner, 2026-12-24).** Work starts on the client's word «Оплатил»; the admin
   checks afterwards on the «Проверьте оплату» card. Not a bug.
 - **Stale card — FIXED (offline tests, not deployed; owner's yes to the column 2026-12-24).** The card is a
@@ -4132,3 +4140,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #70 partly fixed 2026-12-24 (offline tests 831/831, not deployed): one-word model line replaced by the code ack; writer files keep their names (own folder each). Payment-on-word confirmed by design.
 #70 stale payment card fixed 2026-12-24 (offline tests 838/838, not deployed): new column active_orders.payment_card_msgs; cards are re-rendered on claim and reassign.
 #70 card amount fixed 2026-12-24 (offline tests 840/840, not deployed): orders in corrections show the full price as paid; the missing review card was the 60 s tick, not a bug.
+#70 discount line fixed 2026-12-24 (offline tests 840/840, not deployed): the no-discount note no longer says «не положена»; no discount talk unless the client asked.
