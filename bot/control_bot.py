@@ -59,7 +59,7 @@ STATUS_LABELS = {
     "revision_requested": ("🔧", "Правки переданы исполнителю"),
     "revision_in_progress": ("🔧", "Правки в работе"),
     "declined": ("🚫", "Отказано (техническая тема)"),
-    "cancelled": ("✖️", "Отменён клиентом"),   # клиент подтвердил отмену расчёта (issues.md #75)
+    "cancelled": ("✖️", "Отменён"),   # отмена расчёта клиентом (issues.md #75) или админом (#50)
 }
 
 # Сколько элементов было на странице старой списочной навигации (до #40): кнопки
@@ -2879,12 +2879,15 @@ def _order_actions(session: dict, ctx: str | None) -> list[list]:
     """Кнопки админа на карточке заказа — только те, что сейчас имеют смысл:
     «👉 Передать» (есть работа для исполнителя), «↩️ В свободные» (взят, не сдан, не на
     правках — правки в свободные не вернуть), «⏸ Пауза бота» / «▶️ Включить бота» (весь чат
-    клиента), «💸 Исполнителю оплачено» (работа одобрена, выплата не отмечена)."""
+    клиента), «💸 Исполнителю оплачено» (работа одобрена, выплата не отмечена), «✖️ Отменить заказ»
+    (названа цена, реквизиты ещё не отправлены — issues.md #50)."""
     order_id = session.get("order_id")
     if not order_id:
         return []
     status = session.get("status")
     first, second = [], []
+    if status in agent._QUOTE_STATUSES:
+        first += _inline("✖️ Отменить заказ", _odata("cx", ctx, order_id))
     if status in _REASSIGNABLE_STATUSES:
         first += _inline("👉 Передать", _odata("pk", ctx, order_id))
         if session.get("claimed_by") and status == "in_progress" and not session.get("delivered_at"):
@@ -2896,6 +2899,35 @@ def _order_actions(session: dict, ctx: str | None) -> list[list]:
     if _writer_due(session) > 0:
         second += _inline("💸 Исполнителю оплачено", _odata("pw", ctx, order_id))
     return [row for row in (first, second) if row]
+
+
+ADMIN_CANCEL_REFUSED = "Отменить можно только заказ, по которому названа цена и реквизиты ещё не отправлены."
+
+
+def _persona_display_name(persona: str) -> str:
+    """Имя персоны, как его пишет в таблицу сам процесс персоны (userbot: IRINA_NAME и т.п.)."""
+    return os.environ.get(f"{persona.upper()}_NAME") or PERSONA_LABELS.get(persona) or persona.capitalize()
+
+
+def _apply_admin_cancel(order_id: str, actor_id: int) -> bool:
+    """Отмена заказа админом (issues.md #50) — той же функцией, что и отмена клиентом (#75): статус
+    cancelled, кредит рекомендателя возвращается, строка в таблице обновляется. Если заказ был в
+    фокусе чата — фокус на следующий открытый заказ клиента (как #76). Блокирующая (Sheets) — через
+    asyncio.to_thread. False — заказ уже не в статусе с названной ценой."""
+    order = db.get_order(order_id)
+    if order is None or order.get("status") not in agent._QUOTE_STATUSES:
+        return False
+    persona, chat_id = order["persona"], order["chat_id"]
+    orders = db.list_chat_orders(persona, chat_id)
+    done = agent._cancel_quotes(persona, _persona_display_name(persona), chat_id, order.get("tg_username"),
+                                {}, [order_id], by="admin", actor_id=actor_id)
+    if not done:
+        return False
+    if order.get("focus_order_id") == order_id:
+        nxt = agent._focus_after_cancel(orders, done)
+        if nxt:
+            db.move_focus(persona, chat_id, order_id, nxt)
+    return True
 
 
 def _hand_over_buttons(order_id: str) -> list[list]:
@@ -3793,6 +3825,30 @@ def run_control_bot() -> None:
             view_text, rows = await _order_done_view(client, order_id, ctx,
                                                      "📨 Напоминание клиенту поставлено в очередь", sender_id)
             await event.edit(view_text, buttons=rows)
+            return
+
+        if action in ("cx", "ycx"):
+            # «✖️ Отменить заказ» (issues.md #50): только пока названа цена — реквизиты не ушли,
+            # денег нет. Клиенту ничего не пишем (сообщений не в ответ на его — нельзя).
+            if order["status"] not in agent._QUOTE_STATUSES:
+                await event.answer(ADMIN_CANCEL_REFUSED, alert=True)
+                return
+            if action == "cx":
+                await event.answer()
+                persona = PERSONA_LABELS.get(order["persona"], order["persona"])
+                question = ("✖️ Отменить заказ? Он закроется со статусом «Отменён» и уйдёт из «Ждём клиента», "
+                            "напоминаний клиенту по нему больше не будет. Клиенту ничего не отправится; "
+                            f"если он напишет снова, «{persona}» увидит, что заказ отменён.")
+                text, rows = _confirm_view(order, ctx, question, "✅ Да, отменить", _odata("ycx", ctx, order_id),
+                                           await _claimant_names(client, order))
+                await event.edit(text, buttons=rows)
+                return
+            if not await asyncio.to_thread(_apply_admin_cancel, order_id, sender_id):
+                await event.answer(ADMIN_CANCEL_REFUSED, alert=True)
+                return
+            await event.answer()
+            text, rows = await _order_done_view(client, order_id, ctx, "✖️ Заказ отменён", sender_id)
+            await event.edit(text, buttons=rows)
             return
 
         if action in ("pz", "rs"):

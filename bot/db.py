@@ -896,6 +896,24 @@ def archive_order(persona: str, chat_id: int, session: dict) -> None:
         conn.close()
 
 
+def move_focus(persona: str, chat_id: int, from_order_id: str, to_order_id: str) -> bool:
+    """Фокус чата с заказа from_order_id на to_order_id — только если фокус всё ещё на from_order_id
+    (бот команды отменил заказ в фокусе, issues.md #50). Точечная запись строки чата; row_version
+    растёт, как при любой записи. False — фокус уже другой."""
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            "UPDATE sessions SET focus_order_id=?, focus_set_at=?, row_version=row_version+1, row_written_by=?, "
+            "row_written_at=? WHERE persona=? AND chat_id=? AND focus_order_id=?",
+            (to_order_id, now, _writer_name(), now, persona, chat_id, from_order_id),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
 def list_past_orders(persona: str, chat_id: int, limit: int = 5) -> list[dict]:
     """Most recent archived orders for this client, newest first — used to give the
     model a short, factual memory of this client's order history (see agent.py)."""
