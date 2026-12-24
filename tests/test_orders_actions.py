@@ -94,10 +94,10 @@ class ActionButtons(OrdersBase):
         self.assertIn(f"o:rs:a0:{ORDER}", data)
         self.assertNotIn(f"o:pz:a0:{ORDER}", data)
 
-    def test_waiting_for_client_card_has_only_pause(self):
+    def test_waiting_for_client_card_has_cancel_and_pause(self):
         self.seed(status="quoted", price=5000)
         data = [d for d in self.card_data("stalled") if d.startswith("o:")]
-        self.assertEqual(data, [f"o:pz:s0:{ORDER}"])
+        self.assertEqual(data, [f"o:cx:s0:{ORDER}", f"o:pz:s0:{ORDER}"])
 
     def test_free_order_admin_gets_actions_writer_does_not(self):
         self.seed()

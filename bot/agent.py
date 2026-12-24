@@ -945,9 +945,10 @@ _STATUS_HUMAN = {
     "revision_requested": "правки переданы исполнителю",
     "revision_in_progress": "исполнитель вносит правки",
     "declined": "отказ (техническая тема)",
-    "cancelled": "отменён клиентом",
+    "cancelled": "отменён",
 }
-# Заказ закрыт без работы: отказ по технической теме или отмена клиентом расчёта (issues.md #75).
+# Заказ закрыт без работы: отказ по технической теме или отмена расчёта — клиентом (issues.md #75)
+# или админом из бота команды (#50).
 _CLOSED_STATUSES = ("declined", "cancelled")
 # Где заказ, данные которого ещё можно менять через update_order / save_order / decline_order.
 _EDITABLE_STATUSES = ("collecting", "quoted", "discount_offered")
@@ -1369,7 +1370,7 @@ def _state_block(persona_name: str, greeted: bool, collected: dict, status: str,
             "принимаются; если давит, угрожает или требует что-то ещё — escalate_to_admin."
         ),
         "cancelled": (
-            "Клиент отменил этот заказ: расчёт больше не действует. Цену по нему не называй и оплату "
+            "Этот заказ отменён: расчёт больше не действует. Цену по нему не называй и оплату "
             "не запрашивай. Если клиент передумал и снова хочет эту работу — вызови start_new_order и "
             "веди сбор данных заново."
         ),
@@ -3300,8 +3301,10 @@ def _pending_cancel_confirm(messages: list[dict]) -> list[str]:
 
 
 def _cancel_quotes(persona_key: str, persona_name: str, chat_id: int, username: str | None,
-                   session: dict, order_ids: list[str], turn_id: str | None = None) -> list[str]:
-    """Закрывает заказы с названной ценой, отмену которых клиент подтвердил (#75): статус cancelled,
+                   session: dict, order_ids: list[str], turn_id: str | None = None,
+                   by: str = "client", actor_id: int | None = None) -> list[str]:
+    """Закрывает заказы с названной ценой, отмену которых клиент подтвердил (#75) или которые админ
+    отменил кнопкой в боте команды (#50, by="admin", actor_id — кто нажал): статус cancelled,
     кредит рекомендателя, списанный на заказ, возвращается, строка в таблице обновляется. Блокирующие
     вызовы (Sheets) — запускать через asyncio.to_thread."""
     done = []
@@ -3316,9 +3319,11 @@ def _cancel_quotes(persona_key: str, persona_name: str, chat_id: int, username: 
         if order is not session:
             db.save_order_state(oid, **changes)
         sync_order_to_sheet(persona_name, chat_id, username, order)
-        logger.info("client_cancelled persona=%s chat=%s order=%s", persona_key, chat_id, oid)
-        usage.record_event("client_cancelled", {"persona": persona_key, "chat_id": chat_id, "turn": turn_id,
-                                                "status": "cancelled"}, order=oid)
+        logger.info("%s_cancelled persona=%s chat=%s order=%s", by, persona_key, chat_id, oid)
+        meta = {"persona": persona_key, "chat_id": chat_id, "turn": turn_id, "status": "cancelled"}
+        if actor_id is not None:
+            meta["actor"] = actor_id
+        usage.record_event(f"{by}_cancelled", meta, order=oid)
         done.append(oid)
     return done
 

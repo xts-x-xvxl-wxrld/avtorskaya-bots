@@ -2398,11 +2398,35 @@ dropped; the rest of the reply is kept («Хорошо, поняла.»). If not
 «Секунду, уточню детали и вернусь с ответом.» Tests: `tests/test_reply_leaks.py` (the live reply
 replayed). Full suite 504/504. Not verified on the real model.
 
-## 50. An admin cannot close or cancel an order that waits for the client — OPEN
+## 50. An admin cannot close or cancel an order that waits for the client — FIXED 2026-12-24 (offline tests, not deployed)
 
 The «⏳ Ждём клиента» card has only «📖 Подробнее», «⏸ Пауза бота», «◀️ Назад», «🏠 Меню». A
 test or abandoned order cannot be closed from the staff bot, so it sits in the list (and gets the
 automatic `quoted` reminder). Minor; belongs with the #40 staff bot work.
+
+**Fix (2026-12-24).** Owner's decision: only orders with a price named and no requisites sent yet
+(`quoted`, `discount_offered`) can be cancelled. After `awaiting_prepayment` a late payment
+screenshot on a cancelled order would no longer be treated as a payment proof and would land in the
+general uploads that writers see (#2, #11); `awaiting_final_payment` means money was taken.
+- Admin cards (`_order_actions`) get «✖️ Отменить заказ» for those two statuses. It goes through a
+  confirm screen («✅ Да, отменить» / «✖ Отмена») like «↩️ В свободные». Writers are refused at the
+  handler, as for every order action.
+- The cancel runs through `agent._cancel_quotes`, the same function as a client's cancel (#75):
+  status `cancelled`, a used referral credit goes back, the sheet row updates. The new
+  `by="admin"` / `actor_id` arguments make the log line and the usage event `admin_cancelled`
+  (with who pressed) instead of `client_cancelled`.
+- If the cancelled order was in the chat's focus, focus moves to the newest order still open
+  (`_focus_after_cancel`, as in #76) with a new point write, `db.move_focus`, which changes only the
+  focus columns and only if the focus is still on that order.
+- Nothing is sent to the client (rule: no messages that are not replies). The order leaves «Ждём
+  клиента» and the silence reminders.
+- Wording: the status is now «Отменён» everywhere (staff label, the order list in the model's state
+  block) and the stage instruction says «Этот заказ отменён» instead of «Клиент отменил этот заказ»,
+  so the persona never tells a client they cancelled an order they did not.
+- Known risk: a click that lands while Irina is mid-turn in that chat can be overwritten by her save
+  (the cross-process race of #20); it would show up in `lost_updates.jsonl`.
+- Tests: `tests/test_admin_cancel.py` (10); `tests/test_orders_actions.py` now expects the cancel
+  button on a quoted card.
 
 ## Live tests 2026-12-16 (Irina, production) — findings
 
@@ -3983,3 +4007,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #78 deployed 2026-12-24 ~01:10 MSK (master 75ae440; only bot/agent.py changed at runtime; tests 800/800 locally and in a server staging copy; backup /root/predeploy-78-20261224-0108). Not yet exercised on live Telegram.
 #69 fixed 2026-12-24 (offline tests 806/806, not deployed): a reply claiming a discount the client's orders do not have is retried once, then the claim is removed (or the reply replaced and escalated).
 #69 deployed 2026-12-24 ~02:10 MSK (master 3e448c7; only bot/agent.py changed at runtime; tests 806/806 locally and in a server staging copy; backup /root/predeploy-69-20261224-0208). Not yet exercised on live Telegram.
+#50 fixed 2026-12-24 (offline tests 816/816, not deployed): admins can cancel a quoted order from its staff card, after a confirm; the client gets no message.
