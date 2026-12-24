@@ -3657,7 +3657,7 @@ prompt is unchanged, so the provider cache is not affected.
 - **Tests (`DiscountClaim`, +2):** the note itself, and the no-discount line reaching the model's last
   message on a live-shaped turn. Both fail on master. Full suite 827/827.
 
-## 70. Smaller wording problems from the 2026-12-23 test — OPEN
+## 70. Smaller wording problems from the 2026-12-23 test — FIXED 2026-12-24; DEPLOYED 2026-12-24 ~17:08 MSK
 
 - **Typo.** «Отличио!» sent to the client: a typo in a ready-made or written reply. Find the source.
 - **Discount line.** «Скидка не положена» answers a discount nobody asked for. «Это наша обычная цена»
@@ -4141,3 +4141,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #70 stale payment card fixed 2026-12-24 (offline tests 838/838, not deployed): new column active_orders.payment_card_msgs; cards are re-rendered on claim and reassign.
 #70 card amount fixed 2026-12-24 (offline tests 840/840, not deployed): orders in corrections show the full price as paid; the missing review card was the 60 s tick, not a bug.
 #70 discount line fixed 2026-12-24 (offline tests 840/840, not deployed): the no-discount note no longer says «не положена»; no discount talk unless the client asked.
+#70 deployed 2026-12-24 ~17:08 MSK (master 7c19635; bot/agent.py, bot/control_bot.py, bot/db.py; both bots restarted; column active_orders.payment_card_msgs added on start; tests 840/840 locally and in a server staging copy; backup /root/predeploy-70-20261224-1705). Not yet exercised on live Telegram.
