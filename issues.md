@@ -4079,7 +4079,7 @@ order in a chat that has another order. #50 only made it easy to hit.
 Full suite 820/820. Not checked on the real model or live Telegram: whether the reader names the cancelled order
 and asks/reads «оформить заново» as intended needs a live test.
 
-## 80. Irina offered a discount on her own, then withdrew it — FIXED 2026-12-24; DEPLOYED 2026-12-24 ~17:51 MSK; REOPENED and FIXED again 2026-12-24 (offline tests, not deployed)
+## 80. Irina offered a discount on her own, then withdrew it — FIXED 2026-12-24; DEPLOYED 2026-12-24 ~17:51 MSK; REOPENED and FIXED again 2026-12-24; DEPLOYED 2026-12-24 ~21:33 MSK
 
 Live test 2026-12-24 (after the #70 deploy), test chat, a returning client, new реферат quoted at 4500 ₽:
 - «Ой, дороговато…» got «Понимаю. Могу предложить разовую скидку на первый заказ — пересчитаю цену?». The
@@ -4128,7 +4128,7 @@ which is fine, but every false hit costs a model call and may make a reply clums
 never a repeat: different numbers mean different facts. Same text with the same numbers is still a repeat.
 **Test:** `RepeatedReply.test_different_numbers_are_not_a_repeat`, fails on master. Full suite 848/848.
 
-## 82. Irina asked «Подходит?» after every price — FIXED 2026-12-24 (offline tests, not deployed)
+## 82. Irina asked «Подходит?» after every price — FIXED 2026-12-24; DEPLOYED 2026-12-24 ~21:33 MSK
 
 The owner wants the price stated firmly, like «Стоимость реферата — 4500 ₽», not followed by «Подходит?» /
 «Подходит ли Вам эта цена?» (seen in every live quote, e.g. «Цена реферата — 4500 ₽. Подходит?»). The model
@@ -4223,3 +4223,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #80 and #81 deployed 2026-12-24 ~17:51 MSK (master e457025; only bot/agent.py changed at runtime, only bots@irina restarted; tests 848/848 locally and in a server staging copy; backup /root/predeploy-80-20261224-1748). Not yet exercised on live Telegram.
 #80 reopened after the live retest and fixed again 2026-12-24 (offline tests 850/850, not deployed): the discount guards check only the order in focus.
 #82 fixed 2026-12-24 (offline tests 854/854, not deployed): prices are stated firmly, without «Подходит?».
+#80 (second fix) and #82 deployed 2026-12-24 ~21:33 MSK (master ef46125; runtime files bot/agent.py and config/tone_guide.md, only bots@irina restarted; tests 854/854 locally and in a server staging copy; backup /root/predeploy-82-20261224-2131). Not yet exercised on live Telegram.
