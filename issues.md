@@ -3685,9 +3685,16 @@ prompt is unchanged, so the provider cache is not affected.
 - **Discount line — OPEN.** A client-facing wording change; the new wording goes to the owner first.
 - **Payment claim — BY DESIGN (owner, 2026-12-24).** Work starts on the client's word «Оплатил»; the admin
   checks afterwards on the «Проверьте оплату» card. Not a bug.
-- **Stale card — OPEN, needs the owner's yes.** The card is a one-time push, correct when sent (the order
-  was free then). The bot keeps no ids of sent cards, so updating it after a claim needs a new stored field
-  (a schema change).
+- **Stale card — FIXED (offline tests, not deployed; owner's yes to the column 2026-12-24).** The card is a
+  one-time push, correct when sent (the order was free then), and was never updated. New column
+  `active_orders.payment_card_msgs` (JSON `[[chat_id, message_id], …]`, default `[]`, added automatically on
+  start; existing orders get `[]`). `_notify_payment_reviews` stores the ids of the cards it sends (only a
+  card that fits one message). `_refresh_payment_cards` re-renders them after `_apply_claim` and
+  `_apply_reassign`, so they show the writer (or «🆓 Свободен» again after «↩️ В свободные»), with the same
+  buttons. After «⏸ Оплаты нет» the ids are cleared, so the stamped card is never turned back. A failed edit
+  (message deleted, unchanged) is logged as a warning and does not affect the claim. Cards sent before the
+  deploy have no stored ids and stay as they are. Not in the Google Sheet. Tests:
+  `tests/test_payment_card_refresh.py` (7, including the migration).
 - **Review card not pushed — OPEN,** not yet investigated.
 - **File name — FIXED (offline tests, not deployed).** Writer files were downloaded into one folder per order,
   and Telethon adds « (1)» when the name is already there (a replaced file, a second correction round). Each
@@ -3699,7 +3706,7 @@ prompt is unchanged, so the provider cache is not affected.
 - **Card amount — OPEN,** a data check of the 2026-12-18 test order.
 - **Referral question** — fixed by #73.
 
-Full suite 831/831.
+Full suite 838/838.
 
 ## Live retest 2026-12-23 evening (Irina, production, after the ~18:22 deploy) — findings
 
@@ -4115,3 +4122,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #69 cause fix 2026-12-24 (offline tests 827/827, not deployed): the state block now tells the model the named price and whether it includes a discount.
 #69 cause fix deployed 2026-12-24 ~15:46 MSK (master 2b38585; only bot/agent.py changed at runtime, only bots@irina restarted; tests 827/827 locally and in a server staging copy; backup /root/predeploy-69b-20261224-1543).
 #70 partly fixed 2026-12-24 (offline tests 831/831, not deployed): one-word model line replaced by the code ack; writer files keep their names (own folder each). Payment-on-word confirmed by design.
+#70 stale payment card fixed 2026-12-24 (offline tests 838/838, not deployed): new column active_orders.payment_card_msgs; cards are re-rendered on claim and reassign.
