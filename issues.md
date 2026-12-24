@@ -3957,7 +3957,7 @@ to ask, the turn goes to the model with the «отменила» lead. With no o
 
 Full suite 800/800. Not checked on the real model or live Telegram.
 
-## 79. A message about a cancelled order went to another order, and Irina said it was paid and delivered — FIXED 2026-12-24 (offline tests, not deployed)
+## 79. A message about a cancelled order went to another order, and Irina said it was paid and delivered — FIXED 2026-12-24; DEPLOYED 2026-12-24 ~12:23 MSK
 
 **Found in the live test of #50 (2026-12-24, 11:20–11:25 MSK, test chat).**
 - Irina quoted the essay «Экология города»: «Цена эссе — 1000 ₽. Подходит ли Вам эта цена?».
@@ -4048,3 +4048,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #50 fixed 2026-12-24 (offline tests 816/816, not deployed): admins can cancel a quoted order from its staff card, after a confirm; the client gets no message.
 #50 deployed 2026-12-24 ~03:47 MSK (master 9548bc3; bot/control_bot.py, bot/agent.py, bot/db.py changed at runtime; tests 816/816 locally and in a server staging copy; backup /root/predeploy-50-20261224-0344). Not yet exercised on live Telegram.
 #79 fixed 2026-12-24 (offline tests 820/820, not deployed): the reader sees cancelled orders, so a message about one stays on it; «оформить заново» opens a new order with the old details.
+#79 deployed 2026-12-24 ~12:23 MSK (master c76a17c; bot/agent.py, bot/reader.py, bot/collect.py changed at runtime, only bots@irina restarted; tests 820/820 locally and in a server staging copy; backup /root/predeploy-79-20261224-1220). Not yet exercised on live Telegram.
