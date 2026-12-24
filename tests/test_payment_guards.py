@@ -549,5 +549,54 @@ class DiscountToolByCode(GuardHarness):
         self.assertEqual(self.calls[0]["last_tool"], "")
 
 
+class QuoteBeforePrepayment(GuardHarness):
+    """issues.md #84, живой тест 2026-12-24 22:53: на заказ со всеми данными клиент получил сразу «Предоплата
+    …: 800 ₽ / Реквизиты…» — без итоговой цены и без своего согласия. Модель написала цену, предоплату и
+    реквизиты одним сообщением; гард реквизитов (#43) велел вызвать request_prepayment, и заказ ушёл в
+    ожидание предоплаты на том же ходу, где цена только появилась."""
+
+    ORDER = "Здравствуйте! Нужна курсовая, все данные выше"
+    LIVE = f"Стоимость курсовой — {BASE} ₽\n\nПредоплата: {PREPAY} ₽\n\nРеквизиты:\nТестбанк, +7 999 000-11-22, Тестова Т."
+    PAGES = agent._assumed_pages(calculate_price(discount_type="none", **agent._price_kwargs(FULL)))
+    QUOTE = f"Стоимость курсовой — {BASE} ₽ из расчёта {PAGES} страниц"   # объём подставлен — называем (#33)
+
+    async def run_turn(self, client_text, *responses):
+        with mock.patch.dict(os.environ, ENV):
+            return await super().run_turn(client_text, *responses)
+
+    def setUp(self):
+        super().setUp()
+        self.seed("collecting", price=None, prepaid_amount=None)
+
+    async def test_live_turn_gives_the_price_and_waits(self):
+        event, session = await self.run_turn(
+            self.ORDER, tool_resp("calculate_price"), tool_resp("save_order"), text_resp(self.LIVE),
+            text_resp(self.QUOTE))
+        self.assertIn("Клиент ещё не видел цену", self.calls[3]["last_user"])
+        self.assertNotIn("вызови request_prepayment прямо сейчас", self.calls[3]["last_user"])
+        self.assertEqual(event.sent, [self.QUOTE], "клиент видит цену, а не реквизиты")
+        self.assertEqual(session["status"], "quoted")
+        self.assertIsNone(session["prepaid_amount"])
+
+    async def test_prepayment_on_the_quote_turn_is_refused(self):
+        event, session = await self.run_turn(
+            self.ORDER, tool_resp("calculate_price"), tool_resp("save_order"), tool_resp("request_prepayment"),
+            text_resp(self.QUOTE))
+        self.assertIn("Клиент ещё не видел цену", self.calls[3]["last_tool"])
+        self.assertEqual(event.sent, [self.QUOTE])
+        self.assertEqual(session["status"], "quoted")
+        self.assertIsNone(session["prepaid_amount"])
+        self.assertIn("prepayment_before_quote", [e["event"] for e in self.events()])
+
+    async def test_agreement_on_the_next_turn_goes_through(self):
+        db.save_session("irina", FakeEvent.chat_id, messages=[], collected=FULL, greeted=True, done=False,
+                        status="quoted", price=BASE, prepaid_amount=None, saved=True)
+        event, session = await self.run_turn(
+            "Хорошо, подходит", tool_resp("request_prepayment"), text_resp(GOOD_REQUISITES))
+        self.assertEqual(session["status"], "awaiting_prepayment")
+        self.assertEqual(event.sent, [GOOD_REQUISITES])
+        self.assertNotIn("prepayment_before_quote", [e["event"] for e in self.events()])
+
+
 if __name__ == "__main__":
     unittest.main()
