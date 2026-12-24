@@ -109,6 +109,9 @@ class HesitationOnlyOnFirstOrder(Base):
         self.assertIn("на этот заказ скидку сделать не можем", offer["note"])
         self.assertNotIn("не положена", offer["note"])
         self.assertIn("escalate_to_admin", offer["note"])
+        # issues.md #82: цена звучит утвердительно, без «подходит?»
+        self.assertNotIn("спроси, подходит ли", offer["note"])
+        self.assertIn("без вопроса «подходит?»", offer["note"])
         self.assertEqual(pay["amount"], 3500)
         self.assertEqual(session["status"], "awaiting_prepayment")
         self.assertEqual(session["discount_type"], "none")
