@@ -4156,7 +4156,7 @@ once after the deploy.
 and the no-discount note check in `tests/test_discount_rules.py`; all 5 fail on master. Full suite 854/854.
 Not checked on the real model: whether it drops the question in practice needs a live test.
 
-## 83. The model kept offering discounts itself; the code now calls the discount tool — FIXED 2026-12-24 (offline tests, not deployed)
+## 83. The model kept offering discounts itself; the code now calls the discount tool — FIXED 2026-12-24; DEPLOYED 2026-12-24 ~22:27 MSK
 
 In three live tests on 2026-12-24 (17:15, 20:27, 22:04) the model answered «Ой, дороговато…» by offering a
 discount itself («Могу предложить разовую скидку на первый заказ — пересчитаю цену?») instead of calling
@@ -4254,3 +4254,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #82 fixed 2026-12-24 (offline tests 854/854, not deployed): prices are stated firmly, without «Подходит?».
 #80 (second fix) and #82 deployed 2026-12-24 ~21:33 MSK (master ef46125; runtime files bot/agent.py and config/tone_guide.md, only bots@irina restarted; tests 854/854 locally and in a server staging copy; backup /root/predeploy-82-20261224-2131). Not yet exercised on live Telegram.
 #83 fixed 2026-12-24 (offline tests 859/859, not deployed): on a price doubt at the quoted stage the code calls offer_decline_discount before the model.
+#83 deployed 2026-12-24 ~22:27 MSK (master 68606ce; only bot/agent.py changed at runtime, only bots@irina restarted; tests 859/859 locally and in a server staging copy; backup /root/predeploy-83-20261224-2225). Not yet exercised on live Telegram.
