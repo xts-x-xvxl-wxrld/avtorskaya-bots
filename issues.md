@@ -4079,7 +4079,7 @@ order in a chat that has another order. #50 only made it easy to hit.
 Full suite 820/820. Not checked on the real model or live Telegram: whether the reader names the cancelled order
 and asks/reads «оформить заново» as intended needs a live test.
 
-## 80. Irina offered a discount on her own, then withdrew it — FIXED 2026-12-24; DEPLOYED 2026-12-24 ~17:51 MSK
+## 80. Irina offered a discount on her own, then withdrew it — FIXED 2026-12-24; DEPLOYED 2026-12-24 ~17:51 MSK; REOPENED and FIXED again 2026-12-24 (offline tests, not deployed)
 
 Live test 2026-12-24 (after the #70 deploy), test chat, a returning client, new реферат quoted at 4500 ₽:
 - «Ой, дороговато…» got «Понимаю. Могу предложить разовую скидку на первый заказ — пересчитаю цену?». The
@@ -4103,6 +4103,19 @@ removed (`discount_offer_stripped`); if nothing is left, `_SAFE_HANDOFF_REPLY` a
 a repeat stripped to «Понимаю.», an offer-only reply replaced and escalated, no check after the tool ran, and a
 recorded discount left alone. 5 fail on master. Not checked on the real model: whether it calls the tool
 after the hint.
+
+**Retest 2026-12-24 ~20:27 MSK — FAIL.** New essay quoted at 1000 ₽, «Ой, дороговато…» got «Понимаю. Могу
+предложить разовую скидку на первый заказ — пересчитаю цену?» again (copied from the 17:15 reply). The #68
+repeat guard asked for a rewrite, and «Могу пересчитать со скидкой для первого заказа. Проверить?» went to the
+client. The #80 guard never ran: it was off whenever any order of the client had a discount on record, and
+this chat has a completed курсовая from 18 Dec with the one-time discount (8190 ₽, `decline_offer`). The #69
+guard had the same blind spot. The offline tests used a chat without discounted past orders.
+
+**Fix.** Both guards (#69 «скидка учтена» and #80 offer) now check only the order in focus
+(`_has_discount([session])`): a discount on another order no longer switches them off. Trade-off: if the
+client talks about another open order that does have a discount, the model may get one unneeded retry.
+**Tests:** `DiscountClaim` and `DiscountOffer` `test_old_order_discount_does_not_switch_it_off` (a completed
+discounted order in the same chat), both fail on master. Full suite 850/850.
 
 ## 81. The repeat guard flagged a new price as a repeat of an old one — FIXED 2026-12-24; DEPLOYED 2026-12-24 ~17:51 MSK
 
@@ -4180,3 +4193,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #70 deployed 2026-12-24 ~17:08 MSK (master 7c19635; bot/agent.py, bot/control_bot.py, bot/db.py; both bots restarted; column active_orders.payment_card_msgs added on start; tests 840/840 locally and in a server staging copy; backup /root/predeploy-70-20261224-1705). Not yet exercised on live Telegram.
 #80 and #81 fixed 2026-12-24 (offline tests 848/848, not deployed): a discount the model offers itself gets one retry, then is cut; a reply with different numbers is never a repeat.
 #80 and #81 deployed 2026-12-24 ~17:51 MSK (master e457025; only bot/agent.py changed at runtime, only bots@irina restarted; tests 848/848 locally and in a server staging copy; backup /root/predeploy-80-20261224-1748). Not yet exercised on live Telegram.
+#80 reopened after the live retest and fixed again 2026-12-24 (offline tests 850/850, not deployed): the discount guards check only the order in focus.
