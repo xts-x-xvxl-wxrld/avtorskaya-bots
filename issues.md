@@ -3957,6 +3957,44 @@ to ask, the turn goes to the model with the «отменила» lead. With no o
 
 Full suite 800/800. Not checked on the real model or live Telegram.
 
+## 79. A message about a cancelled order went to another order, and Irina said it was paid and delivered — FIXED 2026-12-24 (offline tests, not deployed)
+
+**Found in the live test of #50 (2026-12-24, 11:20–11:25 MSK, test chat).**
+- Irina quoted the essay «Экология города»: «Цена эссе — 1000 ₽. Подходит ли Вам эта цена?».
+- An admin cancelled it from the staff bot (#50). The client was told nothing, as designed.
+- Client: «Да, цена подходит. Как оплатить?». Irina: «Этот заказ уже полностью оплачен и сдан. Если нужна новая
+  работа — скажите, какая именно.» False: the essay was cancelled, never paid or delivered.
+
+**Cause.** The reader (#60) got only the chat's live orders (`_live_orders` in `_read_messages`), and its answer
+was checked against the same list. The cancelled essay was invisible, so the reader named the only other recent
+order, the completed essay «Роль социальных сетей». `HAND_OVER` moved the focus there and the model answered
+truthfully about that order. The same happens after a client's own cancel (#75): any message about a cancelled
+order in a chat that has another order. #50 only made it easy to hit.
+
+**Fix.**
+- `bot/agent.py`: the reader sees cancelled orders too (`_reader_orders`, stage «отменён») and may name one.
+  Orders declined for a technical topic stay hidden from it, as before. A message about a cancelled order now
+  stays on it (`HAND_OVER`), and the model gets the cancelled-stage instruction.
+- The cancelled-stage instruction now says: if the client writes as if the order were still on (accepts the
+  price, asks how to pay), say the calculation for this work was cancelled and ask whether to set it up again.
+  The old text told the model to call `start_new_order`, which the router blocks on these turns (#53).
+- Setting it up again (`bot/reader.py`, `bot/collect.py`): «всё-таки нужен…» / «да, оформите заново» is
+  `new_work` carrying the cancelled order's id (`reader.parse` keeps an id on `new_work` only for a cancelled
+  order). `collect.decide` opens a new order with everything known about the cancelled one, plus what the client
+  says now, and goes on as usual (next missing detail, or the price). The cancelled order goes to history; it is
+  never brought back as itself.
+
+**Tests (`tests/test_collect_turn.py`, `CancelledOrderLater`, 4).**
+- The live chat replayed: the reader sees the cancelled order (and not a declined one), the turn stays on it, the
+  model gets the cancelled-stage text, the order stays cancelled. Fails on master.
+- «Да, оформите заново»: a new order with the old details, the code asks the missing deadline, the cancelled
+  order is archived. Fails on master.
+- `reader.parse` keeps a `new_work` id only for a cancelled order. Fails on master.
+- `new_work` naming a live order copies nothing (unchanged behaviour).
+
+Full suite 820/820. Not checked on the real model or live Telegram: whether the reader names the cancelled order
+and asks/reads «оформить заново» as intended needs a live test.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -4009,3 +4047,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #69 deployed 2026-12-24 ~02:10 MSK (master 3e448c7; only bot/agent.py changed at runtime; tests 806/806 locally and in a server staging copy; backup /root/predeploy-69-20261224-0208). Not yet exercised on live Telegram.
 #50 fixed 2026-12-24 (offline tests 816/816, not deployed): admins can cancel a quoted order from its staff card, after a confirm; the client gets no message.
 #50 deployed 2026-12-24 ~03:47 MSK (master 9548bc3; bot/control_bot.py, bot/agent.py, bot/db.py changed at runtime; tests 816/816 locally and in a server staging copy; backup /root/predeploy-50-20261224-0344). Not yet exercised on live Telegram.
+#79 fixed 2026-12-24 (offline tests 820/820, not deployed): the reader sees cancelled orders, so a message about one stays on it; «оформить заново» opens a new order with the old details.

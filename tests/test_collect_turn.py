@@ -12,7 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from bot import agent, db, phrases, reader  # noqa: E402
+from bot import agent, collect, db, phrases, reader  # noqa: E402
 from test_multi_order_agent import CHAT, MultiHarness  # noqa: E402
 from test_tool_skip_guards import FakeEvent, text_resp, tool_resp  # noqa: E402
 
@@ -548,3 +548,62 @@ class CancelKeepsAsking(CollectHarness):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CancelledOrderLater(CollectHarness):
+    """issues.md #79, живой тест 2026-12-24: админ отменил эссе с ценой, клиент ответил «Да, цена подходит.
+    Как оплатить?». Разбор не видел отменённый заказ, отнёс сообщение к сданному эссе, и Ирина написала
+    «Этот заказ уже полностью оплачен и сдан»."""
+
+    ECOLOGY = {"work_type": "Эссе", "topic": "Экология города", "originality": "60%", "page_count": 5,
+               "methodics": "нет", "wishes": "нет"}
+    PRICE = "Цена эссе — 1000 ₽. Подходит ли Вам эта цена?"
+
+    def setup_chat(self):
+        self.order("D", SOCIOLOGY, "completed", price=1200, prepaid_amount=1200)
+        self.order("T", {"work_type": "Курсовая"}, "declined")
+        self.order("X", dict(self.ECOLOGY, deadline="2030-01-15"), "cancelled", focus="X", price=1000, history=[
+            {"role": "user", "content": "5 страниц, пожеланий нет", "order": "X"},
+            {"role": "assistant", "content": self.PRICE, "order": "X"},
+        ])
+
+    async def test_live_24_price_accepted_after_cancel_stays_on_the_cancelled_order(self):
+        self.setup_chat()
+        event, session = await self.run_turn(
+            "Да, цена подходит. Как оплатить?",
+            read(reader.QUESTION, order_id="X", question="как оплатить"),
+            text_resp("Расчёт по этому эссе был отменён. Оформить его заново?"))
+        reader_input = self.seen_messages[0][-1]["content"]
+        self.assertIn("id=X", reader_input, "разбор видит отменённый заказ")
+        self.assertIn("стадия: отменён", reader_input)
+        self.assertNotIn("id=T", reader_input, "отказы по технической теме разбор по-прежнему не видит")
+        self.assertEqual(self.kinds(), ["read", "chat"])
+        self.assertEqual(session["order_id"], "X", "сообщение не ушло к сданному заказу")
+        self.assertEqual(db.get_session("irina", CHAT)["focus_order_id"], "X")
+        self.assertIn("Этот заказ отменён", self.state_text(1))
+        self.assertEqual(db.get_order("X")["status"], "cancelled", "сам заказ не оживает")
+
+    async def test_wanting_it_again_opens_a_new_order_with_the_old_details(self):
+        self.setup_chat()
+        no_deadline = dict(self.ECOLOGY)
+        db.save_order_state("X", collected=no_deadline)   # срока нет — код спросит его, без модели
+        event, session = await self.run_turn("Да, оформите заново", read(reader.NEW_WORK, order_id="X"))
+        self.assertEqual(self.kinds(), ["read"])
+        self.assertNotEqual(session["order_id"], "X")
+        self.assertEqual(session["status"], "collecting")
+        self.assertEqual(session["collected"], no_deadline)
+        self.assertEqual(session["messages"][-1]["asked"], "deadline")
+        self.assertTrue(self.reply(event).endswith(phrases.ask("deadline", "Эссе", 0)))
+        self.assertIsNone(db.get_order("X"), "отменённый заказ ушёл в историю")
+
+    def test_parse_keeps_only_a_cancelled_order_for_new_work(self):
+        call = read(reader.NEW_WORK, order_id="X").choices[0].message.tool_calls
+        self.assertEqual(reader.parse(call, {"X", "C"}, dict, {"X"}).order_id, "X")
+        self.assertIsNone(reader.parse(call, {"X", "C"}, dict).order_id, "без reopen_ids — как раньше")
+        live = read(reader.NEW_WORK, order_id="C").choices[0].message.tool_calls
+        self.assertIsNone(reader.parse(live, {"X", "C"}, dict, {"X"}).order_id)
+
+    def test_new_work_on_a_live_order_does_not_copy_its_details(self):
+        orders = [{"order_id": "C", "status": "quoted", "collected": dict(COURSE_DRAFT)}]
+        plan = collect.decide(reader.ReadResult(reader.NEW_WORK, "C", {"work_type": "Реферат"}), orders, "C", "ещё реферат")
+        self.assertEqual(plan.open_new, {"work_type": "Реферат"})

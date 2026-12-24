@@ -89,9 +89,10 @@ SYSTEM = """Ты — модуль чтения сообщений в серви�
    - replace_work — другую работу ВМЕСТО открытого заказа: «давайте вместо эссе курсовую».
    - question — только вопрос к менеджеру без новых данных: про цену, сроки, условия, оплату, гарантию.
    - cancel — открытый заказ клиенту больше не нужен: «эссе уже не нужно», «отмените курсовую».
+   Заказ со стадией «отменён» уже закрыт. Если клиент снова хочет работу из такого заказа («всё-таки нужен реферат», «да, оформите заново» на вопрос менеджера, оформить ли отменённый заказ заново) — это new_work.
    - payment — клиент сообщает, что оплатил, или присылает чек.
    - other — приветствие без просьбы, благодарность, ругань, непонятное, остальное. Файл без пояснений — other.
-2. order_id — id открытого заказа (из списка), о котором сообщение. Для details, question, replace_work, cancel, payment: если сообщение подходит к заказу, о котором сейчас идёт разговор, — его id; если клиент явно говорит о другом заказе (назвал вид работы, тему) — id того заказа. Если не понять, о каком из нескольких заказов речь, — пустая строка. Для new_work — пустая строка.
+2. order_id — id заказа из списка, о котором сообщение. Для details, question, replace_work, cancel, payment: если сообщение подходит к заказу, о котором сейчас идёт разговор, — его id; если клиент явно говорит о другом заказе (назвал вид работы, тему) — id того заказа. Если клиент отвечает на последнее сообщение менеджера о заказе, который потом отменили (например, соглашается с названной ценой), — id этого отменённого заказа, а не другого. Если не понять, о каком из нескольких заказов речь, — пустая строка. Для new_work — пустая строка, кроме одного случая: клиент снова хочет работу из отменённого заказа — тогда id того отменённого заказа.
 3. fields — поля заказа, которые клиент назвал или явно подтвердил в ПОСЛЕДНЕМ сообщении. Для new_work — поля новой работы (вид, тема и всё, что клиент о ней сказал). Правила:
    - записывай только сказанное клиентом; ничего не выдумывай и не подставляй «стандартное»;
    - короткий ответ («да», «нет», «70%») относи к вопросу из последнего сообщения менеджера; «да» подтверждает только вопрос, на который можно ответить «да» или «нет», и само никогда не бывает значением поля;
@@ -118,7 +119,7 @@ def tools(field_properties: dict) -> list[dict]:
                 "type": "object",
                 "properties": {
                     "kind": {"type": "string", "enum": list(KINDS)},
-                    "order_id": {"type": "string", "description": "id открытого заказа из списка или пустая строка"},
+                    "order_id": {"type": "string", "description": "id заказа из списка или пустая строка"},
                     "fields": {"type": "object", "properties": field_properties},
                     "question": {"type": "string", "description": "вопрос клиента к менеджеру или пустая строка"},
                     "cancel_order_ids": {"type": "array", "items": {"type": "string"}},
@@ -140,7 +141,8 @@ class ReadResult:
 
 def format_orders(orders: list[dict], labels: dict[str, str], status_human: dict[str, str],
                   field_labels: dict[str, str], required: list[str], focus_id: str | None) -> str:
-    """Все открытые заказы клиента: id, работа, стадия, что известно, чего не хватает, цена."""
+    """Заказы клиента (и отменённые — со стадией «отменён», issues.md #79): id, работа, стадия, что
+    известно, чего не хватает, цена."""
     lines = []
     for o in orders:
         oid = o.get("order_id")
@@ -188,9 +190,10 @@ def build_messages(today: str, orders_text: str, dialog_text: str) -> list[dict]
     ]
 
 
-def parse(tool_calls, valid_ids: set[str], sanitize) -> ReadResult | None:
+def parse(tool_calls, valid_ids: set[str], sanitize, reopen_ids: set[str] = frozenset()) -> ReadResult | None:
     """ReadResult из ответа модели или None, если ответ непонятен. sanitize(dict) -> dict чистит поля
-    (agent._sanitize_extracted). Чужие id заказов отбрасываются; для new_work order_id не бывает."""
+    (agent._sanitize_extracted). Чужие id заказов отбрасываются. У new_work order_id бывает только из
+    reopen_ids — отменённый заказ, работу из которого клиент хочет снова (issues.md #79)."""
     for tc in tool_calls or []:
         if tc.function.name != TOOL_NAME:
             continue
@@ -202,7 +205,7 @@ def parse(tool_calls, valid_ids: set[str], sanitize) -> ReadResult | None:
             continue
         kind = args["kind"]
         order_id = str(args.get("order_id") or "").strip()
-        if order_id not in valid_ids or kind == NEW_WORK:
+        if order_id not in valid_ids or (kind == NEW_WORK and order_id not in reopen_ids):
             order_id = None
         fields = args.get("fields") if isinstance(args.get("fields"), dict) else {}
         question = args.get("question") if isinstance(args.get("question"), str) else ""
