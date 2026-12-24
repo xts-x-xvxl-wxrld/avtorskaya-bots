@@ -4293,6 +4293,53 @@ for both (Qwen before the amount due and the final states were added).
 - An admin cannot record a payment of another amount; see README.
 - Not exercised on live Telegram.
 
+## 87. One general loop instead of a rule per case, first stage: after the price — BUILT 2026-12-24 (offline tests, not deployed, off by default)
+
+Every live failure so far got its own pattern, nudge or guard; `_process_message` is about 970 lines. The owner asked
+for a design that needs fewer hard-coded cases. This is the first stage: the order in focus is `quoted` or
+`discount_offered`. Switch: `AGENT_LOOP=on`. With `off` the bot behaves as before.
+
+**How it works (`bot/turn_loop.py`, wired in `bot/agent.py`).**
+- The model gets a short prompt, a facts block and only the actions allowed at this stage (`ALLOWED`):
+  `request_prepayment`, `offer_discount`, `change_details`, `call_person`, `other_matter` (hands the turn to the old code:
+  another work or order, cancelling, «already paid»).
+- Code runs the action with the existing tools. Price and discount rules are not changed. A second discount is not on
+  the list at `discount_offered`.
+- An action that changes the order needs a quote from the client's message; code checks that the client wrote it.
+- Amount and requisites of the prepayment are written by code (`phrases.prepayment`).
+- Last check of the reply. Amounts and requisites: by code. What the reply claims (discount, «changed», «I'll find
+  out», money received, special terms, refunds, another work): a short separate call reports it, code compares it with
+  what happened. One retry, then a person.
+- Model error before any action → the old code takes the turn. After an action → a person.
+- `change_details` keeps a discount that was already given. In the old loop `save_order` returns the order to «Названа
+  цена», after which `request_prepayment` would count from the full price; not changed there.
+
+**Comparison 2026-12-24** (OpenRouter, $0.58 of the $1 limit). Three sets of unseen scenarios (201–218, 221–232,
+241–248), each written before the changes it was meant to test. First run of each set, two runs per scenario:
+
+| | old loop | new loop |
+|---|---|---|
+| `qwen/qwen3.7-plus`, reasoning off | 61/76, $0.0022 per scenario | 64/76, $0.0013 |
+| `openai/gpt-6-luna`, reasoning low | 72/76, $0.0003 | 73/76, $0.0002 |
+
+So: same quality within noise, about 40% cheaper, and none of the old stage guards. Two of the 64 (scenario 205) had
+ignored the client's question; the check did not see it. Found and fixed along the way: requisites sent in answer to a
+question about a referral bonus (2 of 4 runs; led to the quote rule) and that ignored question. Final run of all
+scenarios on the final code: Luna 46/47, Qwen 41/47 (one Luna miss was the check itself, corrected). Luna called a
+person without need in 2 of 58 ordinary turns, both on «введение и список литературы входят?».
+
+**Both loops, Qwen.** On «А предоплату вернёте?» it invented refund terms, 4 of 4 runs. The new loop now sends this to a
+person (3 of 3). The old loop still does it.
+
+**Open.**
+- Qwen in the new loop: refuses politely where the owner's rules call a person (half the work first, a third price,
+  contact with the writer), and once asked «картой или переводом?» instead of sending the requisites.
+- Files, other stages and several orders at once stay with the old code. Nothing has been deleted from it yet: that
+  comes after a live test of this stage.
+- Not exercised on live Telegram.
+
+**Tests.** `tests/test_turn_loop.py` (26). Full suite 935/935.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -4366,3 +4413,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #84 fixed 2026-12-24 (offline tests 864/864, not deployed): the code calculates and saves the price when the details are complete; the model only names it.
 #85 fixed 2026-12-24 (offline tests 884/884, not deployed): requests to change a paid or delivered work are recognised by the read call and handled by code: to the writer, to a person, or one question.
 #86 fixed 2026-12-24 (offline tests 909/909, not deployed): the code compares the amount the client names with the amount due; another amount or a dispute goes to a person and is not marked as paid.
+#87 built 2026-12-24 (offline tests 935/935, not deployed, `AGENT_LOOP` off by default): general loop for the after-price stage; the model picks the action, code checks what is allowed and what the reply claims.

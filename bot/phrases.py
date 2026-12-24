@@ -119,6 +119,13 @@ def payment_noted(final: bool) -> str:
             "Спасибо, предоплату отметила! Берём работу, напишу Вам, как только всё будет готово")
 
 
+def prepayment(work: str | None, amount: int, percent: int, requisites: dict) -> str:
+    """Сумма и реквизиты предоплаты: их всегда пишет код (issues.md #87). work — назвать работу, если их несколько."""
+    head = f"Предоплата {percent}%" + (f" за {forms(work)[0]}" if work else "")
+    return (f"{head} — {amount} ₽\n\nНомер для перевода: {requisites['phone']}\nБанк: {requisites['bank']}\n"
+            f"Получатель: {requisites['recipient']}\n\nКак переведёте, напишите мне, пожалуйста")
+
+
 def wait_payment(final: bool) -> str:
     """Клиент переведёт позже. Без «договорились»: на «скиньте файлы сейчас, доплачу завтра» это звучало бы
     как согласие отдать работу до оплаты."""

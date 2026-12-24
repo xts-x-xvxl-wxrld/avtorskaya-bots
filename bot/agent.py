@@ -16,7 +16,7 @@ from pathlib import Path
 from openai import RateLimitError
 from telethon.events import NewMessage
 
-from . import ai_client, collect, db, file_text, methodics, phrases, reader, router, sheets, usage
+from . import ai_client, collect, db, file_text, methodics, phrases, reader, router, sheets, turn_loop, usage
 from .pricing import calculate_price, load_pricing
 
 logger = logging.getLogger(__name__)
@@ -3885,15 +3885,7 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
     cancel_kw = {"lead": cancel_lead, "cancel_question": cancel_question, "cancel_ids": cancel_ask}
 
     async def code_reply(text: str, **marks) -> CollectOutcome:
-        mark_bot_send(persona_key, chat_id)
-        sent = await event.respond(text)
-        reply_msg = {"role": "assistant", "content": text, **marks}
-        if isinstance(getattr(sent, "id", None), int):
-            reply_msg["tg_id"] = sent.id
-        messages.append(reply_msg)
-        _finish_turn_attribution(persona_key, chat_id, session, user_msg, reply_msg)
-        _persist(persona_key, chat_id, session)
-        _tag_uploads(persona_key, chat_id, session.get("order_id"), attachment_paths, text)
+        await _deliver(persona_key, event, session, user_msg, text, attachment_paths, **marks)
         return CollectOutcome(done=True, read_ok=True)
 
     valid = {o["order_id"] for o in orders if o.get("order_id")}
@@ -4029,6 +4021,166 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
     _persist(persona_key, chat_id, session)
     _tag_uploads(persona_key, chat_id, session.get("order_id"), attachment_paths, text)
     return CollectOutcome(done=True, read_ok=True, opened_new=opened)
+
+
+# ---- Общий цикл хода (issues.md #87) ------------------------------------------------------------------
+# Стадия «цена названа»: действие выбирает модель, что можно — решает код (bot/turn_loop.py). Не об этом
+# заказе, вложения, незакрытый вопрос кода — ход идёт прежним путём. Выключатель: AGENT_LOOP=on в .env +
+# перезапуск. По умолчанию выключено — поведение прежнее.
+AGENT_LOOP = os.environ.get("AGENT_LOOP", "off").strip().lower() in ("on", "1", "true", "yes")
+_LOOP_CHANGE_FIELDS = ("topic", "deadline", "originality", "methodics", "wishes", "page_count", "slide_count")
+
+
+def _loop_takes(session: dict, user_text: str, attachment_paths: list[str] | None) -> bool:
+    if not user_text.strip() or attachment_paths or session.get("paused") or not session.get("greeted"):
+        return False
+    if session.get("status") not in turn_loop.ALLOWED or session.get("price") is None or not session.get("saved"):
+        return False
+    last = next((m for m in reversed(session["messages"][:-1]) if m.get("role") == "assistant"), {})
+    return not (last.get("cancel_confirm") or last.get("change_request"))   # ответ на вопрос кода разбирает код
+
+
+def _loop_facts(persona_name: str, persona_key: str, chat_id: int, session: dict) -> str:
+    collected = session["collected"]
+    known = "; ".join(
+        f"{FIELD_LABELS[k]}: {_human_date(v) or v if k == 'deadline' else v}" for k, v in collected.items() if v)
+    percent = load_pricing().get("prepayment_percent", 50)
+    lines = [f"Тебя зовут {persona_name}. Сегодня {_today_human()}. С клиентом уже здоровались.",
+             f"Заказ, о котором разговор: {known}.",
+             _price_note(session) + f" Предоплата {percent}% — {round(session['price'] * percent / 100)} ₽."]
+    status = session["status"]
+    if status == "quoted":
+        lines.append("Стадия: цена названа, скидку клиенту ещё не рассматривали.")
+    elif status == "discount_offered":
+        given = session.get("discount_type") not in (None, "", "none")
+        lines.append("Стадия: клиенту уже дали скидку, она в цене; другой не будет." if given else
+                     "Стадия: клиенту уже отказали в скидке, цена полная; скидки не будет.")
+    else:
+        lines.append(f"Стадия: {_STATUS_HUMAN.get(status, status)}.")
+    others = [o for o in _live_orders(_chat_orders(persona_key, chat_id, session))
+              if o.get("order_id") != session.get("order_id")]
+    if others:
+        lines.append("Другие заказы клиента (о них — other_matter): " + "; ".join(
+            f"{(o.get('collected') or {}).get('work_type') or 'новый заказ'} — "
+            f"{_STATUS_HUMAN.get(o.get('status'), o.get('status'))}" for o in others) + ".")
+    return "\n".join(lines)
+
+
+def _loop_change_details(persona_name: str, persona_key: str, chat_id: int, username: str | None,
+                         session: dict, args: dict) -> dict:
+    """Записать изменения и пересчитать цену одним действием. Не вышло — заказ остаётся каким был."""
+    fields = {k: v for k, v in args.items() if k in _LOOP_CHANGE_FIELDS and v}
+    if not fields:
+        return {"error": "не сказано, что изменить: передай поля, которые назвал клиент"}
+    before, status, old_price = dict(session["collected"]), session["status"], session["price"]
+    result = _tool_update_order(session["collected"], fields)
+    if result.get("error"):
+        return {"error": result["error"].replace("update_order", turn_loop.CHANGE_DETAILS)}
+    if result.get("not_saved"):
+        session["collected"].clear()
+        session["collected"].update(before)
+        return {"error": f"{result['note']}. Ничего не изменено"}
+    price = _tool_calculate_price(session["collected"], {}, chat_id, session)
+    if price.get("technical") or price.get("price") is None:
+        session["collected"].clear()
+        session["collected"].update(before)
+        return {"error": "для такого заказа цену считает человек или мы его не берём: вызови call_person"}
+    saved = _tool_save_order(persona_name, persona_key, chat_id, username, session)
+    if saved.get("error"):
+        return {"error": saved["error"]}
+    session["status"] = status   # save_order вернул бы «цена названа», и уже данная скидка пропала бы при предоплате
+    out = {"ok": True, "changed": {FIELD_LABELS[k]: session["collected"][k] for k in fields},
+           "price": session["price"], "price_changed": session["price"] != old_price}
+    if price.get("volume_note"):
+        out["volume_note"] = f"цена из расчёта {_assumed_pages(price)} страниц: клиент объём не называл, скажи ему это"
+    return out
+
+
+async def _loop_turn(persona_key: str, persona_name: str, event, session: dict, user_msg: dict, user_text: str,
+                     username: str | None, turn_id: str) -> bool:
+    """Ход общего цикла. False — не наш случай: ход идёт прежним путём."""
+    chat_id = event.chat_id
+    meta = {"persona": persona_key, "chat_id": chat_id, "turn": turn_id, "status": session["status"]}
+    retries = [_RATE_LIMIT_MAX_RETRIES]
+    prepayment: dict = {}
+
+    async def chat(messages, tools, tool_choice, purpose):
+        response = await _chat_with_rate_limit_retry(
+            messages, tools, tool_choice, retries,
+            {**meta, "iteration": 0, "tool_choice": tool_choice, "nudge": False, "history_msgs": len(messages) - 1},
+            purpose=purpose)
+        return response.choices[0].message
+
+    async def execute(name: str, args: dict) -> dict:
+        if name == turn_loop.CHANGE_DETAILS:
+            return await asyncio.to_thread(_loop_change_details, persona_name, persona_key, chat_id, username,
+                                           session, args)
+        tool = "offer_decline_discount" if name == turn_loop.OFFER_DISCOUNT else name
+        result = await asyncio.to_thread(_run_tool, tool, {}, persona_name, persona_key, chat_id, username, session)
+        if name == turn_loop.REQUEST_PREPAYMENT and not result.get("error"):
+            prepayment.update(result)
+            return {"ok": True, "prepayment": result["amount"],
+                    "note": "сумму и реквизиты система допишет под твоим ответом, сама их не пиши. Ответь только на "
+                            "остальное, что спросил клиент"}
+        if result.get("note"):
+            result = {**result, "note": result["note"].replace("escalate_to_admin", turn_loop.CALL_PERSON)}
+        return result
+
+    history = [_api_message(m) for m in trim_history(session["messages"])[:-1][-turn_loop.HISTORY:]]
+    props = {k: v for k, v in _read_field_properties().items() if k in _LOOP_CHANGE_FIELDS}
+
+    def amounts() -> set[int]:
+        price, percent = session["price"], load_pricing().get("prepayment_percent", 50)
+        prepaid = round(price * percent / 100)
+        return {price, prepaid, price - prepaid, load_pricing().get("referral_discount_flat", 1000)}
+
+    out = await turn_loop.run(
+        chat=chat, execute=execute, facts=lambda: _loop_facts(persona_name, persona_key, chat_id, session),
+        status=lambda: session["status"], history=history, client_text=user_text, detail_properties=props,
+        known_amounts=amounts,
+        has_discount=lambda: session.get("discount_type") not in (None, "", "none"),
+        has_requisites=lambda text: _reply_has_requisites(text, persona_key),
+        guarantee_days=load_pricing().get("guarantee_days", 30))
+    handed = out.reply is None and not out.person
+    usage.record_event("agent_loop", meta, actions=out.actions, problems=out.problems, person=out.person[:200],
+                       handed_over=handed, snippet=user_text[:200])
+    logger.info("agent_loop persona=%s chat=%s actions=%s problems=%s person=%r handed_over=%s",
+                persona_key, chat_id, out.actions, out.problems, out.person[:200], handed)
+    if handed:
+        return False
+
+    if out.person:
+        await asyncio.to_thread(
+            _tool_escalate_to_admin, persona_name, chat_id, username, session,
+            f"{out.person}. Сделано на этом ходу: {', '.join(out.actions) or 'ничего'}. "
+            f"Сообщение клиента: «{user_text[:1000]}»")
+        text = random.choice(_ESCALATION_REPLY_VARIANTS)
+    else:
+        text = _strip_order_labels(_humanize_iso_dates(out.reply))
+    if prepayment:
+        # Предоплата уже запрошена — реквизиты клиент получает в любом случае, иначе ждал бы их зря (#72)
+        several = _shows_several(_chat_orders(persona_key, chat_id, session))
+        block = phrases.prepayment(session["collected"].get("work_type") if several else None,
+                                   prepayment["amount"], prepayment["percent"], prepayment)
+        text = f"{text}\n\n{block}"
+    _reset_nudges(persona_key, chat_id, session)
+    await _deliver(persona_key, event, session, user_msg, text)
+    return True
+
+
+async def _deliver(persona_key: str, event, session: dict, user_msg: dict, text: str,
+                   attachment_paths: list[str] | None = None, **marks) -> None:
+    """Отправить ответ клиенту и закончить ход: история, привязка к заказу, сохранение."""
+    chat_id = event.chat_id
+    mark_bot_send(persona_key, chat_id)
+    sent = await event.respond(text)
+    reply_msg = {"role": "assistant", "content": text, **marks}
+    if isinstance(getattr(sent, "id", None), int):
+        reply_msg["tg_id"] = sent.id
+    session["messages"].append(reply_msg)
+    _finish_turn_attribution(persona_key, chat_id, session, user_msg, reply_msg)
+    _persist(persona_key, chat_id, session)
+    _tag_uploads(persona_key, chat_id, session.get("order_id"), attachment_paths, text)
 
 
 _CORE_SESSION_KEYS = {"messages", "collected", "greeted", "done", "persona", "chat_id"}
@@ -4261,6 +4413,11 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
             logger.info("focus_by_reply persona=%s chat=%s order=%s", persona_key, chat_id, replied_order)
 
     turn_id = uuid.uuid4().hex[:8]  # склеивает вызовы одного хода в data/usage.jsonl
+
+    # Цена названа — общий цикл (issues.md #87). Не его случай — ход идёт дальше прежним путём.
+    if AGENT_LOOP and _loop_takes(session, user_text, attachment_paths):
+        if await _loop_turn(persona_key, persona_name, event, session, user_msg, user_text, username, turn_id):
+            return
 
     # Сбор данных ведёт код (issues.md #60): ответ уже отправлен — ход закончен; разбор удался, но ход
     # дальше прежний (цена, оплата, другие стадии) — прежний цикл без своего разбора и экстрактора полей.
