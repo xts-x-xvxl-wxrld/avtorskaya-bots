@@ -3579,7 +3579,7 @@ Without the change: 3 fail or error (the no-promise case passes as it should).
   correction.
 - **Not checked** on the real model.
 
-## 68. Replies still repeat word for word (#54 not holding) — OPEN
+## 68. Replies still repeat word for word (#54 not holding) — FIXED 2026-12-24 (offline tests, not deployed)
 
 - **Antiplagiat answer.** «Антиплагиат клиент проверяет сам в системе своего вуза. Если процент будет
   ниже нужного — поднимем его бесплатно до требуемого уровня» was sent at 12:16 and again at 12:26 to the
@@ -3590,6 +3590,28 @@ Without the change: 3 fail or error (the no-promise case passes as it should).
 - **Payment reply.** The second «Файлы отправятся Вам автоматически…» (#66).
 - **Referral question.** «А, если не секрет, Вас к нам кто-то порекомендовал?…» was asked on the essay
   and again on the реферат, to a client on their third order.
+
+**Fix (2026-12-24, owner's yes to code after #54's prompt-only decision).** The payment reply is covered by
+#66 and the referral question by #73. What was left is the model copying text, on the old loop:
+- **Repeat guard (`bot/agent.py`, `_repeats_earlier_reply`).** At the end of the reply guards, the reply is
+  compared with Irina's last 10 messages in the chat (all orders): same or almost the same (≥ 90 % similar,
+  `difflib`, after removing order labels, case and «ё»), and at least 40 characters long, so short
+  «Хорошо!» replies never count. First hit: one retry with a hint («почти дословно повторяет твоё прежнее
+  сообщение — клиент его уже видел…»), event `repeat_nudge`. Second hit: the reply goes out as it is, with
+  no escalation (a repeated correct answer is better than pulling an admin in), event `repeat_reply_sent`.
+  The safe hand-off phrase is never checked.
+- **The antiplagiat line in the system prompt** was the source of the copied answer, written about «клиент»
+  in the third person. It now reads «Оригинальность Вы проверяете сами в системе антиплагиата своего вуза;
+  если показатель окажется ниже нужного — поднимем его до требуемого уровня бесплатно», safe to copy. The
+  static prompt changes once (one cache rebuild).
+- **Scope:** only the old reply loop (payment, delivery, corrections), where the model sees the full
+  history. Code-written replies are not checked.
+
+**Tests (`tests/test_payment_guards.py`, `RepeatedReply`, 5).** Detection (exact, near, with a label, a
+reworded reply, short replies, the 10-message window); the live repeat is retried; a second repeat goes out
+and is logged without a pause; a new reply is untouched; the prompt line. Four fail on master (the
+untouched-reply test passes on master too). Full suite 825/825. Not checked on the real model: whether it
+rewrites well after the hint.
 
 ## 69. Irina invented «Скидка уже учтена в цене» — FIXED 2026-12-24; DEPLOYED 2026-12-24 ~02:10 MSK
 
@@ -4049,3 +4071,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #50 deployed 2026-12-24 ~03:47 MSK (master 9548bc3; bot/control_bot.py, bot/agent.py, bot/db.py changed at runtime; tests 816/816 locally and in a server staging copy; backup /root/predeploy-50-20261224-0344). Not yet exercised on live Telegram.
 #79 fixed 2026-12-24 (offline tests 820/820, not deployed): the reader sees cancelled orders, so a message about one stays on it; «оформить заново» opens a new order with the old details.
 #79 deployed 2026-12-24 ~12:23 MSK (master c76a17c; bot/agent.py, bot/reader.py, bot/collect.py changed at runtime, only bots@irina restarted; tests 820/820 locally and in a server staging copy; backup /root/predeploy-79-20261224-1220). Not yet exercised on live Telegram.
+#68 fixed 2026-12-24 (offline tests 825/825, not deployed): a reply that nearly repeats one of Irina's last 10 messages gets one retry, then goes out and is logged; the antiplagiat prompt line is now in the second person.
