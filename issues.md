@@ -3643,7 +3643,7 @@ not, the live reply retried, a repeat stripped to «Поняла Вас.», a cl
 and a real discount left alone. 5 fail on master (the last passes either way: it guards against false hits).
 Full suite 806/806. Not checked on the real model or live Telegram.
 
-**Cause fix (2026-12-24, after the deploy).** The guard above catches the false claim after it is written.
+**Cause fix (2026-12-24, after the deploy; DEPLOYED 2026-12-24 ~15:46 MSK).** The guard above catches the false claim after it is written.
 The likely reason the model wrote it: the «[Состояние заказа]» block listed discounts on the client's *past*
 orders («скидка: referral») but said nothing about the price or the discount of the order in focus. The block
 now ends the stage line with a fact from code (`_price_note`, from `session["price"]` and
@@ -4088,3 +4088,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #68 fixed 2026-12-24 (offline tests 825/825, not deployed): a reply that nearly repeats one of Irina's last 10 messages gets one retry, then goes out and is logged; the antiplagiat prompt line is now in the second person.
 #68 deployed 2026-12-24 ~14:47 MSK (master f0b357a; only bot/agent.py changed at runtime, only bots@irina restarted; tests 825/825 locally and in a server staging copy; backup /root/predeploy-68-20261224-1445). Not yet exercised on live Telegram.
 #69 cause fix 2026-12-24 (offline tests 827/827, not deployed): the state block now tells the model the named price and whether it includes a discount.
+#69 cause fix deployed 2026-12-24 ~15:46 MSK (master 2b38585; only bot/agent.py changed at runtime, only bots@irina restarted; tests 827/827 locally and in a server staging copy; backup /root/predeploy-69b-20261224-1543).
