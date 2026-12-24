@@ -1371,8 +1371,8 @@ def _state_block(persona_name: str, greeted: bool, collected: dict, status: str,
         ),
         "cancelled": (
             "Этот заказ отменён: расчёт больше не действует. Цену по нему не называй и оплату "
-            "не запрашивай. Если клиент передумал и снова хочет эту работу — вызови start_new_order и "
-            "веди сбор данных заново."
+            "не запрашивай. Если клиент пишет о нём так, будто заказ в силе (согласен с ценой, спрашивает, "
+            "как оплатить), — скажи, что расчёт по этой работе был отменён, и спроси, оформить ли её заново."
         ),
     }.get(status, "")
     if orders_block:
@@ -2989,9 +2989,16 @@ def _read_field_properties() -> dict:
     return props
 
 
+def _reader_orders(orders: list[dict]) -> list[dict]:
+    """Заказы, которые видит разбор: живые и отменённые (со стадией «отменён», issues.md #79) — иначе
+    сообщение об отменённом заказе («да, цена подходит») уходило к другому заказу клиента. Отказы по
+    технической теме разбор по-прежнему не видит."""
+    return [o for o in orders if o.get("status") != "declined"]
+
+
 def _read_messages(session: dict, orders: list[dict]) -> list[dict]:
     labels = _order_labels(orders)
-    orders_text = reader.format_orders(_live_orders(orders), labels, _STATUS_HUMAN, FIELD_LABELS,
+    orders_text = reader.format_orders(_reader_orders(orders), labels, _STATUS_HUMAN, FIELD_LABELS,
                                        REQUIRED_FIELDS, session.get("order_id"))
     dialog_text = reader.format_dialog(session["messages"], labels, _READ_MESSAGE_MAX_CHARS)
     return reader.build_messages(_today_human(), orders_text, dialog_text)
@@ -3210,8 +3217,9 @@ async def _read_message(persona_key: str, chat_id: int, session: dict, orders: l
     except Exception:
         logger.warning("read_message persona=%s chat=%s — вызов модели не удался", persona_key, chat_id, exc_info=True)
         return None
-    valid_ids = {o["order_id"] for o in _live_orders(orders) if o.get("order_id")}
-    result = reader.parse(tool_calls, valid_ids, _sanitize_extracted)
+    valid_ids = {o["order_id"] for o in _reader_orders(orders) if o.get("order_id")}
+    reopen_ids = {o["order_id"] for o in orders if o.get("order_id") and o.get("status") == "cancelled"}
+    result = reader.parse(tool_calls, valid_ids, _sanitize_extracted, reopen_ids)
     last = session["messages"][-1].get("content") if session["messages"] else ""
     if result is not None and reader.is_file_only(last if isinstance(last, str) else ""):
         result.fields.pop("methodics", None)   # голый файл — не ответ про методичку (issues.md #34, #60)

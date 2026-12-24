@@ -7,7 +7,7 @@
 """
 import re
 from collections import Counter
-from dataclasses import dataclass, field as dc_field
+from dataclasses import dataclass, field as dc_field, replace
 
 from . import pricing, reader
 
@@ -27,6 +27,7 @@ NEW_ORDER = "new"                      # order_id заказа, который �
 
 COLLECTING = "collecting"
 QUOTE_STATUSES = ("quoted", "discount_offered")
+CANCELLED = "cancelled"
 REQUIRED = ("work_type", "topic", "deadline", "originality")
 ASK_ONCE = ("methodics", "wishes", "referral")   # необязательные: спрашиваем один раз
 # Ключ в asked: вопросы, которые уже не задаём ни по одному заказу чата. Рекомендацию спрашиваем один раз
@@ -163,6 +164,12 @@ def decide(read: "reader.ReadResult | None", orders: list[dict], focus_id: str |
     cancel_ids = list(read.cancel_order_ids)
 
     if read.kind == reader.NEW_WORK:
+        again = by_id.get(read.order_id) if read.order_id else None
+        if again is not None and again.get("status") == CANCELLED:
+            # Клиент снова хочет работу из отменённого заказа (issues.md #79): новый заказ берёт всё, что было
+            # известно по отменённому, поверх — сказанное сейчас. Сам отменённый заказ не возвращаем.
+            known = {k: v for k, v in (again.get("collected") or {}).items() if v}
+            read = replace(read, order_id=None, fields={**known, **read.fields})
         same = next((o for o in collecting if not _is_empty(o) and _same_work(o, read.fields)), None)
         empty = next((o for o in collecting if _is_empty(o)), None)
         if same is not None:
