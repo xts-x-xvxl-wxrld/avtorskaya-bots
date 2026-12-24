@@ -195,7 +195,10 @@ def _repeats_earlier_reply(text: str | None, messages: list[dict]) -> str | None
         return None
     earlier = [m["content"] for m in messages if m.get("role") == "assistant" and isinstance(m.get("content"), str)]
     for old in reversed(earlier[-REPEAT_LOOKBACK:]):
-        if difflib.SequenceMatcher(None, new, _norm_reply(old)).ratio() >= REPEAT_SIMILARITY:
+        old_norm = _norm_reply(old)
+        if re.findall(r"\d+", new) != re.findall(r"\d+", old_norm):
+            continue   # другие числа — другие факты: «Цена реферата — 4500 ₽» не повтор «Цена эссе — 1000 ₽» (#81)
+        if difflib.SequenceMatcher(None, new, old_norm).ratio() >= REPEAT_SIMILARITY:
             return old
     return None
 
@@ -209,6 +212,29 @@ def _claims_discount(text: str | None) -> list[str]:
                                   r"действует|включен|включён)|\bбез\s+скидк|\bесли\b", sentence, re.IGNORECASE)):
             out.append(sentence)
     return out
+
+
+# 3d) Модель сама предлагает скидку, не вызвав offer_decline_discount: «Понимаю. Могу предложить разовую
+#     скидку на первый заказ — пересчитаю цену?» постоянному клиенту (живой тест 2026-12-24, issues.md #80).
+#     Скидку решает только инструмент. Отрицание («скидку сделать не можем»), условие («если порекомендуете…»)
+#     и программа рекомендаций — не предложение; «посмотрю, что можно сделать со скидкой» — тоже (как в #69).
+_DISCOUNT_OFFER_RE = re.compile(
+    r"\b(?:могу|можем|готова|готовы|предлож\w*|предлаг\w*|сделаю|сделаем|дам|дадим|пересчита\w*)"
+    r"\b[^.!?\n]{0,40}?скидк"
+    r"|\bскидк\w*[^.!?\n]{0,30}?\b(?:могу|можем|предлож\w*|предлаг\w*|сделаю|сделаем|дам|дадим|пересчита\w*)",
+    re.IGNORECASE,
+)
+_NOT_AN_OFFER_RE = re.compile(
+    r"\bне\s+(?:\S+\s+)?(?:могу|можем|сделаем|сделать|предлож\w*|предлаг\w*|положен\w*|получится|выйдет)"
+    r"|\bнельзя\b|\bнет\b|\bесли\b|рекоменд|\bдруг",
+    re.IGNORECASE,
+)
+
+
+def _offers_discount(text: str | None) -> list[str]:
+    """Предложения ответа, где модель сама предлагает скидку. Пустой список — таких нет."""
+    return [s for s in re.findall(r"[^.!?\n]+[.!?]*", text or "")
+            if _DISCOUNT_OFFER_RE.search(s) and not _NOT_AN_OFFER_RE.search(s)]
 
 
 def _has_discount(orders: list[dict]) -> bool:
@@ -4129,6 +4155,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     requisites_promise_sent = False     # issues.md #71
     payment_claim_guard_sent = False    # issues.md #44
     discount_claim_sent = False         # issues.md #69
+    discount_offer_sent = False         # issues.md #80
     repeat_nudge_sent = False           # issues.md #68
     volume_nudge_sent = False
     assumed_volume = None   # (страниц, цена) из последнего calculate_price этого хода, если объём подставлен
@@ -4168,7 +4195,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
             "nudge": nudge_sent or payment_nudge_sent or price_guard_sent or volume_nudge_sent or originality_nudge_sent
                      or draft_nudge_sent or correction_nudge_sent or stale_nudge_sent
                      or requisites_guard_sent or payment_claim_guard_sent or requisites_promise_sent
-                     or discount_claim_sent or repeat_nudge_sent,
+                     or discount_claim_sent or repeat_nudge_sent or discount_offer_sent,
             "history_msgs": len(working_messages) - 1,
         }
         try:
@@ -4703,6 +4730,48 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
                     _auto_escalate_on_invented_price, persona_name, chat_id, username, session, text, user_text, invented,
                 )
             text = _SAFE_HANDOFF_REPLY
+
+        # Модель сама предлагает скидку, не вызвав offer_decline_discount (issues.md #80). Стоит после price_guard:
+        # выдуманную сумму со скидкой («скидку — 8183 ₽») ведёт он. Тот же порядок, что у #69: подсказка вызвать
+        # инструмент; если опять — предложения со скидкой убираем; если ничего не осталось — безопасная фраза и
+        # администратор. Скидка, записанная кодом, или вызов инструмента на этом ходу — не повод.
+        offered = [] if "offer_decline_discount" in tools_called else _offers_discount(text)
+        if offered and not session["paused"] and not _has_discount(_chat_orders(persona_key, chat_id, session)):
+            if not discount_offer_sent:
+                discount_offer_sent = True
+                usage.record_event("discount_offer_nudge", usage_meta, snippet=text[:200])
+                logger.warning("discount_offer_nudge persona=%s chat=%s — модель сама предложила скидку: %r",
+                               persona_key, chat_id, text[:200])
+                working_messages.append({"role": "assistant", "content": text})
+                working_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Ты сама предлагаешь клиенту скидку, а положена ли она — решает только инструмент. "
+                            "Скидку не предлагай и не обещай. Если клиент сомневается в цене или просит "
+                            "скидку — вызови offer_decline_discount и ответь по его результату; иначе ответь "
+                            "на сообщение клиента без слов о скидке."
+                        ),
+                    }
+                )
+                continue
+            kept = text
+            for sentence in offered:
+                kept = kept.replace(sentence, "")
+            kept = re.sub(r"[ \t]{2,}", " ", re.sub(r"\n{3,}", "\n\n", kept)).strip()
+            usage.record_event("discount_offer_stripped", usage_meta, snippet=text[:200], kept=bool(kept))
+            logger.warning("discount_offer_stripped persona=%s chat=%s — скидка предложена и после повтора: %r",
+                           persona_key, chat_id, text[:200])
+            if re.search(r"\w", kept):
+                text = kept
+            else:
+                await asyncio.to_thread(
+                    _tool_escalate_to_admin, persona_name, chat_id, username, session,
+                    "Автоэскалация: модель дважды подряд сама предложила клиенту скидку, не вызвав "
+                    f"offer_decline_discount — клиенту отправлено: «{_SAFE_HANDOFF_REPLY}». Ответ модели: "
+                    f"«{text[:300]}». Сообщение клиента: «{user_text[:500]}»",
+                )
+                text = _SAFE_HANDOFF_REPLY
 
         # Цена названа, а объём, из которого она посчитана, — нет (клиент его не называл,
         # calculate_price подставил стандартный). Клиент принял бы цену, не зная, что она
