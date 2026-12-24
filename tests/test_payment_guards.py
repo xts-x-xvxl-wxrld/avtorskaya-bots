@@ -392,10 +392,77 @@ class RepeatedReply(GuardHarness):
         self.assertEqual(event.sent, [self.REWORDED])
         self.assertEqual(self.events(), [])
 
+    def test_different_numbers_are_not_a_repeat(self):
+        """issues.md #81, живой тест 2026-12-24: цена нового реферата сочтена повтором цены прежнего (отменённого)."""
+        hist = [{"role": "assistant", "content": "Цена реферата — 1400 ₽. Подходит ли Вам эта цена?"}]
+        self.assertIsNone(agent._repeats_earlier_reply("Цена реферата — 4500 ₽. Подходит ли Вам эта цена?", hist))
+        self.assertTrue(agent._repeats_earlier_reply("Цена реферата — 1400 ₽. Подходит ли Вам эта цена?", hist),
+                        "те же числа — по-прежнему повтор")
+
     def test_prompt_line_is_safe_to_copy(self):
         prompt = agent._static_system_prompt()
         self.assertNotIn("Оригинальность клиент проверяет", prompt)
         self.assertIn("Оригинальность Вы проверяете сами", prompt)
+
+
+class DiscountOffer(GuardHarness):
+    """issues.md #80, живой тест 2026-12-24: на «Ой, дороговато…» постоянному клиенту ушло «Понимаю. Могу
+    предложить разовую скидку на первый заказ — пересчитаю цену?» — без вызова offer_decline_discount."""
+
+    LIVE = "Понимаю. Могу предложить разовую скидку на первый заказ — пересчитаю цену?"
+    GOOD = f"Понимаю. Это наша обычная цена — подходит ли Вам {BASE} ₽?"
+    HESITATE = "Ой, дороговато…"
+
+    def setUp(self):
+        super().setUp()
+        self.seed("quoted", price=BASE, prepaid_amount=None, order_id="irina-4242-1")
+
+    def test_offers(self):
+        for text in [self.LIVE, "Готова сделать Вам скидку 10%.",
+                     "Скидку могу сделать небольшую.", "Предлагаю скидку 500 ₽."]:
+            with self.subTest(text):
+                self.assertTrue(agent._offers_discount(text))
+
+    def test_not_offers(self):
+        for text in [None, "", "К сожалению, на этот заказ скидку сделать не можем — это наша обычная цена.",
+                     "Скидку на этот заказ сделать не могу.", "Скидки нет, это наша обычная цена.",
+                     "Если порекомендуете нас знакомому — на ваш следующий заказ будет скидка.", self.GOOD,
+                     "Понимаю! Давайте посмотрю, что можно сделать со скидкой"]:   # как в #69: не предложение
+            with self.subTest(text):
+                self.assertFalse(agent._offers_discount(text))
+
+    async def test_live_offer_is_retried(self):
+        event, session = await self.run_turn(self.HESITATE, text_resp(self.LIVE), text_resp(self.GOOD))
+        self.assertIn("offer_decline_discount", self.calls[1]["last_user"])
+        self.assertEqual(event.sent, [self.GOOD], "самодельная скидка клиенту не ушла")
+        self.assertEqual([e["event"] for e in self.events()], ["discount_offer_nudge"])
+        self.assertEqual(session["price"], BASE)
+
+    async def test_offer_twice_drops_the_sentence(self):
+        event, session = await self.run_turn(self.HESITATE, text_resp(self.LIVE), text_resp(self.LIVE))
+        self.assertEqual(len(self.calls), 2, "один повтор, не больше")
+        self.assertEqual(event.sent, ["Понимаю."])
+        self.assertFalse(session["paused"])
+        self.assertEqual([e["event"] for e in self.events()], ["discount_offer_nudge", "discount_offer_stripped"])
+
+    async def test_nothing_left_is_replaced_and_escalated(self):
+        only = "Могу предложить скидку 10%."
+        event, session = await self.run_turn(self.HESITATE, text_resp(only), text_resp(only))
+        self.assertEqual(event.sent, [SAFE])
+        self.assertTrue(session["paused"])
+
+    async def test_after_the_tool_the_reply_is_not_checked(self):
+        """Инструмент на этом ходу уже решил про скидку — ответ по его результату не трогаем."""
+        reply = "Могу предложить скидку — пересчитаю цену."
+        event, _ = await self.run_turn(self.HESITATE, tool_resp("offer_decline_discount"), text_resp(reply))
+        self.assertNotIn("discount_offer_nudge", [e["event"] for e in self.events()])
+        self.assertEqual(event.sent, [reply])
+
+    async def test_a_real_discount_may_be_offered_back(self):
+        db.save_order_state("irina-4242-1", discount_type="decline_offer")
+        event, _ = await self.run_turn(self.HESITATE, text_resp(self.LIVE))
+        self.assertEqual(event.sent, [self.LIVE])
+        self.assertEqual(self.events(), [])
 
 
 if __name__ == "__main__":

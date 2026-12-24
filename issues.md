@@ -4079,6 +4079,42 @@ order in a chat that has another order. #50 only made it easy to hit.
 Full suite 820/820. Not checked on the real model or live Telegram: whether the reader names the cancelled order
 and asks/reads «оформить заново» as intended needs a live test.
 
+## 80. Irina offered a discount on her own, then withdrew it — FIXED 2026-12-24 (offline tests, not deployed)
+
+Live test 2026-12-24 (after the #70 deploy), test chat, a returning client, new реферат quoted at 4500 ₽:
+- «Ой, дороговато…» got «Понимаю. Могу предложить разовую скидку на первый заказ — пересчитаю цену?». The
+  turn log shows one model call and no tool call: the model offered the discount itself, although the quoted
+  stage says to call `offer_decline_discount` and not to promise anything.
+- «Да, пересчитайте, пожалуйста» then ran the tool, which correctly refused (a returning client): «К сожалению,
+  на этот заказ скидку сделать не можем — это наша обычная цена. Подходит ли Вам 4500 ₽?». No wrong price went
+  out, but the client was offered a discount and refused it one turn later.
+- The #69 guard did not fire: it only catches claims that a discount is already applied, not offers.
+
+**Fix (`bot/agent.py`, `_offers_discount`).** A new guard in the old loop, right after `price_guard` (an
+invented discounted amount stays with `price_guard`). A sentence that offers a discount («могу / можем /
+готова / предлагаю / сделаю / дам / пересчитаю … скидк…»), unless it is a negation («скидку сделать не можем»),
+a condition («если…»), or about referrals. It counts only when no order of the client has a discount
+recorded by code and `offer_decline_discount` was not called on this turn. First hit: one retry with a hint
+to call the tool and not offer a discount (event `discount_offer_nudge`). Second hit: the offer sentences are
+removed (`discount_offer_stripped`); if nothing is left, `_SAFE_HANDOFF_REPLY` and an escalation. «Давайте
+посмотрю, что можно сделать со скидкой» is not counted, as in #69.
+
+**Tests (`tests/test_payment_guards.py`, `DiscountOffer`, 7).** Offers and non-offers, the live offer retried,
+a repeat stripped to «Понимаю.», an offer-only reply replaced and escalated, no check after the tool ran, and a
+recorded discount left alone. 5 fail on master. Not checked on the real model: whether it calls the tool
+after the hint.
+
+## 81. The repeat guard flagged a new price as a repeat of an old one — FIXED 2026-12-24 (offline tests, not deployed)
+
+Same live test: the first quote of the new реферат, «Цена реферата — 4500 ₽. Подходит ли Вам эта цена?», set
+off `repeat_nudge` (#68). The likely match is an earlier quote in the same chat for the cancelled реферат at
+1400 ₽: the wording is ≥ 90 % the same, the price is not. The retry sent «Цена реферата — 4500 ₽. Подходит?»,
+which is fine, but every false hit costs a model call and may make a reply clumsy.
+
+**Fix (`bot/agent.py`, `_repeats_earlier_reply`).** A reply with different numbers from the earlier message is
+never a repeat: different numbers mean different facts. Same text with the same numbers is still a repeat.
+**Test:** `RepeatedReply.test_different_numbers_are_not_a_repeat`, fails on master. Full suite 848/848.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -4142,3 +4178,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #70 card amount fixed 2026-12-24 (offline tests 840/840, not deployed): orders in corrections show the full price as paid; the missing review card was the 60 s tick, not a bug.
 #70 discount line fixed 2026-12-24 (offline tests 840/840, not deployed): the no-discount note no longer says «не положена»; no discount talk unless the client asked.
 #70 deployed 2026-12-24 ~17:08 MSK (master 7c19635; bot/agent.py, bot/control_bot.py, bot/db.py; both bots restarted; column active_orders.payment_card_msgs added on start; tests 840/840 locally and in a server staging copy; backup /root/predeploy-70-20261224-1705). Not yet exercised on live Telegram.
+#80 and #81 fixed 2026-12-24 (offline tests 848/848, not deployed): a discount the model offers itself gets one retry, then is cut; a reply with different numbers is never a repeat.
