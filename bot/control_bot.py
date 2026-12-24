@@ -18,7 +18,7 @@ from . import agent, db, sheets
 from .scheduler import (CLIENT_DELIVERY_TEXT_LIMIT, DEFAULT_COMPLETION_TEXT, DEFAULT_REVISION_REPLY_TEXT,
                         MANUAL_NUDGE_AFTER_HOURS, completion_text, manual_nudge_blocker, manual_nudge_text)
 from .pricing import _EMPTY_TEXT_MARKERS, writer_payout
-from .tg_limits import send_long_message
+from .tg_limits import send_long_message, split_text
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -573,6 +573,7 @@ async def _apply_claim(client: TelegramClient, order_id: str, sender_id: int) ->
                 await client.send_message(admin_id, admin_text)
             except Exception:
                 logger.exception("Failed to notify admin=%s about claim order_id=%s", admin_id, order_id)
+    await _refresh_payment_cards(client, order_id)
     return True
 
 
@@ -657,6 +658,7 @@ async def _apply_reassign(client: TelegramClient, order_id: str, new_id: int | N
         except Exception:
             logger.exception("Failed to notify admin=%s about reassign order_id=%s", admin_id, order_id)
 
+    await _refresh_payment_cards(client, order_id)
     return order, None
 
 
@@ -692,6 +694,7 @@ async def _apply_pause_payment(client: TelegramClient, order_id: str, note: str 
     order["escalated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     order["escalation_notified"] = True  # вы сами это инициировали, повторно уведомлять не нужно
     order["payment_pause_client_pending"] = True
+    order["payment_card_msgs"] = []   # «⏸ Оплаты нет» нажата — карточку больше не обновляем (#70)
     _save(order)
 
     claimed_by = _claimant(order)
@@ -1616,7 +1619,7 @@ async def _claimant_names(client: TelegramClient, session: dict) -> dict:
 
 
 async def _send_card(client: TelegramClient, to: int, text: str, buttons, files=None,
-                     files_caption: str | None = None) -> None:
+                     files_caption: str | None = None):
     """Карточка с кнопками и файлы к ней — двумя сообщениями.
 
     Telethon отправляет список файлов (даже из одного) альбомом — SendMultiMediaRequest,
@@ -1634,7 +1637,7 @@ async def _send_card(client: TelegramClient, to: int, text: str, buttons, files=
             text += "\n\n⚠️ Файлы к этой карточке отправить не удалось."
     # Длинная тема/пожелания/правки клиента могли не влезть и в 4096 — тогда
     # карточка не уходила совсем (issues.md #26); кнопки остаются на последнем куске.
-    await send_long_message(client, to, text, buttons=buttons)
+    return await send_long_message(client, to, text, buttons=buttons)   # последнее сообщение — с кнопками
 
 
 async def _broadcast_new_orders(client: TelegramClient) -> None:
@@ -1998,18 +2001,39 @@ async def _notify_payment_reviews(client: TelegramClient) -> None:
         # её меню значит потерять кнопку (issues.md #41).
         buttons = buttons + [[Button.inline("🏠 Меню", "m:homenew")]]
         delivered = 0
+        cards = []
         for admin_id in _admin_ids():
             try:
-                await _send_card(client, admin_id, text, buttons, files,
-                                 f"Чек / файлы клиента к заказу {session['order_id']}")
+                sent = await _send_card(client, admin_id, text, buttons, files,
+                                        f"Чек / файлы клиента к заказу {session['order_id']}")
                 delivered += 1
+                if getattr(sent, "id", None) and len(split_text(text)) == 1:
+                    cards.append([admin_id, sent.id])   # карточку из одного сообщения можно обновить (#70)
             except Exception:
                 logger.exception("Failed to notify admin=%s about payment review chat=%s", admin_id, session["chat_id"])
         if not delivered:
             continue  # ни один админ не получил — повторим на следующем тике (issues.md #26)
 
         session["payment_claim_notified"] = True
+        session["payment_card_msgs"] = cards
         _save(session)
+
+
+async def _refresh_payment_cards(client: TelegramClient, order_id: str) -> None:
+    """Заказ взяли или передали — карточки «💳 Проверьте оплату» у админов показывают нового исполнителя
+    вместо «🆓 Свободен» (issues.md #70). Ошибка правки не мешает ни захвату, ни передаче."""
+    order = db.get_order(order_id)
+    if not order or not order.get("payment_card_msgs") or not order.get("payment_claim_note"):
+        return
+    text, buttons, _files = _payment_review_card(order, await _claimant_names(client, order))
+    if len(split_text(text)) > 1:
+        return
+    buttons = buttons + [[Button.inline("🏠 Меню", "m:homenew")]]
+    for chat_id, message_id in order["payment_card_msgs"]:
+        try:
+            await client.edit_message(chat_id, message_id, text, buttons=buttons)
+        except Exception as exc:   # удалено, не изменилось и т.п.
+            logger.warning("payment card refresh failed order_id=%s chat=%s: %s", order_id, chat_id, exc)
 
 
 def _deliverable_review_card(session: dict, names: dict | None = None,

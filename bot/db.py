@@ -116,6 +116,9 @@ _ORDER_COLUMNS = {
     "payment_claim_note": ("TEXT", "text", None),
     "payment_claim_at": ("TEXT", "text", None),
     "payment_claim_notified": ("INTEGER NOT NULL DEFAULT 0", "bool", False),
+    # карточки «💳 Проверьте оплату», разосланные админам: [[chat_id, message_id], ...]. Их обновляют, когда
+    # заказ берёт или получает исполнитель, — иначе в них оставалось «🆓 Свободен» (issues.md #70)
+    "payment_card_msgs": ("TEXT NOT NULL DEFAULT '[]'", "json", []),
     # /pause_payment и /resume_payment (см. control_bot.py) — персональный аккаунт
     # (не сам internal-бот) ещё должен сообщить об этом клиенту на своём тике
     "payment_pause_client_pending": ("INTEGER NOT NULL DEFAULT 0", "bool", False),
