@@ -1316,8 +1316,27 @@ def _order_is_finished(order: dict) -> bool:
     return hours is None or hours > load_pricing().get("guarantee_days", 30) * 24
 
 
+_DISCOUNT_HUMAN = {"decline_offer": "разовая скидка за сомнение в цене",
+                   "referral": "скидка за рекомендацию", "referral_credit": "скидка за рекомендацию"}
+_NO_PRICE_STATUSES = ("collecting", "declined", "cancelled")
+
+
+def _price_note(session: dict | None) -> str:
+    """Названная цена заказа в фокусе и есть ли в ней скидка — для _state_block (issues.md #69). Без этой
+    строки модель видела скидки только у прошлых заказов и написала «Скидка уже учтена в цене», когда
+    скидки не было. Только факт из кода; сама скидка по-прежнему решается _resolve_discount_type."""
+    if not session or session.get("price") is None or session.get("status") in _NO_PRICE_STATUSES:
+        return ""
+    discount = session.get("discount_type")
+    if discount in _DISCOUNT_HUMAN:
+        return f"Названная цена: {session['price']} ₽, в ней уже учтена {_DISCOUNT_HUMAN[discount]}."
+    return (f"Названная цена: {session['price']} ₽, скидки в этой цене нет — не говори клиенту, что скидка "
+            "учтена или сделана.")
+
+
 def _state_block(persona_name: str, greeted: bool, collected: dict, status: str,
-                 persona_key: str, chat_id: int, orders_block: str = "", router_note: str = "") -> str:
+                 persona_key: str, chat_id: int, orders_block: str = "", router_note: str = "",
+                 price_note: str = "") -> str:
     """Всё, что меняется от хода к ходу: имя персоны, дата, собранные поля, стадия.
     Уходит не в system, а префиксом к последнему сообщению клиента (см.
     _build_working_messages) — иначе любое изменение здесь ломало бы кеш всего,
@@ -1418,7 +1437,7 @@ def _state_block(persona_name: str, greeted: bool, collected: dict, status: str,
 
 {order_history}
 {orders_block}
-Текущая стадия заказа: {status}. {stage_instruction}
+Текущая стадия заказа: {status}. {stage_instruction}{" " + price_note if price_note else ""}
 
 [Сообщение клиента]
 """
@@ -1657,7 +1676,7 @@ def _api_message(m: dict, labels: dict | None = None) -> dict:
 def _build_working_messages(persona_name: str, greeted: bool, collected: dict, status: str,
                             persona_key: str, chat_id: int, history: list[dict],
                             labels: dict | None = None, orders_block: str = "",
-                            router_note: str = "") -> list[dict]:
+                            router_note: str = "", price_note: str = "") -> list[dict]:
     """Порядок рассчитан на кеш префикса Kimi, где совпадение идёт с начала запроса
     и до первого изменившегося токена (замер на живом API: tools стоят в префиксе
     раньше system, reasoning_effort — между ними, блок кеша — 128 токенов):
@@ -1671,7 +1690,7 @@ def _build_working_messages(persona_name: str, greeted: bool, collected: dict, s
     session["messages"] не трогаем, иначе блок состояния осел бы в сохранённой истории."""
     *earlier, last = history
     state = _state_block(persona_name, greeted, collected, status, persona_key, chat_id, orders_block,
-                         router_note)
+                         router_note, price_note)
     last = _api_message(last)
     return (
         [{"role": "system", "content": _static_system_prompt()}]
@@ -3483,6 +3502,7 @@ async def _write_reply(persona_key: str, persona_name: str, chat_id: int, sessio
     working = _build_working_messages(
         persona_name, True, session["collected"], session["status"], persona_key, chat_id, history,
         labels=labels, orders_block=_orders_block(session, orders, labels or {}),
+        price_note=_price_note(session),
     )
     working[-1] = {**working[-1], "content": working[-1]["content"] + "\n\n" + _writer_task(plan)}
     meta = {
@@ -4088,7 +4108,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     working_messages = _build_working_messages(
         persona_name, greeted, session["collected"], session["status"], persona_key, chat_id,
         trim_history(messages), labels=labels, orders_block=_orders_block(session, orders, labels or {}),
-        router_note=router_note,
+        router_note=router_note, price_note=_price_note(session),
     )
     history_end = len(working_messages)   # дальше в working_messages идёт только то, что добавил этот ход
 

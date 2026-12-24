@@ -3643,6 +3643,20 @@ not, the live reply retried, a repeat stripped to «Поняла Вас.», a cl
 and a real discount left alone. 5 fail on master (the last passes either way: it guards against false hits).
 Full suite 806/806. Not checked on the real model or live Telegram.
 
+**Cause fix (2026-12-24, after the deploy).** The guard above catches the false claim after it is written.
+The likely reason the model wrote it: the «[Состояние заказа]» block listed discounts on the client's *past*
+orders («скидка: referral») but said nothing about the price or the discount of the order in focus. The block
+now ends the stage line with a fact from code (`_price_note`, from `session["price"]` and
+`session["discount_type"]`): «Названная цена: 2000 ₽, скидки в этой цене нет — не говори клиенту, что скидка
+учтена или сделана», or «…в ней уже учтена разовая скидка за сомнение в цене / скидка за рекомендацию». Not
+shown while collecting, or for declined and cancelled orders. Both the old loop and the code-led writer get
+it. Only text for the model: discount rules (`_resolve_discount_type`) and prices are unchanged. The system
+prompt is unchanged, so the provider cache is not affected.
+- **The ignored question** stays unchecked: deciding in code whether a reply answers the client's message is
+  not reliable, and the retry hint already asks for it.
+- **Tests (`DiscountClaim`, +2):** the note itself, and the no-discount line reaching the model's last
+  message on a live-shaped turn. Both fail on master. Full suite 827/827.
+
 ## 70. Smaller wording problems from the 2026-12-23 test — OPEN
 
 - **Typo.** «Отличио!» sent to the client: a typo in a ready-made or written reply. Find the source.
@@ -4073,3 +4087,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #79 deployed 2026-12-24 ~12:23 MSK (master c76a17c; bot/agent.py, bot/reader.py, bot/collect.py changed at runtime, only bots@irina restarted; tests 820/820 locally and in a server staging copy; backup /root/predeploy-79-20261224-1220). Not yet exercised on live Telegram.
 #68 fixed 2026-12-24 (offline tests 825/825, not deployed): a reply that nearly repeats one of Irina's last 10 messages gets one retry, then goes out and is logged; the antiplagiat prompt line is now in the second person.
 #68 deployed 2026-12-24 ~14:47 MSK (master f0b357a; only bot/agent.py changed at runtime, only bots@irina restarted; tests 825/825 locally and in a server staging copy; backup /root/predeploy-68-20261224-1445). Not yet exercised on live Telegram.
+#69 cause fix 2026-12-24 (offline tests 827/827, not deployed): the state block now tells the model the named price and whether it includes a discount.
