@@ -238,7 +238,8 @@ def _offers_discount(text: str | None) -> list[str]:
 
 
 def _has_discount(orders: list[dict]) -> bool:
-    """Хоть у одного заказа клиента скидка записана кодом (calculate_price / рекомендация)."""
+    """Хоть у одного из заказов скидка записана кодом (calculate_price / рекомендация). Гарды #69 и #80
+    передают только заказ в фокусе: скидка давно закрытого заказа не разрешает обещать её новому (#80)."""
     return any(o.get("discount_type") not in (None, "", "none") for o in orders)
 
 
@@ -4599,7 +4600,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         # подсказкой; если опять — эти предложения убираем (остальной ответ уходит), а если без них
         # ничего не осталось — безопасная фраза и разбор администратором. Скидку решает только код.
         claimed = _claims_discount(text)
-        if claimed and not session["paused"] and not _has_discount(_chat_orders(persona_key, chat_id, session)):
+        if claimed and not session["paused"] and not _has_discount([session]):
             if not discount_claim_sent:
                 discount_claim_sent = True
                 usage.record_event("discount_claim_nudge", usage_meta, snippet=text[:200])
@@ -4736,7 +4737,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         # инструмент; если опять — предложения со скидкой убираем; если ничего не осталось — безопасная фраза и
         # администратор. Скидка, записанная кодом, или вызов инструмента на этом ходу — не повод.
         offered = [] if "offer_decline_discount" in tools_called else _offers_discount(text)
-        if offered and not session["paused"] and not _has_discount(_chat_orders(persona_key, chat_id, session)):
+        if offered and not session["paused"] and not _has_discount([session]):
             if not discount_offer_sent:
                 discount_offer_sent = True
                 usage.record_event("discount_offer_nudge", usage_meta, snippet=text[:200])

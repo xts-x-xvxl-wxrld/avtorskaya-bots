@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from bot import agent, db  # noqa: E402
 from bot.pricing import calculate_price  # noqa: E402
-from test_tool_skip_guards import FULL, SAFE, GuardHarness, text_resp, tool_resp  # noqa: E402
+from test_tool_skip_guards import FULL, SAFE, FakeEvent, GuardHarness, text_resp, tool_resp  # noqa: E402
 
 ENV = {"IRINA_PAYMENT_PHONE": "+79990001122", "IRINA_PAYMENT_BANK": "Тестбанк",
        "IRINA_PAYMENT_RECIPIENT": "Тестова Т."}
@@ -274,6 +274,13 @@ class RequisitesPromise(GuardHarness):
 
 
 
+def seed_old_discounted_order():
+    """Живой ретест #80, 2026-12-24: в чате давно сданный заказ со скидкой (8190 ₽, decline_offer)."""
+    old = db.create_order("irina", FakeEvent.chat_id)
+    db.save_order_state(old, status="completed", price=8190, discount_type="decline_offer")
+    return old
+
+
 class DiscountClaim(GuardHarness):
     """issues.md #69, живая проверка 2026-12-23: «Скидка уже учтена в цене 2000 ₽ — это итоговая сумма»
     при заказе без скидки."""
@@ -336,6 +343,13 @@ class DiscountClaim(GuardHarness):
         self.assertIn("1800 ₽, в ней уже учтена разовая скидка", note)
         self.assertIn("скидка за рекомендацию", agent._price_note({"status": "in_progress", "price": 1000,
                                                                     "discount_type": "referral_credit"}))
+
+    async def test_old_order_discount_does_not_switch_it_off(self):
+        """issues.md #80 (ретест): скидка закрытого заказа того же клиента не разрешает «скидка учтена» в новом."""
+        seed_old_discounted_order()
+        event, _ = await self.run_turn(self.FILES, text_resp(self.LIVE), text_resp(self.GOOD))
+        self.assertEqual(event.sent, [self.GOOD])
+        self.assertEqual([e["event"] for e in self.events()], ["discount_claim_nudge"])
 
     async def test_a_real_discount_may_be_mentioned(self):
         db.save_order_state("irina-4242-1", discount_type="hesitation")
@@ -457,6 +471,16 @@ class DiscountOffer(GuardHarness):
         event, _ = await self.run_turn(self.HESITATE, tool_resp("offer_decline_discount"), text_resp(reply))
         self.assertNotIn("discount_offer_nudge", [e["event"] for e in self.events()])
         self.assertEqual(event.sent, [reply])
+
+    async def test_old_order_discount_does_not_switch_it_off(self):
+        """Ретест 2026-12-24: «Могу пересчитать со скидкой для первого заказа. Проверить?» ушло, потому что
+        у давно сданного заказа в чате была скидка."""
+        seed_old_discounted_order()
+        retest = "Могу пересчитать со скидкой для первого заказа. Проверить?"
+        self.assertTrue(agent._offers_discount(retest))
+        event, _ = await self.run_turn(self.HESITATE, text_resp(retest), text_resp(self.GOOD))
+        self.assertEqual(event.sent, [self.GOOD])
+        self.assertEqual([e["event"] for e in self.events()], ["discount_offer_nudge"])
 
     async def test_a_real_discount_may_be_offered_back(self):
         db.save_order_state("irina-4242-1", discount_type="decline_offer")
