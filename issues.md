@@ -4128,6 +4128,34 @@ which is fine, but every false hit costs a model call and may make a reply clums
 never a repeat: different numbers mean different facts. Same text with the same numbers is still a repeat.
 **Test:** `RepeatedReply.test_different_numbers_are_not_a_repeat`, fails on master. Full suite 848/848.
 
+## 82. Irina asked «Подходит?» after every price — FIXED 2026-12-24 (offline tests, not deployed)
+
+The owner wants the price stated firmly, like «Стоимость реферата — 4500 ₽», not followed by «Подходит?» /
+«Подходит ли Вам эта цена?» (seen in every live quote, e.g. «Цена реферата — 4500 ₽. Подходит?»). The model
+did not add the question on its own: four instructions told it to ask.
+
+**Change (wording approved by the owner 2026-12-24).**
+- `bot/agent.py`, quoted stage: «Уточни, подходит ли клиенту предложение. Если да — вызови request_prepayment»
+  → «Цену называй утвердительно, без вопроса «подходит?». Если клиент согласен или спрашивает, как оплатить, —
+  вызови request_prepayment».
+- `save_order` tool description: «спроси клиента, подходит ли ему предложение» → «назови цену утвердительно
+  (без вопроса «подходит?») и по ответу клиента вызови…».
+- `offer_decline_discount` notes (no discount, #70; referral): «…и спроси, подходит ли» → «…без вопроса
+  «подходит?»».
+- Tone rule added to the static system prompt and `config/tone_guide.md`: «Цену называй утвердительно:
+  «Стоимость реферата — 4500 ₽». Не спрашивай, подходит ли цена, и не извиняйся за неё». The guide's price
+  example lost its «Подходит?». README payment section updated.
+- The «из расчёта N страниц — совпадает ли объём с методичкой?» question (#33) stays: it checks the volume,
+  not the price.
+
+Risk: without a question some clients may not know the next step and go quiet; «хорошо» / «как оплатить?»
+already lead to the prepayment request. The system prompt changes once, so the provider cache is rebuilt
+once after the deploy.
+
+**Tests:** new `tests/test_firm_price.py` (4: stage text, save_order description, system prompt, tone guide)
+and the no-discount note check in `tests/test_discount_rules.py`; all 5 fail on master. Full suite 854/854.
+Not checked on the real model: whether it drops the question in practice needs a live test.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -4194,3 +4222,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #80 and #81 fixed 2026-12-24 (offline tests 848/848, not deployed): a discount the model offers itself gets one retry, then is cut; a reply with different numbers is never a repeat.
 #80 and #81 deployed 2026-12-24 ~17:51 MSK (master e457025; only bot/agent.py changed at runtime, only bots@irina restarted; tests 848/848 locally and in a server staging copy; backup /root/predeploy-80-20261224-1748). Not yet exercised on live Telegram.
 #80 reopened after the live retest and fixed again 2026-12-24 (offline tests 850/850, not deployed): the discount guards check only the order in focus.
+#82 fixed 2026-12-24 (offline tests 854/854, not deployed): prices are stated firmly, without «Подходит?».
