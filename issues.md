@@ -4185,7 +4185,7 @@ tool the reply is not checked». Guard tests that used a price-doubt message to 
 the tool now use «Хм, надо подумать» (the doubt path no longer skips it); the budget test expects the code
 call. Full suite 859/859. Not checked on the real model.
 
-## 84. Irina skipped the quote and sent requisites straight away — FIXED 2026-12-24 (offline tests, not deployed)
+## 84. Irina skipped the quote and sent requisites straight away — FIXED 2026-12-24; DEPLOYED 2026-12-24 ~23:07 MSK
 
 Live test 2026-12-24 22:53, after the #82 and #83 deploys, test chat: a new доклад with all details in one
 message (1600 ₽). The client got only «Предоплата за доклад по биологии по теме «Фотосинтез»: 800 ₽ /
@@ -4287,3 +4287,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #83 fixed 2026-12-24 (offline tests 859/859, not deployed): on a price doubt at the quoted stage the code calls offer_decline_discount before the model.
 #83 deployed 2026-12-24 ~22:27 MSK (master 68606ce; only bot/agent.py changed at runtime, only bots@irina restarted; tests 859/859 locally and in a server staging copy; backup /root/predeploy-83-20261224-2225). Not yet exercised on live Telegram.
 #84 fixed 2026-12-24 (offline tests 862/862, not deployed): no prepayment request on the turn the price is first named.
+#84 deployed 2026-12-24 ~23:07 MSK (master 248dd19; only bot/agent.py changed at runtime, only bots@irina restarted; tests 862/862 locally and in a server staging copy; backup /root/predeploy-84-20261224-2304). Not yet exercised on live Telegram.
