@@ -1714,7 +1714,8 @@ def _api_message(m: dict, labels: dict | None = None) -> dict:
     к какому заказу отнесено, tg_id — id сообщения в Telegram, asked — какое поле спросил код, #60) и, если у клиента несколько
     открытых заказов, с пометкой работы впереди («[курсовая] …», issues.md #36)."""
     out = {k: v for k, v in m.items()
-           if k not in ("order", "tg_id", "asked", "files_read", "quote_asked", "cancel_confirm")}
+           if k not in ("order", "tg_id", "asked", "files_read", "quote_asked", "cancel_confirm",
+                        "change_request")}
     label = (labels or {}).get(m.get("order"))
     if label and m.get("role") in ("user", "assistant") and isinstance(out.get("content"), str):
         out["content"] = f"[{label}] {out['content']}"
@@ -3668,6 +3669,91 @@ def _reset_nudges(persona_key: str, chat_id: int, session: dict) -> None:
             db.save_order_state(other["order_id"], nudged_at=None)
 
 
+_CONTACT_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+|(?:https?://)?t(?:elegram)?\.me/\S+|(?<!\w)@\w{4,}", re.IGNORECASE)
+
+
+def _for_writer(text: str, order: dict) -> str:
+    """Слова клиента для исполнителя: без контактов и без сумм этого заказа — исполнитель не видит ни
+    клиента, ни цену (issues.md #2, #11). Другие числа не трогаем: они могут быть частью замечания."""
+    price, prepaid = order.get("price"), order.get("prepaid_amount")
+    money = {a for a in (price, prepaid, price - prepaid if price and prepaid else None) if a}
+
+    def hide_amount(m: re.Match) -> str:
+        return "[скрыто]" if int(re.sub(r"\D", "", m.group(0))) in money else m.group(0)
+
+    text = _CONTACT_RE.sub("[скрыто]", text)
+    text = _PHONE_LIKE_RE.sub("[скрыто]", text)
+    return _NUMBER_RE.sub(hide_amount, text).strip()
+
+
+def _pending_change(messages: list[dict]) -> dict | None:
+    """Просьба об изменении, по которой мы только что спросили «по какой работе?»: {"text", "orders", …}."""
+    last = next((m for m in reversed(messages) if m.get("role") == "assistant"), None)
+    return (last or {}).get("change_request")
+
+
+def _guarantee_expired(orders: list[dict]) -> set[str]:
+    limit = load_pricing().get("guarantee_days", 30) * 24
+    return {o["order_id"] for o in orders if o.get("order_id") and o.get("status") == "completed"
+            and (_hours_since(o.get("delivered_at")) or 0) > limit}
+
+
+def _plan_change(read: "reader.ReadResult", orders: list[dict], messages: list[dict],
+                 user_text: str) -> tuple["collect.Plan", "reader.ReadResult", str] | None:
+    """План для просьбы изменить работу (issues.md #85) или None — сообщение не об этом. Возвращает и текст
+    просьбы целиком: если сначала пришлось спросить, о какой работе речь, — вместе с первым сообщением."""
+    pending = _pending_change(messages)
+    if pending and read.kind in (reader.DETAILS, reader.QUESTION, reader.OTHER, reader.CHANGE):
+        choices = [o for o in orders if o.get("order_id") in pending["orders"]]
+        named = _named_orders(user_text, choices)
+        chosen = next(iter(named)) if len(named) == 1 else (
+            read.order_id if read.order_id in pending["orders"] else None)
+        read = reader.ReadResult(reader.CHANGE, chosen, {}, read.question if read.kind == reader.CHANGE else "",
+                                 urgent=pending["urgent"] or read.urgent,
+                                 new_scope=pending["new_scope"] or read.new_scope)
+        text = f"{pending['text']}\n{user_text}"
+        plan = collect.decide_change(read, orders if chosen else choices, text, _guarantee_expired(orders),
+                                     asked_which=True)
+        return plan, read, text
+    if read.kind != reader.CHANGE:
+        return None
+    return collect.decide_change(read, orders, user_text, _guarantee_expired(orders)), read, user_text
+
+
+async def _change_reply(persona_key: str, persona_name: str, chat_id: int, username: str | None, session: dict,
+                        plan: "collect.Plan", read: "reader.ReadResult", text: str, turn_id: str) -> str:
+    """Выполняет TO_WRITER / TO_PERSON и возвращает ответ клиенту. «Передала исполнителю» клиент слышит, только
+    если это правда: request_correction прошёл. Иначе — к человеку."""
+    meta = {"persona": persona_key, "chat_id": chat_id, "turn": turn_id, "status": session["status"]}
+    reason = plan.reason
+    if plan.step == collect.TO_WRITER:
+        result = await asyncio.to_thread(
+            _run_tool, "request_correction",
+            {"order_id": plan.order_id, "description": _for_writer(text, session),
+             "urgent": read.urgent or bool(_URGENT_RE.search(text))},
+            persona_name, persona_key, chat_id, username, session)
+        usage.record_event("change_by_code", meta, step=plan.step, order=plan.order_id,
+                           ok=not result.get("error"), snippet=text[:200])
+        if not result.get("error"):
+            reply = phrases.correction_passed(len(session["messages"]))
+            if plan.question:
+                answer = await _write_reply(persona_key, persona_name, chat_id, session,
+                                            _chat_orders(persona_key, chat_id, session),
+                                            collect.Plan(collect.ANSWER, plan.order_id, question=plan.question), turn_id)
+                statement = _drop_trailing_question(answer) if answer else ""
+                if statement:
+                    reply = f"{reply}\n\n{statement}"
+            return reply
+        reason = f"замечания к сданной работе не удалось передать исполнителю ({result['error']})"
+    else:
+        usage.record_event("change_by_code", meta, step=plan.step, order=plan.order_id, reason=reason,
+                           snippet=text[:200])
+    await asyncio.to_thread(
+        _tool_escalate_to_admin, persona_name, chat_id, username, session,
+        f"Клиент просит изменить работу: {reason}. Исполнителю это не передано. Сообщение клиента: «{text[:1000]}»")
+    return random.choice(_ESCALATION_REPLY_VARIANTS)
+
+
 async def _collect_turn(persona_key: str, persona_name: str, event, session: dict, user_msg: dict,
                         user_text: str, username: str | None, turn_id: str,
                         attachment_paths: list[str] | None,
@@ -3692,7 +3778,11 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
         # Ответ про методичку — краткое содержание из файла, не пересказ разбора («в файле», «Клиент прислал
         # файл …» — живая проверка 2026-12-22) (#45)
         read.fields.pop("methodics")
-    plan = collect.decide(read, orders, session.get("order_id"), user_text, asked)
+    change = _plan_change(read, orders, messages[:-1], user_text)
+    if change is not None and change[0].step == collect.HAND_OVER:
+        # Изменение до оплаты — обычные подробности заказа: на сборе данных их запишет код, дальше — прежний цикл
+        read.kind, change = reader.DETAILS, None
+    plan = change[0] if change is not None else collect.decide(read, orders, session.get("order_id"), user_text, asked)
     logger.info("collect_plan persona=%s chat=%s kind=%s order=%s fields=%s step=%s plan_order=%s field=%s reason=%s",
                 persona_key, chat_id, read.kind, read.order_id, sorted(read.fields), plan.step, plan.order_id,
                 plan.field, plan.reason)
@@ -3744,6 +3834,20 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
         return CollectOutcome(done=True, read_ok=True)
 
     valid = {o["order_id"] for o in orders if o.get("order_id")}
+    if change is not None:
+        _plan, change_read, change_text = change
+        _reset_nudges(persona_key, chat_id, session)
+        if plan.step == collect.ASK_WHICH:
+            works = [(o.get("collected") or {}).get("work_type") for o in orders if o.get("order_id") in plan.choices]
+            question = (phrases.which_order(works) if len({phrases.forms(w) for w in works}) == len(works)
+                        else _which_order_question([o for o in orders if o.get("order_id") in plan.choices]))
+            return await code_reply(question, change_request={
+                "text": change_text, "orders": plan.choices, "urgent": change_read.urgent,
+                "new_scope": change_read.new_scope})
+        if plan.order_id in valid and plan.order_id != session.get("order_id"):
+            _switch_to_order(persona_key, chat_id, session, plan.order_id)
+        return await code_reply(await _change_reply(persona_key, persona_name, chat_id, username, session, plan,
+                                                    change_read, change_text, turn_id))
     if plan.step == collect.HAND_OVER:
         # Заказ, от которого клиент отказывается, в фокус не берём: модель отвечала бы про него
         # («Поняла! Тогда по какому заказу вопрос?» — живая проверка 2026-12-23) (#76)

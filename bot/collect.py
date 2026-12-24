@@ -21,6 +21,8 @@ PRICE = "price"                        # всё собрано — считат�
 DECLINE = "decline"                    # техническая тема — существующий отказ
 ESCALATE = "escalate"                  # к человеку
 OTHER = "other"                        # не по делу — короткий ответ (модель), затем спросить field
+TO_WRITER = "to_writer"                # замечания к сданной работе — исполнителю (request_correction, код)
+TO_PERSON = "to_person"                # изменение, которое решает человек (escalate_to_admin, код)
 HAND_OVER = "hand_over"                # не стадия сбора данных — ход ведёт прежний цикл
 
 NEW_ORDER = "new"                      # order_id заказа, который этот ход откроет
@@ -28,6 +30,14 @@ NEW_ORDER = "new"                      # order_id заказа, который �
 COLLECTING = "collecting"
 QUOTE_STATUSES = ("quoted", "discount_offered")
 CANCELLED = "cancelled"
+DELIVERED = ("completed", "revision_requested", "revision_in_progress")
+PAID = ("awaiting_prepayment", "in_progress", "awaiting_final_payment", "awaiting_final_release")
+# Деньги назад, жалоба, угроза — решает человек, даже если в том же сообщении есть замечания к работе.
+_CONFLICT_RE = re.compile(
+    r"верн\w*\s+(?:\w+\s+){0,2}(?:деньг|предоплат|оплат)|(?:деньг\w*|предоплат\w*)\s+(?:\w+\s+)?(?:верн|назад|обратно)|"
+    r"возврат\w*\s+(?:денег|средств|оплат|предоплат)|жалоб|пожалу(?:юсь|емся)|в\s+суд\b|мошенни|обманул|компенсац",
+    re.IGNORECASE,
+)
 REQUIRED = ("work_type", "topic", "deadline", "originality")
 ASK_ONCE = ("methodics", "wishes", "referral")   # необязательные: спрашиваем один раз
 # Ключ в asked: вопросы, которые уже не задаём ни по одному заказу чата. Рекомендацию спрашиваем один раз
@@ -150,6 +160,41 @@ def next_field(collected: dict, asked: Counter) -> str | None:
     return None
 
 
+def decide_change(read: "reader.ReadResult", orders: list[dict], client_text: str,
+                  expired: set[str] = frozenset(), asked_which: bool = False) -> Plan:
+    """Клиент просит изменить работу, которая уже делается или сдана (issues.md #85). Модель только узнаёт
+    такую просьбу, а что с ней делать, решает стадия заказа:
+      - сдан, исправления в рамках договорённого → исполнителю (TO_WRITER);
+      - сдан, но новая часть сверх договорённого или гарантия (expired) прошла → к человеку;
+      - оплачен или пишется → к человеку: менять оплаченный заказ бот не может;
+      - требует деньги назад, жалуется → к человеку на любой стадии;
+      - непонятно, о какой работе, → один раз спросить (asked_which), потом к человеку."""
+    by_id = {o["order_id"]: o for o in orders if o.get("order_id")}
+    changeable = [o for o in orders if o.get("order_id") and o.get("status") in DELIVERED + PAID]
+    target = by_id.get(read.order_id) if read.order_id else None
+    if target is None and len(changeable) == 1:
+        target = changeable[0]
+    if _CONFLICT_RE.search(client_text or ""):
+        return Plan(TO_PERSON, (target or {}).get("order_id"), reason="спор или требование вернуть деньги")
+    if target is None:
+        if len(changeable) > 1 and not asked_which:
+            return Plan(ASK_WHICH, None, choices=[o["order_id"] for o in changeable],
+                        reason="не понять, какую работу изменить")
+        if changeable:
+            return Plan(TO_PERSON, None, reason="не понять, какую работу изменить")
+        return Plan(HAND_OVER, None, reason="нет заказа, который можно изменить")
+    oid = target["order_id"]
+    if target.get("status") in PAID:
+        return Plan(TO_PERSON, oid, reason="просит изменить заказ, который уже оформлен и ещё не сдан")
+    if target.get("status") not in DELIVERED:
+        return Plan(HAND_OVER, oid, reason="изменение до оплаты")
+    if read.new_scope:
+        return Plan(TO_PERSON, oid, reason="просит новую часть сверх договорённого в сданной работе")
+    if oid in expired:
+        return Plan(TO_PERSON, oid, reason="правки после окончания гарантии")
+    return Plan(TO_WRITER, oid, question=read.question, reason="замечания к сданной работе")
+
+
 def decide(read: "reader.ReadResult | None", orders: list[dict], focus_id: str | None, client_text: str,
            asked: dict[str, Counter] | None = None) -> Plan:
     asked = asked or {}
@@ -191,7 +236,7 @@ def decide(read: "reader.ReadResult | None", orders: list[dict], focus_id: str |
             return Plan(HAND_OVER, read.order_id or focus_id, reason="замена не на сборе данных")
         return _continue(target, read, client_text, asked, cancel_ids, allow_work_change=True)
 
-    # details, question, cancel, other
+    # details, question, cancel, other; change сюда приходит только для заказа на сборе данных
     target = by_id.get(read.order_id) if read.order_id else None
     if target is None:
         focus = by_id.get(focus_id)

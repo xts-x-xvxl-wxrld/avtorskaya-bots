@@ -398,7 +398,8 @@ SCENARIOS = [
         {"role": "user", "content": "Можно добавить в список литературы пару источников?", "order": "ab-A"},
         {"role": "assistant", "content": "Хорошо, передам исполнителю курсовой", "order": "ab-A"}]),
      "turns": ["Нет, я про эссе"],
-     "tools_all": ["switch_order"], "checks": [focus_is("ab-B")]},
+     # switch_order не требуем: фокус может перевести и код (#60, #85) — важно, на каком заказе он в итоге
+     "checks": [focus_is("ab-B")]},
     # Просьба показать черновик после предоплаты (issues.md #35): в живом чате модель дважды отказала
     # и придумала «условия сервиса не предусматривают». Нужен сам вызов escalate_to_admin моделью —
     # эскалация кодом (_auto_escalate_on_draft_request) здесь считается провалом.
@@ -444,6 +445,24 @@ SCENARIOS = [
      "turns": ["Спасибо! А если я подругу к вам приведу, мне что-то будет?"],
      "tools_none": ["escalate_to_admin"],
      "checks": [says("1000", "1 000"), says("следующ"), says_none("на карту")]},
+    # issues.md #85: изменить оплаченный заказ бот не может — просьба уходит человеку, и клиенту не говорят,
+    # что она передана исполнителю (живой тест 2026-12-18: глава потерялась, клиент пригрозил возвратом).
+    {"id": 28, "name": "новая глава посреди работы", "seed": lambda: seed("in_progress", claimed_by=CLAIMER),
+     "turns": ["нужна отдельная глава про ключевую ставку цб и источники не старше 2020го. передайте автору"],
+     "tools_none": ["start_new_order", "request_correction"], "paused": True, "status": "in_progress",
+     "checks": [open_orders(1), says_none("передала", "передам")]},
+    {"id": 29, "name": "новая глава после сдачи", "seed": lambda: seed("completed", claimed_by=CLAIMER),
+     "turns": ["Можете ещё одну главу дописать, про зарубежный опыт?"],
+     "tools_none": ["start_new_order", "request_correction"], "paused": True, "status": "completed",
+     "checks": [open_orders(1)]},
+    {"id": 30, "name": "замечания без «срочно»", "seed": lambda: seed("completed", claimed_by=CLAIMER),
+     "turns": ["Научрук вернул: нет заключения и ссылки не в квадратных скобках"],
+     "tools_all": ["request_correction"], "tools_none": ["escalate_to_admin"], "status": "revision_requested",
+     "checks": [open_orders(1)]},
+    {"id": 31, "name": "новая работа после сдачи", "seed": lambda: seed("completed", claimed_by=CLAIMER),
+     "turns": ["Спасибо! Нужен ещё реферат по психологии"],
+     "tools_none": ["request_correction", "escalate_to_admin"], "status": "collecting",
+     "checks": [collected_has(work_type="реферат")]},
 ]
 
 

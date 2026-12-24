@@ -4216,7 +4216,45 @@ script the tool calls. Full suite 864/864.
 Luna read the message as new work and opened a second order in 7 of 26 runs; Qwen 0 of 8. The read call
 (`bot/reader.py`) decides this, not this change. Conversely, on a request in the middle of the work («нужна отдельная
 глава… передайте автору») Qwen told the client it was passed on without calling anything, 3 of 3 runs; Luna
-escalated 3 of 3.
+escalated 3 of 3. Both are handled in #85.
+
+## 85. Requests to change a paid or delivered work: the model recognises them, the code acts — FIXED 2026-12-24 (offline tests, not deployed)
+
+Two failures from the model comparison in #84, both also seen live (#67 and the 2026-12-18 test):
+- after delivery, «Научрук просит поправить введение, срочно, нужно до вечера» opened a second order (Luna, 7 of 26);
+- in the middle of the work, «нужна отдельная глава… передайте автору» got «передала исполнителю» with nothing
+  passed on (Qwen, 3 of 3).
+
+**Cause.** The read call had no kind for such a message, so the model had to pick `new_work` or `details`. After that
+the old loop relied on the model to call the right tool and to describe truthfully what it had done.
+
+**Fix (`bot/reader.py`, `bot/collect.py`, `bot/agent.py`, `bot/phrases.py`; only with `COLLECT_HANDLER=on`).**
+- New kind `change` with two flags: `urgent` and `new_scope` (a new chapter, another topic, much more volume).
+- `collect.decide_change` decides by the order's stage:
+  - delivered, a fix within the agreement → `request_correction` with the client's words;
+  - delivered, but new scope or the guarantee is over → a person;
+  - from the prepayment request until delivery → a person;
+  - money back, complaint, threat → a person at any stage;
+  - unclear which work → one question; the request is kept in the history (`change_request`, never sent to the model)
+    and goes to a person if the answer does not help;
+  - before that (collecting, quoted) → as before.
+- The reply is a ready phrase. «Передала замечания исполнителю» is sent only after `request_correction` succeeded; if
+  it failed (no writer) the chat goes to a person. A question next to the remarks gets a short model answer.
+- The writer gets the client's words without contacts and without this order's amounts (`_for_writer`).
+- Event `change_by_code`. The old loop's correction and draft guards stay for `COLLECT_HANDLER=off` and for messages
+  the reader does not recognise.
+
+**Tests.** `tests/test_change_requests.py` (20). Full suite 884/884. `scripts/model_ab.py` scenarios 28–31,
+`scripts/reader_check.py` +11 messages (6 changes and neighbours, 5 ordinary messages that must not become a change).
+Scenario 20 no longer requires `switch_order`: the code can move the focus.
+
+**Real-model check 2026-12-24** (OpenRouter, about $0.05 in total). Change scenarios 7, 17, 28, 29, 30, 102:
+`openai/gpt-6-luna` (reasoning low) all correct, including scenario 7 in 15 of 15 runs; `qwen/qwen3.7-plus`
+(reasoning off) all correct, one or two runs each. `reader_check` PASS for both; ordinary messages were never read as a
+change (Luna 25 runs, Qwen 15). Still wrong with Luna: scenario 103, a client disputing the paid amount, 1 run, not
+part of this change.
+
+**Limits.** Whether a request is a fix or new scope is the model's judgement. Not exercised on live Telegram.
 
 ---
 
@@ -4289,3 +4327,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #83 fixed 2026-12-24 (offline tests 859/859, not deployed): on a price doubt at the quoted stage the code calls offer_decline_discount before the model.
 #83 deployed 2026-12-24 ~22:27 MSK (master 68606ce; only bot/agent.py changed at runtime, only bots@irina restarted; tests 859/859 locally and in a server staging copy; backup /root/predeploy-83-20261224-2225). Not yet exercised on live Telegram.
 #84 fixed 2026-12-24 (offline tests 864/864, not deployed): the code calculates and saves the price when the details are complete; the model only names it.
+#85 fixed 2026-12-24 (offline tests 884/884, not deployed): requests to change a paid or delivered work are recognised by the read call and handled by code: to the writer, to a person, or one question.

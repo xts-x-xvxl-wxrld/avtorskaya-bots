@@ -99,6 +99,17 @@ def price(work_type: str | None, amount: int, credit: int = 0) -> str:
     return f"{text}. В цену уже входит скидка {credit} ₽ за рекомендацию" if credit else text
 
 
+_CORRECTION_PASSED = [
+    "Принято! Передала замечания исполнителю, напишу Вам, как только всё будет готово",
+    "Поняла Вас. Передала замечания исполнителю, напишу, когда правки будут готовы",
+]
+
+
+def correction_passed(variant: int = 0) -> str:
+    """Замечания уже у исполнителя: фраза уходит только после успешного request_correction (issues.md #85)."""
+    return _CORRECTION_PASSED[variant % len(_CORRECTION_PASSED)]
+
+
 def confirm_deadline(date_words: str) -> str:
     """Срок назван словами («через две недели») — проговорить получившуюся дату, чтобы клиент поправил."""
     return f"Значит, ориентируемся на {date_words}, верно?"
