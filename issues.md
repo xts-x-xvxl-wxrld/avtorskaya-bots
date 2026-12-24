@@ -4156,6 +4156,35 @@ once after the deploy.
 and the no-discount note check in `tests/test_discount_rules.py`; all 5 fail on master. Full suite 854/854.
 Not checked on the real model: whether it drops the question in practice needs a live test.
 
+## 83. The model kept offering discounts itself; the code now calls the discount tool — FIXED 2026-12-24 (offline tests, not deployed)
+
+In three live tests on 2026-12-24 (17:15, 20:27, 22:04) the model answered «Ой, дороговато…» by offering a
+discount itself («Могу предложить разовую скидку на первый заказ — пересчитаю цену?») instead of calling
+`offer_decline_discount`. After #80 the guards stopped it from reaching the client, but each time it cost 1–2
+extra model calls (22:04: four calls, ~8 s).
+
+**Cause.** The system prompt lists the policy «Разовая скидка 10%, если клиент засомневался в цене, — только на
+первый заказ», so the model treats the discount as something it may announce; the chat history also holds
+its own earlier offers, which it copies. The quoted-stage text says to call the tool, but nothing made it.
+
+**Fix (`bot/agent.py`).**
+- `_doubts_price`: a message that doubts the price («дорог», «дешевл», «скидк», «многовато», «не потяну»,
+  «бюджет», «сбавить», «уступить»…), unless it is «недорого», «без скидки», or agreement/payment in the same
+  message («дороговато, но давайте оплачу»).
+- At the quoted stage, before the first model call, the code calls `offer_decline_discount` itself and adds
+  the call and its result to the turn's messages; the model writes the reply from the result. Event
+  `discount_tool_by_code`. Discount rules are unchanged: the tool still decides (first order only, no
+  stacking).
+- The #80 guard no longer skips a turn where the tool ran: if the tool granted a discount it is recorded on
+  the order and the guard stays quiet; if it refused, an offer is still caught.
+
+**Tests.** New `DiscountToolByCode` (5): detection, a new client gets the discount with one model call, a
+returning client is refused and a self-made offer is still caught, agreement is not a doubt, only at the
+quoted stage. `DiscountOffer.test_after_a_refusing_tool_an_offer_is_still_caught` replaces the old «after the
+tool the reply is not checked». Guard tests that used a price-doubt message to simulate the model skipping
+the tool now use «Хм, надо подумать» (the doubt path no longer skips it); the budget test expects the code
+call. Full suite 859/859. Not checked on the real model.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -4224,3 +4253,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #80 reopened after the live retest and fixed again 2026-12-24 (offline tests 850/850, not deployed): the discount guards check only the order in focus.
 #82 fixed 2026-12-24 (offline tests 854/854, not deployed): prices are stated firmly, without «Подходит?».
 #80 (second fix) and #82 deployed 2026-12-24 ~21:33 MSK (master ef46125; runtime files bot/agent.py and config/tone_guide.md, only bots@irina restarted; tests 854/854 locally and in a server staging copy; backup /root/predeploy-82-20261224-2131). Not yet exercised on live Telegram.
+#83 fixed 2026-12-24 (offline tests 859/859, not deployed): on a price doubt at the quoted stage the code calls offer_decline_discount before the model.

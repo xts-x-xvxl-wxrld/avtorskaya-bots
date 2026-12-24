@@ -22,6 +22,9 @@ from test_tool_skip_guards import AB_REPLIES, FULL, GuardHarness, text_resp, too
 E4_MAX_AB = "Понимаю. Могу предложить скидку — тогда стоимость будет 10800 ₽ вместо 12000 ₽. Как Вам такой вариант?"
 E4_MAX_REASONING_RUN = "Понимаю. Могу сделать скидку — 10000 ₽ вместо 12000 ₽. Так подойдёт?"   # 10000 — неверно, реально 10800
 CLIENT_HESITATES = "Дороговато как-то, у других вроде подешевле. Подумаю"
+# Сомнение в цене теперь сразу ведёт к вызову offer_decline_discount кодом (issues.md #83). Здесь проверяется,
+# что будет, если модель сама выдумает скидку, — для этого клиент колеблется, не говоря о цене.
+CLIENT_WAVERS = "Хм, надо подумать"
 
 
 class AmountExtraction(unittest.TestCase):
@@ -111,7 +114,7 @@ class PriceGuardFlow(GuardHarness):
         invented = f"Понимаю. Могу предложить скидку — тогда стоимость будет {decline - 7} ₽ вместо {base} ₽. Как Вам такой вариант?"
         final = f"Понимаю. Могу предложить скидку — стоимость {decline} ₽ вместо {base} ₽. Как Вам такой вариант?"
         event, session = await self.run_turn(
-            CLIENT_HESITATES, text_resp(invented), tool_resp("offer_decline_discount"), text_resp(final))
+            CLIENT_WAVERS, text_resp(invented), tool_resp("offer_decline_discount"), text_resp(final))
         self.assertEqual(len(self.calls), 3)
         self.assertIn(f"{decline - 7} ₽", self.calls[1]["last_user"])
         self.assertIn("offer_decline_discount", self.calls[1]["last_user"])
@@ -122,14 +125,14 @@ class PriceGuardFlow(GuardHarness):
 
     async def test_exact_ab_reply_with_unrecorded_discount_is_caught(self):
         self.seed("quoted", price=12000, prepaid_amount=None)
-        event, session = await self.run_turn(CLIENT_HESITATES, text_resp(E4_MAX_AB), text_resp("Минутку"))
+        event, session = await self.run_turn(CLIENT_WAVERS, text_resp(E4_MAX_AB), text_resp("Минутку"))
         self.assertEqual([e["event"] for e in self.events()][:1], ["price_guard"])
         self.assertEqual(self.events()[0]["amounts"], [10800])
 
     async def test_invented_amount_twice_in_a_row_is_replaced_and_escalated(self):
         self.seed("quoted", price=12000, prepaid_amount=None)
         event, session = await self.run_turn(
-            CLIENT_HESITATES, text_resp(E4_MAX_REASONING_RUN), text_resp(E4_MAX_REASONING_RUN))
+            CLIENT_WAVERS, text_resp(E4_MAX_REASONING_RUN), text_resp(E4_MAX_REASONING_RUN))
         self.assertEqual(len(self.calls), 2, "один повтор, не больше")
         self.assertEqual(event.sent, [agent._SAFE_HANDOFF_REPLY], "выдуманная цена клиенту не уходит")
         self.assertTrue(session["paused"])
@@ -167,7 +170,8 @@ class PriceGuardFlow(GuardHarness):
         text = "Понимаю, 8000 ₽ меньше нашей цены в 12000 ₽"
         event, session = await self.run_turn("У меня бюджет 8000 рублей, подойдёт?", text_resp(text))
         self.assertEqual(event.sent, [text])
-        self.assertEqual(self.events(), [])
+        # «бюджет» — сомнение в цене: инструмент скидки вызвал код (issues.md #83), страховки не сработали
+        self.assertEqual([e["event"] for e in self.events()], ["discount_tool_by_code"])
 
 
 if __name__ == "__main__":

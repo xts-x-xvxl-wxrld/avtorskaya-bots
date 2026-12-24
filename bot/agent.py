@@ -237,6 +237,25 @@ def _offers_discount(text: str | None) -> list[str]:
             if _DISCOUNT_OFFER_RE.search(s) and not _NOT_AN_OFFER_RE.search(s)]
 
 
+# 3e) Клиент сомневается в цене названного заказа («Ой, дороговато…»). Модель вместо вызова
+#     offer_decline_discount сама предлагала скидку (#80: гард ловил это, но каждый раз ценой 1–2 лишних
+#     вызовов). Теперь инструмент на такое сообщение вызывает код, а модель пишет ответ по его результату
+#     (issues.md #83). Согласие или оплата в том же сообщении («дороговато, но давайте оплачу») — не сомнение.
+_PRICE_DOUBT_RE = re.compile(
+    r"дорог|дешевл|скидк|многоват|не\s+потян|бюджет|сбав|уступ|поторг|кусается|не\s+по\s+карман"
+    r"|цена\s+высок|высок\w*\s+цен|не\s+готов\w*\s+(?:столько|платить)",
+    re.IGNORECASE,
+)
+_NOT_PRICE_DOUBT_RE = re.compile(
+    r"не\s*дорог|недорог|без\s+скидк|скидк\w*\s+не\s+(?:нужн|надо)|оплач|оплат|реквизит|соглас|\bберу\b",
+    re.IGNORECASE,
+)
+
+
+def _doubts_price(text: str | None) -> bool:
+    return bool(text and _PRICE_DOUBT_RE.search(text) and not _NOT_PRICE_DOUBT_RE.search(text))
+
+
 def _has_discount(orders: list[dict]) -> bool:
     """Хоть у одного из заказов скидка записана кодом (calculate_price / рекомендация). Гарды #69 и #80
     передают только заказ в фокусе: скидка давно закрытого заказа не разрешает обещать её новому (#80)."""
@@ -4181,6 +4200,25 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     stale_nudge_sent = False
     rate_limit_retries = [_RATE_LIMIT_MAX_RETRIES]
 
+    # Сомнение в названной цене — offer_decline_discount вызывает код, до модели (issues.md #83): положена ли
+    # скидка, решает инструмент, а модель только пересказывает его ответ и не успевает предложить скидку сама.
+    if session["status"] == "quoted" and not session["paused"] and _doubts_price(user_text):
+        result = await asyncio.to_thread(
+            _run_tool, "offer_decline_discount", {}, persona_name, persona_key, chat_id, username, session,
+        )
+        tools_called.add("offer_decline_discount")
+        if not (isinstance(result, dict) and result.get("error")):
+            tools_succeeded.add("offer_decline_discount")
+        usage.record_event("discount_tool_by_code", {"persona": persona_key, "chat_id": chat_id, "turn": turn_id},
+                           discount=(result or {}).get("discount_amount") if isinstance(result, dict) else None,
+                           snippet=user_text[:200])
+        logger.info("discount_tool_by_code persona=%s chat=%s result=%s", persona_key, chat_id, result)
+        call_id = "code_offer_decline_discount"
+        working_messages.append({"role": "assistant", "content": "", "tool_calls": [{
+            "id": call_id, "type": "function", "function": {"name": "offer_decline_discount", "arguments": "{}"}}]})
+        working_messages.append({"role": "tool", "tool_call_id": call_id, "name": "offer_decline_discount",
+                                 "content": json.dumps(result, ensure_ascii=False)})
+
     for iteration in range(MAX_TOOL_ITERATIONS):
         # Однозначный по промпту момент — все обязательные поля собраны, цены
         # ещё нет — всегда означает "вызови calculate_price сейчас", без
@@ -4738,8 +4776,10 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         # Модель сама предлагает скидку, не вызвав offer_decline_discount (issues.md #80). Стоит после price_guard:
         # выдуманную сумму со скидкой («скидку — 8183 ₽») ведёт он. Тот же порядок, что у #69: подсказка вызвать
         # инструмент; если опять — предложения со скидкой убираем; если ничего не осталось — безопасная фраза и
-        # администратор. Скидка, записанная кодом, или вызов инструмента на этом ходу — не повод.
-        offered = [] if "offer_decline_discount" in tools_called else _offers_discount(text)
+        # администратор. Скидка, записанная кодом, — не повод. Вызов инструмента на этом ходу больше не
+        # освобождает от проверки (#83): если он скидку дал, она уже записана в заказе; если отказал — предлагать
+        # её нельзя.
+        offered = _offers_discount(text)
         if offered and not session["paused"] and not _has_discount([session]):
             if not discount_offer_sent:
                 discount_offer_sent = True
