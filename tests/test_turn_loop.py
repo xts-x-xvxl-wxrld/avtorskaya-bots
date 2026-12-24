@@ -6,15 +6,18 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from bot import agent, db, phrases, reader, turn_loop  # noqa: E402
+from bot import agent, ai_client, db, phrases, reader, turn_loop  # noqa: E402
 from test_collect_turn import CollectHarness  # noqa: E402
 from test_multi_order_agent import CHAT, COURSE, ESSAY, REQUISITES  # noqa: E402
 from test_tool_skip_guards import text_resp, tool_resp  # noqa: E402
 
+REAL_CHAT = ai_client.chat
 CLEAN = {"discount": "no", "follow_up": False, "order_changed": False, "money_received": False, "new_condition": "",
          "refund": False, "other_work": False}
 
@@ -35,7 +38,7 @@ class LoopHarness(CollectHarness):
     def setUp(self):
         super().setUp()
         self._loop = agent.AGENT_LOOP
-        agent.AGENT_LOOP = True
+        agent.AGENT_LOOP = "on"
 
     def tearDown(self):
         agent.AGENT_LOOP = self._loop
@@ -58,14 +61,35 @@ class LoopHarness(CollectHarness):
 
 class Switch(LoopHarness):
     async def test_off_by_default(self):
-        self.assertFalse(self._loop, "по умолчанию выключено")
+        self.assertEqual(self._loop, "off", "по умолчанию выключено")
 
     async def test_off_means_the_old_way(self):
-        agent.AGENT_LOOP = False
+        agent.AGENT_LOOP = "off"
         self.quoted()
         event, _ = await self.run_turn("подумаю", tool_resp(reader.TOOL_NAME, {
             "kind": reader.OTHER, "order_id": "A", "fields": {}, "question": ""}), text_resp("Хорошо"))
         self.assertEqual(self.kinds(), ["read", "chat"])
+
+    def test_values(self):
+        for value, mode in ((None, "off"), ("", "off"), ("off", "off"), ("tset", "off"), ("TEST", "test"), ("on", "on")):
+            self.assertEqual(agent._loop_mode(value), mode, value)
+        self.assertEqual(agent._loop_chats(" 12, 34;56 "), {12, 34, 56})
+        self.assertEqual(agent._loop_chats("@name,12x"), frozenset())
+        self.assertEqual(agent._loop_chats(None), frozenset())
+
+    def test_test_mode_is_only_for_listed_chats(self):
+        with mock.patch.object(agent, "AGENT_LOOP", "test"):
+            for chats, allowed in ((frozenset({CHAT}), True), (frozenset({CHAT + 1}), False), (frozenset(), False)):
+                with self.subTest(chats=chats), mock.patch.object(agent, "AGENT_LOOP_CHATS", chats):
+                    self.assertEqual(agent._loop_enabled(CHAT), allowed)
+
+    async def test_unlisted_chat_goes_the_old_way(self):
+        self.quoted()
+        with mock.patch.object(agent, "AGENT_LOOP", "test"), mock.patch.object(agent, "AGENT_LOOP_CHATS", frozenset({1})):
+            await self.run_turn("подумаю", tool_resp(reader.TOOL_NAME, {
+                "kind": reader.OTHER, "order_id": "A", "fields": {}, "question": ""}), text_resp("Хорошо"))
+        self.assertEqual(self.kinds(), ["read", "chat"])
+        self.assertFalse([e for e in self.events() if e["event"] == "agent_loop"])
 
     def test_only_takes_a_clean_turn_of_its_stage(self):
         base = {"status": "quoted", "price": 7000, "saved": True, "greeted": True, "paused": False,
@@ -78,6 +102,36 @@ class Switch(LoopHarness):
                 self.assertFalse(agent._loop_takes({**base, **change}, "привет", None))
         self.assertFalse(agent._loop_takes(base, "вот", ["a.jpg"]))
         self.assertFalse(agent._loop_takes(base, "  ", None))
+
+
+class OwnModel(LoopHarness):
+    async def test_only_the_loop_uses_it(self):
+        self.quoted()
+        used, inner = [], ai_client.chat
+
+        def chat(messages, tools, model=None, reasoning=None, **kw):
+            used.append((model, reasoning))
+            return inner(messages, tools, **kw)
+
+        with mock.patch.object(ai_client, "chat", chat), mock.patch.object(agent, "AGENT_LOOP_MODEL", "vendor/luna"), \
+                mock.patch.object(agent, "AGENT_LOOP_REASONING", "low"):
+            await self.run_turn("и эссе ещё нужно", tool_resp(turn_loop.OTHER_MATTER, {}), tool_resp(reader.TOOL_NAME, {
+                "kind": reader.NEW_WORK, "order_id": "", "fields": {"work_type": "Эссе"}, "question": ""}))
+        self.assertEqual(used, [("vendor/luna", "low"), (None, None)], "дальше — основная модель")
+
+    def test_request_to_the_provider(self):
+        sent = []
+        create = lambda **kw: sent.append(kw) or text_resp("ок")   # noqa: E731
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        env = {"LLM_BASE_URL": "https://openrouter.ai/api/v1", "LLM_MODEL": "main", "LLM_REASONING": "off",
+               "LLM_PROVIDER_ORDER": "main-provider"}
+        with mock.patch.dict("os.environ", env), mock.patch.object(ai_client, "get_client", lambda: client), \
+                mock.patch.object(ai_client.usage, "record"):
+            REAL_CHAT([], [])
+            REAL_CHAT([], [], model="vendor/luna", reasoning="low")
+        self.assertEqual([s["model"] for s in sent], ["main", "vendor/luna"])
+        self.assertEqual([s["extra_body"]["reasoning"] for s in sent], [{"enabled": False}, {"effort": "low"}])
+        self.assertEqual([s["extra_body"].get("provider") for s in sent], [{"order": ["main-provider"]}, None])
 
 
 class Actions(LoopHarness):
@@ -194,6 +248,23 @@ class LastCheck(LoopHarness):
 
     async def test_requisites_written_by_the_model(self):
         self.assertIn("реквизиты", await self.retry(f"Переводите, получатель {REQUISITES['recipient']}"))
+
+    async def test_stray_english(self):
+        """Репетиция на живой модели: служебная фраза в конце верного ответа."""
+        stray = "Стоимость прежняя. The file is too long and its contents have been truncated."
+        self.assertIn("на английском", await self.retry(stray))
+
+    def test_english_that_belongs_there(self):
+        topic = "The Great Gatsby and the American Dream"
+        ok = lambda text, source="": turn_loop.facts_problem(text, set(), lambda t: False, source)   # noqa: E731
+        self.assertEqual(ok(f"Тема — «{topic}»", f"тема: {topic}"), "")
+        self.assertEqual(ok("Можно в Word, PDF или Google Docs"), "")
+        self.assertTrue(ok(f"Тема — «{topic}»", "тема: Реформы Петра I"))
+
+    async def test_invisible_characters_are_removed(self):
+        self.quoted()
+        event, _ = await self.run_turn("вы тут?", text_resp("Да,\u00a0я здесь\u200c"), claims())
+        self.assertEqual(event.sent, ["Да, я здесь"])
 
     async def test_admin_word(self):
         self.assertIn("администраторе", await self.retry("Спрошу у администратора"))

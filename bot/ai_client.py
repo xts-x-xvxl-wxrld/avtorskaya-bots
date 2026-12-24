@@ -62,7 +62,8 @@ _REASONING_EFFORTS = ("low", "high", "max")
 _OPENROUTER_REASONING = ("off", "low", "medium", "high")
 
 
-def _extra_params(model: str, tool_choice: str | None = None) -> dict:
+def _extra_params(model: str, tool_choice: str | None = None, reasoning: str | None = None,
+                  pin_provider: bool = True) -> dict:
     """Параметры запроса, которых нет в стандартном OpenAI API, — под конкретного провайдера.
 
     Moonshot напрямую, kimi-k3: всегда рассуждает; глубину задаёт top-level поле
@@ -84,7 +85,7 @@ def _extra_params(model: str, tool_choice: str | None = None) -> dict:
       провайдер не поддерживает, и принуждение к вызову инструмента просто не происходит."""
     body: dict = {}
     if _is_openrouter():
-        reasoning = (_setting("LLM_REASONING", default="") or "").lower()
+        reasoning = (reasoning or _setting("LLM_REASONING", default="") or "").lower()
         if reasoning == "off":
             body["reasoning"] = {"enabled": False}
         elif reasoning in _OPENROUTER_REASONING:
@@ -94,7 +95,7 @@ def _extra_params(model: str, tool_choice: str | None = None) -> dict:
         body["usage"] = {"include": True}
         provider: dict = {}
         order = [p.strip() for p in (_setting("LLM_PROVIDER_ORDER", default="") or "").split(",") if p.strip()]
-        if order:
+        if order and pin_provider:
             provider["order"] = order
         if tool_choice is not None:
             provider["require_parameters"] = True
@@ -110,7 +111,7 @@ def _extra_params(model: str, tool_choice: str | None = None) -> dict:
 
 
 def chat(messages: list[dict], tools: list[dict], tool_choice: str | None = None, meta: dict | None = None,
-         purpose: str = "chat"):
+         purpose: str = "chat", model: str | None = None, reasoning: str | None = None):
     """meta — контекст вызова для учёта токенов (persona, chat_id, turn, ...),
     уходит в строку data/usage.jsonl как есть, см. bot/usage.py. purpose — метка вызова в
     этой строке: "chat" — ответ клиенту, "extract" — фиксация полей заказа (agent._capture_fields).
@@ -122,10 +123,15 @@ def chat(messages: list[dict], tools: list[dict], tool_choice: str | None = None
     kimi-k2.7-code отвечают ошибкой на "required" — только kimi-k3 её понимает; у
     OpenRouter при require_parameters — 404 «нет провайдера, поддерживающего параметр»),
     поэтому при отказе API тихо повторяем запрос без tool_choice, чтобы бот не падал
-    из-за смены модели."""
+    из-за смены модели.
+
+    model / reasoning — другая модель для этого вызова (общий цикл, AGENT_LOOP_MODEL; issues.md #87). Провайдер
+    из LLM_PROVIDER_ORDER выбран для основной модели, к другой его не применяем."""
     client = get_client()
-    model = _model()
-    kwargs = {"model": model, "messages": messages, "tools": tools, **_extra_params(model, tool_choice)}
+    own = model is None
+    model = model or _model()
+    kwargs = {"model": model, "messages": messages, "tools": tools,
+              **_extra_params(model, tool_choice, reasoning, pin_provider=own)}
     if tool_choice is not None:
         kwargs["tool_choice"] = tool_choice
     started = time.monotonic()
@@ -140,7 +146,7 @@ def chat(messages: list[dict], tools: list[dict], tool_choice: str | None = None
         )
         del kwargs["tool_choice"]
         kwargs.pop("extra_body", None)
-        kwargs.update(_extra_params(model, None))
+        kwargs.update(_extra_params(model, None, reasoning, pin_provider=own))
         response = client.chat.completions.create(**kwargs)
     usage.record(response, purpose, model, started, meta)
     return response

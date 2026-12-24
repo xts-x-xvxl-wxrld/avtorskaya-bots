@@ -4340,6 +4340,15 @@ person (3 of 3). The old loop still does it.
 
 **Tests.** `tests/test_turn_loop.py` (26). Full suite 935/935.
 
+**Added 2026-12-25 (offline tests 943/943, not deployed): safe trial on the real bot.**
+- `AGENT_LOOP=test` gives the loop only to chats listed in `AGENT_LOOP_CHATS`; an empty or mistyped list means nobody.
+- `AGENT_LOOP_MODEL` / `AGENT_LOOP_REASONING`: a separate model for the loop only. `LLM_PROVIDER_ORDER` is not applied to it.
+- A reply containing an English sentence that is not in the facts or the client's words is rejected (one retry, then a
+  person). Seen in rehearsal: «The file is too long and its contents have been truncated.» at the end of a good reply.
+- Rehearsed with Qwen outside and Luna inside the loop: 2 runs of the live script with the right amounts and dates; a chat
+  not on the list made no loop calls. Deploy and rollback steps: `docs/test-deploy-after-price.md`; what to send:
+  `docs/live-test-after-price.md`.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and

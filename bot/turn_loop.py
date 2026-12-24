@@ -174,8 +174,22 @@ def _amounts(text: str) -> set[int]:
     return {n for n in found if not 1990 <= n <= 2100}
 
 
-def facts_problem(text: str, known: set[int], has_requisites) -> str:
-    """Нарушено ли в ответе то, что нельзя нарушать никогда. '' — нет."""
+_FOREIGN_RE = re.compile(r"[A-Za-z][A-Za-z'’-]*(?:[ ,:;-]+[A-Za-z][A-Za-z'’-]*){3,}")
+_INVISIBLE_RE = re.compile("[\u200b-\u200f\u2060\ufeff]")
+
+
+def _foreign(text: str, source: str) -> str:
+    """Фраза на английском (от четырёх слов подряд), которой нет в фактах и у клиента: модель дописала «The file is
+    too long and its contents have been truncated» (репетиция 2026-12-25). Английская тема работы — не она."""
+    seen = " ".join(re.findall(r"\w+", source.lower()))
+    for m in _FOREIGN_RE.finditer(text):
+        if " ".join(re.findall(r"\w+", m.group(0).lower())) not in seen:
+            return m.group(0)
+    return ""
+
+
+def facts_problem(text: str, known: set[int], has_requisites, source: str = "") -> str:
+    """Нарушено ли в ответе то, что нельзя нарушать никогда. '' — нет. source — факты и слова клиента."""
     if not text.strip():
         return "ответ пустой"
     unknown = sorted(_amounts(text) - known)
@@ -186,6 +200,8 @@ def facts_problem(text: str, known: set[int], has_requisites) -> str:
         return "реквизиты пишет система, в ответе их быть не должно"
     if _INTERNAL_RE.search(text):
         return "клиенту нельзя говорить об администраторе и инструментах"
+    if foreign := _foreign(text, source):
+        return f"в ответе посторонняя фраза на английском: «{foreign[:100]}». Пиши только по-русски и только клиенту"
     return ""
 
 
@@ -276,8 +292,8 @@ async def run(*, chat, execute, facts, status, history: list[dict], client_text:
                                  "content": json.dumps(result, ensure_ascii=False)})
             continue
 
-        reply = re.sub("[\u202f\u00a0]", " ", message.content or "").strip()
-        problem = facts_problem(reply, known | known_amounts(), has_requisites) or await _check(
+        reply = _INVISIBLE_RE.sub("", re.sub("[\u202f\u00a0]", " ", message.content or "")).strip()
+        problem = facts_problem(reply, known | known_amounts(), has_requisites, f"{facts()}\n{client_text}") or await _check(
             chat, client_text, reply, out.actions, has_discount())
         if not problem:
             out.reply = reply

@@ -871,10 +871,12 @@ _RATE_LIMIT_BACKOFF_SECONDS = 20
 
 async def _chat_with_rate_limit_retry(working_messages: list[dict], tools: list[dict],
                                        tool_choice: str | None, retries_left: list[int],
-                                       meta: dict | None = None, purpose: str = "chat"):
+                                       meta: dict | None = None, purpose: str = "chat",
+                                       other_model: dict | None = None):
+    # other_model — {"model", "reasoning"} для вызовов не основной моделью (AGENT_LOOP_MODEL).
     # purpose уходит в ai_client.chat только когда он не "chat": обычный вызов остаётся
     # ровно прежним (в том числе для скриптовых «моделей» в тестах с прежней сигнатурой).
-    extra = {} if purpose == "chat" else {"purpose": purpose}
+    extra = {**({} if purpose == "chat" else {"purpose": purpose}), **(other_model or {})}
     try:
         # Синхронный OpenAI-клиент: прямой вызов замораживал бы весь event loop на время
         # генерации (при reasoning_effort=max — до ~20 с), а с ним все остальные чаты,
@@ -893,7 +895,8 @@ async def _chat_with_rate_limit_retry(working_messages: list[dict], tools: list[
             _RATE_LIMIT_BACKOFF_SECONDS, retries_left[0],
         )
         await asyncio.sleep(_RATE_LIMIT_BACKOFF_SECONDS)
-        return await _chat_with_rate_limit_retry(working_messages, tools, tool_choice, retries_left, meta, purpose)
+        return await _chat_with_rate_limit_retry(working_messages, tools, tool_choice, retries_left, meta, purpose,
+                                                 other_model)
 
 
 _RU_WEEKDAYS = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
@@ -4025,9 +4028,37 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
 
 # ---- Общий цикл хода (issues.md #87) ------------------------------------------------------------------
 # Стадия «цена названа»: действие выбирает модель, что можно — решает код (bot/turn_loop.py). Не об этом
-# заказе, вложения, незакрытый вопрос кода — ход идёт прежним путём. Выключатель: AGENT_LOOP=on в .env +
-# перезапуск. По умолчанию выключено — поведение прежнее.
-AGENT_LOOP = os.environ.get("AGENT_LOOP", "off").strip().lower() in ("on", "1", "true", "yes")
+# заказе, вложения, незакрытый вопрос кода — ход идёт прежним путём. Выключатель AGENT_LOOP в .env + перезапуск:
+#   off (по умолчанию) — поведение прежнее;
+#   test — только чаты из AGENT_LOOP_CHATS (id клиентов в Telegram через запятую), остальные клиенты идут прежним
+#          путём; список пуст или с ошибкой — никто;
+#   on — все.
+# AGENT_LOOP_MODEL / AGENT_LOOP_REASONING — своя модель для этого цикла; пусто — та же, что у всего бота.
+def _loop_mode(value: str | None) -> str:
+    value = (value or "").strip().lower()
+    return "on" if value in ("on", "1", "true", "yes") else "test" if value == "test" else "off"
+
+
+def _loop_chats(value: str | None) -> frozenset[int]:
+    chats = set()
+    for part in re.split(r"[,;\s]+", (value or "").strip()):
+        if part.isdigit():
+            chats.add(int(part))
+        elif part:
+            logger.warning("AGENT_LOOP_CHATS: %r — не id чата, пропускаю", part)
+    return frozenset(chats)
+
+
+AGENT_LOOP = _loop_mode(os.environ.get("AGENT_LOOP"))
+AGENT_LOOP_CHATS = _loop_chats(os.environ.get("AGENT_LOOP_CHATS"))
+AGENT_LOOP_MODEL = os.environ.get("AGENT_LOOP_MODEL", "").strip()
+AGENT_LOOP_REASONING = os.environ.get("AGENT_LOOP_REASONING", "").strip()
+
+
+def _loop_enabled(chat_id: int) -> bool:
+    return AGENT_LOOP == "on" or (AGENT_LOOP == "test" and chat_id in AGENT_LOOP_CHATS)
+
+
 _LOOP_CHANGE_FIELDS = ("topic", "deadline", "originality", "methodics", "wishes", "page_count", "slide_count")
 
 
@@ -4103,12 +4134,13 @@ async def _loop_turn(persona_key: str, persona_name: str, event, session: dict, 
     meta = {"persona": persona_key, "chat_id": chat_id, "turn": turn_id, "status": session["status"]}
     retries = [_RATE_LIMIT_MAX_RETRIES]
     prepayment: dict = {}
+    other_model = {"model": AGENT_LOOP_MODEL, "reasoning": AGENT_LOOP_REASONING or None} if AGENT_LOOP_MODEL else None
 
     async def chat(messages, tools, tool_choice, purpose):
         response = await _chat_with_rate_limit_retry(
             messages, tools, tool_choice, retries,
             {**meta, "iteration": 0, "tool_choice": tool_choice, "nudge": False, "history_msgs": len(messages) - 1},
-            purpose=purpose)
+            purpose=purpose, other_model=other_model)
         return response.choices[0].message
 
     async def execute(name: str, args: dict) -> dict:
@@ -4415,7 +4447,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     turn_id = uuid.uuid4().hex[:8]  # склеивает вызовы одного хода в data/usage.jsonl
 
     # Цена названа — общий цикл (issues.md #87). Не его случай — ход идёт дальше прежним путём.
-    if AGENT_LOOP and _loop_takes(session, user_text, attachment_paths):
+    if _loop_enabled(chat_id) and _loop_takes(session, user_text, attachment_paths):
         if await _loop_turn(persona_key, persona_name, event, session, user_msg, user_text, username, turn_id):
             return
 
