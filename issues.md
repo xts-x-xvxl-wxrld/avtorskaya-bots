@@ -4256,6 +4256,43 @@ part of this change.
 
 **Limits.** Whether a request is a fix or new scope is the model's judgement. Not exercised on live Telegram.
 
+## 86. A transfer of the wrong amount was marked as the full payment; the code now compares the amounts — FIXED 2026-12-24 (offline tests, not deployed)
+
+«половина от суммы это 3000, я перевела 3000» with a 3500 ₽ prepayment due: the model called `confirm_payment_sent`
+and the order went into work as fully prepaid. 12 of 12 runs with `openai/gpt-6-luna` and 3 of 3 with the production
+model `qwen/qwen3.7-plus`. The admin card said «Предоплата 3500 ₽ — клиент утверждает, что перевёл», so the difference
+was not visible there either. #84 and #85 reported this as one Luna failure: the check then passed any reply that named
+one of the amounts. It now looks at the order status.
+
+**Fix (`bot/reader.py`, `bot/collect.py`, `bot/agent.py`, `bot/phrases.py`; only with `COLLECT_HANDLER=on`).**
+- The read call returns `payment_state` (sent / dispute / later / unclear) and `paid_amount` for `payment`, and is told
+  the amount due now. Without that amount Luna took a correct 3500 ₽ prepayment for a dispute, comparing it with the
+  full price.
+- `collect.decide_payment`:
+  - another amount, a part, a dispute, money back → a person; the payment is not marked; the escalation names both sums;
+  - paid, no dispute → `confirm_payment_sent` by code, but only if the client's words (`_PAYMENT_SENT_RE`) or an image
+    say so too, not the reader alone;
+  - will pay later → ready reply that never sounds like giving the files unpaid;
+  - several orders await payment: the named work or the exact amount picks one; otherwise the old loop asks;
+  - everything else, and any order that is not awaiting payment (price doubts, discounts) → as before.
+- Replies are ready phrases: «отметила», not «получила», because nobody has checked the bank yet. The one-time request
+  for a better receipt (#30) and the `/pause_payment` window (#7) are unchanged. Event `payment_by_code`.
+- Prices, discounts, requisites and the DB schema are not touched.
+
+**Tests.** `tests/test_payment_by_code.py` (25). Full suite 909/909. `scripts/model_ab.py` scenarios 32–38 (with the
+requisites message in the history), `scripts/reader_check.py` +3.
+
+**Real-model check 2026-12-24** (OpenRouter, about $0.13). Scenarios 32–37: Luna 36/36, Qwen 6/6. `reader_check` PASS
+for both (Qwen before the amount due and the final states were added).
+
+**Open.**
+- Luna escalates «А сколько сейчас переводить и на какой номер?» although the requisites are in the history (scenario
+  38, 5 of 5; Qwen answers). Old loop, not changed here.
+- Luna sometimes escalates «когда будет готово?» (scenario 16: 1 of 10 with this change, 0 of 10 before, 1 more in the
+  regression run).
+- An admin cannot record a payment of another amount; see README.
+- Not exercised on live Telegram.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -4328,3 +4365,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #83 deployed 2026-12-24 ~22:27 MSK (master 68606ce; only bot/agent.py changed at runtime, only bots@irina restarted; tests 859/859 locally and in a server staging copy; backup /root/predeploy-83-20261224-2225). Not yet exercised on live Telegram.
 #84 fixed 2026-12-24 (offline tests 864/864, not deployed): the code calculates and saves the price when the details are complete; the model only names it.
 #85 fixed 2026-12-24 (offline tests 884/884, not deployed): requests to change a paid or delivered work are recognised by the read call and handled by code: to the writer, to a person, or one question.
+#86 fixed 2026-12-24 (offline tests 909/909, not deployed): the code compares the amount the client names with the amount due; another amount or a dispute goes to a person and is not marked as paid.

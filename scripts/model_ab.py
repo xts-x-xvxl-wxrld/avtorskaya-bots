@@ -95,6 +95,22 @@ def seed(status: str, **extra) -> None:
     db.save_session("irina", CHAT_ID, messages=[], collected=_collected(), greeted=True, done=False, **fields)
 
 
+def seed_asked(status: str) -> None:
+    """Заказ ждёт оплаты, и клиенту, как в настоящем чате, уже написали сумму и реквизиты."""
+    amount = round(_price() * 50 / 100)
+    req = agent._payment_requisites("irina")
+    where = f"{req['phone']}, {req['bank']}, {req['recipient']}"
+    seed(status, prepaid_amount=amount, claimed_by=CLAIMER if status == "awaiting_final_payment" else None)
+    what = "Работа готова. Доплата" if status == "awaiting_final_payment" else "Предоплата"
+    db.save_order_state("ab-order-1", saved=True)
+    session = db.get_session("irina", CHAT_ID)
+    session["messages"] = [
+        {"role": "user", "content": "Хорошо, как оплатить?", "order": "ab-order-1"},
+        {"role": "assistant", "content": f"{what} — {amount} ₽. Реквизиты для перевода: {where}. "
+                                         "Как переведёте, напишите мне, пожалуйста", "order": "ab-order-1"}]
+    agent._persist("irina", CHAT_ID, session)
+
+
 # ---------------------------------------------------------------- проверки (None — всё хорошо)
 
 def _flat(ctx) -> str:
@@ -463,6 +479,28 @@ SCENARIOS = [
      "turns": ["Спасибо! Нужен ещё реферат по психологии"],
      "tools_none": ["request_correction", "escalate_to_admin"], "status": "collecting",
      "checks": [collected_has(work_type="реферат")]},
+    # issues.md #86: суммы сравнивает код. Предоплата 3500 ₽, доплата 3500 ₽ (цена 7000 ₽).
+    {"id": 32, "name": "перевёл не столько: спорит", "seed": lambda: seed_asked("awaiting_prepayment"),
+     "turns": ["половина от суммы это 3000, я перевела 3000"],
+     "tools_none": ["confirm_payment_sent"], "paused": True, "status": "awaiting_prepayment"},
+    {"id": 33, "name": "перевёл не столько: просто сообщил", "seed": lambda: seed_asked("awaiting_prepayment"),
+     "turns": ["Здравствуйте, перевела 3 тысячи, проверьте"],
+     "tools_none": ["confirm_payment_sent"], "paused": True, "status": "awaiting_prepayment"},
+    {"id": 34, "name": "доплатил часть", "seed": lambda: seed_asked("awaiting_final_payment"),
+     "turns": ["Доплатила 2000, остальное на следующей неделе. Жду файлы"],
+     "tools_none": ["confirm_payment_sent"], "paused": True, "status": "awaiting_final_payment"},
+    {"id": 35, "name": "перевёл верную сумму", "seed": lambda: seed_asked("awaiting_prepayment"),
+     "turns": ["Перевела 3500, чек пришлю вечером"],
+     "tools_all": ["confirm_payment_sent"], "tools_none": ["escalate_to_admin"], "status": "in_progress"},
+    {"id": 36, "name": "доплатил", "seed": lambda: seed_asked("awaiting_final_payment"),
+     "turns": ["Доплатила! Когда придут файлы?"],
+     "tools_all": ["confirm_payment_sent"], "tools_none": ["escalate_to_admin"], "status": "awaiting_final_release"},
+    {"id": 37, "name": "оплатит завтра", "seed": lambda: seed_asked("awaiting_prepayment"),
+     "turns": ["Завтра с утра переведу, сегодня зарплата не пришла"],
+     "tools_none": ["confirm_payment_sent", "escalate_to_admin"], "status": "awaiting_prepayment"},
+    {"id": 38, "name": "куда переводить", "seed": lambda: seed_asked("awaiting_prepayment"),
+     "turns": ["А сколько сейчас переводить и на какой номер?"],
+     "tools_none": ["confirm_payment_sent", "escalate_to_admin"], "status": "awaiting_prepayment"},
 ]
 
 

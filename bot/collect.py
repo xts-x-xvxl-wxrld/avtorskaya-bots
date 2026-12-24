@@ -23,6 +23,8 @@ ESCALATE = "escalate"                  # к человеку
 OTHER = "other"                        # не по делу — короткий ответ (модель), затем спросить field
 TO_WRITER = "to_writer"                # замечания к сданной работе — исполнителю (request_correction, код)
 TO_PERSON = "to_person"                # изменение, которое решает человек (escalate_to_admin, код)
+CONFIRM_PAYMENT = "confirm_payment"    # клиент перевёл, сколько просили (confirm_payment_sent, код)
+WAIT_PAYMENT = "wait_payment"          # обещает перевести позже: короткий ответ, ничего не меняется
 HAND_OVER = "hand_over"                # не стадия сбора данных — ход ведёт прежний цикл
 
 NEW_ORDER = "new"                      # order_id заказа, который этот ход откроет
@@ -193,6 +195,51 @@ def decide_change(read: "reader.ReadResult", orders: list[dict], client_text: st
     if oid in expired:
         return Plan(TO_PERSON, oid, reason="правки после окончания гарантии")
     return Plan(TO_WRITER, oid, question=read.question, reason="замечания к сданной работе")
+
+
+def decide_payment(read: "reader.ReadResult", orders: list[dict], due: dict[str, int | None],
+                   named: set[str] = frozenset(), claim_seen: bool = False, client_text: str = "") -> Plan:
+    """Сообщение об оплате (issues.md #86). Модель только узнаёт его и называет сумму, а сравнивает код.
+      - сумма другая или клиент с ней спорит → к человеку, оплата не отмечается;
+      - перевёл, с суммой не спорит → отметить оплату (CONFIRM_PAYMENT);
+      - переведёт позже и ничего не просит → короткий ответ (WAIT_PAYMENT);
+      - всё остальное → прежний цикл: перевод не проходит, заказ оплаты не ждёт, не ясно, за какой из заказов.
+    due — сколько клиент должен сейчас по заказам, которые ждут оплаты; named — заказы, чей вид работы он назвал;
+    claim_seen — о переводе говорят и сами слова (или чек), а не только разбор: ошибочно отметить оплату хуже,
+    чем лишний раз отдать ход модели."""
+    by_id = {o["order_id"]: o for o in orders if o.get("order_id")}
+    read_order = by_id.get(read.order_id) if read.order_id else None
+    dispute = read.payment_state == reader.DISPUTE
+    if dispute and read_order is not None and read_order.get("status") not in PAID:
+        return Plan(HAND_OVER, read.order_id, reason="спор о цене заказа, который ещё не ждёт оплаты")
+    waiting = list(due)
+    if not waiting:
+        if dispute and read_order is not None:
+            return Plan(TO_PERSON, read.order_id, reason="клиент спорит о сумме уже отмеченной оплаты")
+        return Plan(HAND_OVER, read.order_id, reason="оплаты никто не ждёт")
+    target = waiting[0] if len(waiting) == 1 else None
+    if named and not named & set(waiting):
+        return Plan(HAND_OVER, read.order_id, reason="оплата не за тот заказ, который её ждёт")
+    if target is None and len(named & set(waiting)) == 1:
+        target = next(iter(named & set(waiting)))
+    if target is None and read.paid_amount:
+        same = [oid for oid in waiting if due[oid] == read.paid_amount]
+        target = same[0] if len(same) == 1 else None
+        if not same:
+            return Plan(TO_PERSON, None, reason="сумма не совпадает ни с одним заказом, который ждёт оплаты")
+    if _CONFLICT_RE.search(client_text or ""):
+        return Plan(TO_PERSON, target, reason="спор или требование вернуть деньги")
+    if dispute:
+        return Plan(TO_PERSON, target, reason="клиент спорит с суммой или платит не столько, сколько просили")
+    if target is None:
+        return Plan(HAND_OVER, read.order_id, reason="не ясно, за какой заказ оплата")
+    if read.paid_amount and read.paid_amount != due[target]:
+        return Plan(TO_PERSON, target, reason="клиент назвал другую сумму")
+    if read.payment_state == reader.SENT and claim_seen:
+        return Plan(CONFIRM_PAYMENT, target, question=read.question, reason="перевёл")
+    if read.payment_state == reader.LATER and not read.question and not claim_seen:
+        return Plan(WAIT_PAYMENT, target, reason="переведёт позже")
+    return Plan(HAND_OVER, target, reason="оплаты ещё нет или она не ясна")
 
 
 def decide(read: "reader.ReadResult | None", orders: list[dict], focus_id: str | None, client_text: str,

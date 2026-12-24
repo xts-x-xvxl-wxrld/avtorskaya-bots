@@ -19,6 +19,7 @@ QUESTION = "question"
 CANCEL = "cancel"
 CHANGE = "change"       # изменить или исправить работу, которая уже делается или сдана (issues.md #85)
 PAYMENT = "payment"
+SENT, DISPUTE, LATER, UNCLEAR = PAYMENT_STATES = ("sent", "dispute", "later", "unclear")   # payment_state (issues.md #86)
 OTHER = "other"
 KINDS = (DETAILS, NEW_WORK, REPLACE_WORK, QUESTION, CANCEL, CHANGE, PAYMENT, OTHER)
 
@@ -92,7 +93,7 @@ SYSTEM = """Ты — модуль чтения сообщений в серви�
    - question — только вопрос к менеджеру без новых данных: про цену, сроки, условия, оплату, гарантию.
    - cancel — открытый заказ клиенту больше не нужен: «эссе уже не нужно», «отмените курсовую».
    Заказ со стадией «отменён» уже закрыт. Если клиент снова хочет работу из такого заказа («всё-таки нужен реферат», «да, оформите заново» на вопрос менеджера, оформить ли отменённый заказ заново) — это new_work.
-   - payment — клиент сообщает, что оплатил, или присылает чек.
+   - payment — клиент сообщает, что оплатил, присылает чек, или спорит с суммой, которую его просят перевести, либо называет другую («половина это 3000», «я перевела 3000», «можно сейчас 2000, остальное потом?»), когда заказ уже ждёт предоплаты или доплаты. Просто вопрос об оплате («куда переводить?», «сколько с меня?») — question. Сомнение в самой цене до отправки реквизитов — не payment.
    - other — приветствие без просьбы, благодарность, ругань, непонятное, остальное. Файл без пояснений — other.
 2. order_id — id заказа из списка, о котором сообщение. Для details, question, change, replace_work, cancel, payment: если сообщение подходит к заказу, о котором сейчас идёт разговор, — его id; если клиент явно говорит о другом заказе (назвал вид работы, тему) — id того заказа. Если клиент отвечает на последнее сообщение менеджера о заказе, который потом отменили (например, соглашается с названной ценой), — id этого отменённого заказа, а не другого. Если не понять, о каком из нескольких заказов речь, — пустая строка. Для change: у заказа, по которому ещё собирают данные или только названа цена, текста работы нет — замечания к тексту относятся к сданной работе или к той, что пишется. Для new_work — пустая строка, кроме одного случая: клиент снова хочет работу из отменённого заказа — тогда id того отменённого заказа.
 3. fields — поля заказа, которые клиент назвал или явно подтвердил в ПОСЛЕДНЕМ сообщении. Для new_work — поля новой работы (вид, тема и всё, что клиент о ней сказал). Правила:
@@ -104,10 +105,12 @@ SYSTEM = """Ты — модуль чтения сообщений в серви�
    - originality — как назвал клиент; page_count / slide_count — целое число страниц / слайдов;
    - methodics — только со слов клиента: что методичка или задание есть (и в каком файле), их суть, либо «нет». Сообщение, где есть только пометка «[Клиент прислал файл: …]» без слов клиента, — не ответ про методичку: methodics не заполняй;
    - wishes — пожелания, либо «нет»; referral — только имя или ник того, кто порекомендовал; ник в Telegram — как написал клиент, вместе с «@».
-4. question — вопрос клиента к менеджеру его словами, если он есть (может быть и вместе с details или change). Сама просьба об исправлении в форме вопроса («можно расширить?», «поправите?») — не question. Иначе пустая строка.
+4. question — вопрос клиента к менеджеру его словами, если он есть (может быть и вместе с details, change или payment). Сама просьба об исправлении в форме вопроса («можно расширить?», «поправите?») — не question. Иначе пустая строка.
 5. cancel_order_ids — id заказов, которые клиенту больше не нужны (только для cancel).
 6. urgent — только для change: true, если клиент торопит: «срочно», «горит», «до вечера», «завтра защита».
 7. new_scope — только для change: true, если это не исправление, а новая часть сверх договорённого: другая тема, ещё одна глава или раздел, заметно больший объём. Исправить, уточнить, дополнить имеющееся, дописать забытое введение или заключение, поправить оформление — false.
+8. payment_state — только для payment, сумму сравнивай с тем, сколько клиента просят перевести сейчас, а не с ценой заказа: sent — клиент уже перевёл деньги и с суммой не спорит; dispute — клиент спорит с суммой, перевёл или хочет перевести не столько, сколько просили, или только часть (даже если деньги уже отправлены); later — ещё не перевёл, но обещает перевести и больше ничего не просит («завтра переведу», «сейчас оплачу»); unclear — остальное: перевод не проходит, просит начать работу или прислать файлы до оплаты, непонятно.
+9. paid_amount — только для payment: сколько рублей клиент перевёл или собирается перевести по его словам, целое число («3к», «три тысячи» — 3000). Не назвал сумму — 0. Комиссию банка не прибавляй, цену всего заказа и остаток сюда не пиши.
 
 Только что принятая менеджером просьба о новой работе второй раз не считается: следующий ответ клиента на вопрос менеджера по этому заказу — details. Если сомневаешься между new_work и details — выбирай details: лишний заказ хуже уточняющего вопроса."""
 
@@ -129,6 +132,8 @@ def tools(field_properties: dict) -> list[dict]:
                     "cancel_order_ids": {"type": "array", "items": {"type": "string"}},
                     "urgent": {"type": "boolean", "description": "для change: клиент торопит"},
                     "new_scope": {"type": "boolean", "description": "для change: новая часть сверх договорённого"},
+                    "payment_state": {"type": "string", "enum": ["", *PAYMENT_STATES], "description": "для payment"},
+                    "paid_amount": {"type": "integer", "description": "для payment: сумма перевода со слов клиента, 0 — не назвал"},
                 },
                 "required": ["kind", "order_id", "fields", "question"],
             },
@@ -145,10 +150,13 @@ class ReadResult:
     cancel_order_ids: list[str] = field(default_factory=list)
     urgent: bool = False        # только CHANGE: клиент торопит
     new_scope: bool = False     # только CHANGE: не исправление, а новая часть сверх договорённого
+    payment_state: str = ""     # только PAYMENT: SENT / DISPUTE / LATER / UNCLEAR (issues.md #86)
+    paid_amount: int = 0        # только PAYMENT: сумма со слов клиента, 0 — не назвал
 
 
 def format_orders(orders: list[dict], labels: dict[str, str], status_human: dict[str, str],
-                  field_labels: dict[str, str], required: list[str], focus_id: str | None) -> str:
+                  field_labels: dict[str, str], required: list[str], focus_id: str | None,
+                  due: dict[str, int | None] | None = None) -> str:
     """Заказы клиента (и отменённые — со стадией «отменён», issues.md #79): id, работа, стадия, что
     известно, чего не хватает, цена."""
     lines = []
@@ -166,6 +174,9 @@ def format_orders(orders: list[dict], labels: dict[str, str], status_human: dict
             line += f" Не хватает: {missing}."
         if o.get("price"):
             line += f" Цена: {o['price']} ₽."
+        if (due or {}).get(oid):
+            # Без этого разбор сравнивал перевод с полной ценой и считал верную предоплату спором (issues.md #86)
+            line += f" Сейчас клиента просят перевести: {due[oid]} ₽."
         if oid == focus_id:
             line += " ← сейчас разговор о нём"
         lines.append(line)
@@ -218,6 +229,7 @@ def parse(tool_calls, valid_ids: set[str], sanitize, reopen_ids: set[str] = froz
         fields = args.get("fields") if isinstance(args.get("fields"), dict) else {}
         question = args.get("question") if isinstance(args.get("question"), str) else ""
         cancel = args.get("cancel_order_ids") if isinstance(args.get("cancel_order_ids"), list) else []
+        state, amount = args.get("payment_state"), args.get("paid_amount")
         return ReadResult(
             kind=kind,
             order_id=order_id,
@@ -226,5 +238,7 @@ def parse(tool_calls, valid_ids: set[str], sanitize, reopen_ids: set[str] = froz
             cancel_order_ids=[str(c) for c in cancel if str(c) in valid_ids],
             urgent=kind == CHANGE and args.get("urgent") is True,
             new_scope=kind == CHANGE and args.get("new_scope") is True,
+            payment_state=state if kind == PAYMENT and state in PAYMENT_STATES else "",
+            paid_amount=amount if kind == PAYMENT and type(amount) is int and amount > 0 else 0,
         )
     return None

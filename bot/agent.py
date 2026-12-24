@@ -3096,7 +3096,8 @@ def _reader_orders(orders: list[dict]) -> list[dict]:
 def _read_messages(session: dict, orders: list[dict]) -> list[dict]:
     labels = _order_labels(orders)
     orders_text = reader.format_orders(_reader_orders(orders), labels, _STATUS_HUMAN, FIELD_LABELS,
-                                       REQUIRED_FIELDS, session.get("order_id"))
+                                       REQUIRED_FIELDS, session.get("order_id"),
+                                       {o["order_id"]: _amount_due(o) for o in orders if o.get("order_id")})
     dialog_text = reader.format_dialog(session["messages"], labels, _READ_MESSAGE_MAX_CHARS)
     return reader.build_messages(_today_human(), orders_text, dialog_text)
 
@@ -3754,6 +3755,66 @@ async def _change_reply(persona_key: str, persona_name: str, chat_id: int, usern
     return random.choice(_ESCALATION_REPLY_VARIANTS)
 
 
+_FILES_QUESTION_RE = re.compile(r"\bфайл|\bработ[ауы]\b|\bпришл", re.IGNORECASE)
+_RECEIPT_WORD_RE = re.compile(r"\bчек\w*|\bскрин\w*|\bквитанци\w*", re.IGNORECASE)
+
+
+def _plan_payment(read: "reader.ReadResult", orders: list[dict], user_text: str,
+                  attachment_paths: list[str] | None) -> "collect.Plan | None":
+    """План для сообщения об оплате (issues.md #86) или None — его ведёт прежний цикл."""
+    if read.kind != reader.PAYMENT:
+        return None
+    due = {o["order_id"]: _amount_due(o) for o in orders
+           if o.get("order_id") and o.get("status") in _AWAITING_PAYMENT_STATUSES}
+    has_image = any(Path(p).suffix.lower() in IMAGE_EXTS for p in attachment_paths or [])
+    plan = collect.decide_payment(read, orders, due, _named_orders(user_text, _live_orders(orders)),
+                                  has_image or bool(_PAYMENT_SENT_RE.search(user_text)), user_text)
+    return None if plan.step == collect.HAND_OVER else plan
+
+
+async def _payment_reply(persona_key: str, persona_name: str, chat_id: int, username: str | None, session: dict,
+                         plan: "collect.Plan", read: "reader.ReadResult", text: str, turn_id: str) -> str:
+    """Выполняет CONFIRM_PAYMENT / WAIT_PAYMENT / TO_PERSON и возвращает ответ клиенту."""
+    meta = {"persona": persona_key, "chat_id": chat_id, "turn": turn_id, "status": session["status"]}
+    due = _amount_due(session) if plan.order_id else None
+    final = session["status"] == "awaiting_final_payment"
+    reason = plan.reason
+    error = None
+    if plan.step == collect.CONFIRM_PAYMENT:
+        result = await asyncio.to_thread(
+            _run_tool, "confirm_payment_sent", {"order_id": plan.order_id},
+            persona_name, persona_key, chat_id, username, session)
+        error = result.get("error")
+    usage.record_event("payment_by_code", meta, step=plan.step, order=plan.order_id, reason=reason, due=due,
+                       said=read.paid_amount, ok=not error, snippet=text[:200])
+    if plan.step == collect.WAIT_PAYMENT:
+        return phrases.wait_payment(final)
+    if plan.step == collect.CONFIRM_PAYMENT:
+        if not error:
+            reply = phrases.payment_noted(final)
+            # «Когда придут файлы?» после доплаты: ответ уже во фразе
+            if plan.question and not (final and _FILES_QUESTION_RE.search(plan.question)):
+                answer = await _write_reply(persona_key, persona_name, chat_id, session,
+                                            _chat_orders(persona_key, chat_id, session),
+                                            collect.Plan(collect.ANSWER, plan.order_id, question=plan.question), turn_id)
+                statement = _drop_trailing_question(answer) if answer else ""
+                if statement:
+                    reply = f"{reply}\n\n{statement}"
+            has_receipt = bool(session.get("payment_proof_paths")) or bool(_RECEIPT_WORD_RE.search(text))
+            return reply if has_receipt else f"{reply}\n\n{phrases.ASK_RECEIPT}"
+        if session.get("payment_receipt_rerequested") and due:
+            return phrases.receipt_unclear(due)
+        reason = f"оплату не удалось отметить ({error})"
+    sums = f"К оплате: {due} ₽. " if due else ""
+    if read.paid_amount:
+        sums += f"Клиент называет: {read.paid_amount} ₽. "
+    noted = "Проверьте поступление" if session.get("payment_claim_at") and not due else "Оплата НЕ отмечена"
+    await asyncio.to_thread(
+        _tool_escalate_to_admin, persona_name, chat_id, username, session,
+        f"Оплата: {reason}. {sums}{noted}. Сообщение клиента: «{text[:1000]}»")
+    return random.choice(_ESCALATION_REPLY_VARIANTS)
+
+
 async def _collect_turn(persona_key: str, persona_name: str, event, session: dict, user_msg: dict,
                         user_text: str, username: str | None, turn_id: str,
                         attachment_paths: list[str] | None,
@@ -3782,7 +3843,9 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
     if change is not None and change[0].step == collect.HAND_OVER:
         # Изменение до оплаты — обычные подробности заказа: на сборе данных их запишет код, дальше — прежний цикл
         read.kind, change = reader.DETAILS, None
-    plan = change[0] if change is not None else collect.decide(read, orders, session.get("order_id"), user_text, asked)
+    payment = _plan_payment(read, orders, user_text, attachment_paths) if change is None else None
+    plan = change[0] if change is not None else payment or collect.decide(
+        read, orders, session.get("order_id"), user_text, asked)
     logger.info("collect_plan persona=%s chat=%s kind=%s order=%s fields=%s step=%s plan_order=%s field=%s reason=%s",
                 persona_key, chat_id, read.kind, read.order_id, sorted(read.fields), plan.step, plan.order_id,
                 plan.field, plan.reason)
@@ -3848,6 +3911,12 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
             _switch_to_order(persona_key, chat_id, session, plan.order_id)
         return await code_reply(await _change_reply(persona_key, persona_name, chat_id, username, session, plan,
                                                     change_read, change_text, turn_id))
+    if payment is not None:
+        _reset_nudges(persona_key, chat_id, session)
+        if plan.order_id in valid and plan.order_id != session.get("order_id"):
+            _switch_to_order(persona_key, chat_id, session, plan.order_id)
+        return await code_reply(await _payment_reply(persona_key, persona_name, chat_id, username, session, plan,
+                                                     read, user_text, turn_id))
     if plan.step == collect.HAND_OVER:
         # Заказ, от которого клиент отказывается, в фокус не берём: модель отвечала бы про него
         # («Поняла! Тогда по какому заказу вопрос?» — живая проверка 2026-12-23) (#76)
