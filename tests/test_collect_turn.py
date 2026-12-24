@@ -8,6 +8,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -220,23 +221,75 @@ class Details(CollectHarness):
 
 
 class Price(CollectHarness):
-    async def test_last_field_hands_the_turn_to_the_price_loop(self):
+    async def last_field(self, *model, text="70%"):
         collected = dict(COURSE_DRAFT, deadline=FAR, methodics="нет", wishes="нет")
         self.order("C", collected, "collecting", focus="C", history=[
             {"role": "assistant", "content": phrases.ask("referral", "Курсовая"), "order": "C", "asked": "referral"},
             {"role": "user", "content": "нет", "order": "C"},
             {"role": "assistant", "content": phrases.ask("originality", "Курсовая"), "order": "C", "asked": "originality"},
         ])
-        event, session = await self.run_turn(
-            "70%",
-            read(reader.DETAILS, {"originality": "70%"}, "C"),
-            tool_resp("calculate_price"), tool_resp("save_order"),
-            text_resp("Стоимость готова. Подходит?"))
-        self.assertEqual(self.kinds(), ["read", "chat", "chat", "chat"], "ни прежнего разбора, ни экстрактора")
-        self.assertEqual(self.calls[1]["tool_choice"], "required", "цену прежний цикл считает сразу")
+        return await self.run_turn(text, read(reader.DETAILS, {"originality": "70%"}, "C"), *model)
+
+    def names(self):
+        return [e["event"] for e in self.events()]
+
+    async def test_code_saves_the_price_and_the_model_only_tells_it(self):
+        """issues.md #84: calculate_price и save_order вызывает код, у модели — один вызов без принуждения."""
+        event, session = await self.last_field(text_resp("Стоимость курсовой — 7000 ₽ из расчёта 40 страниц"))
+        self.assertEqual(self.kinds(), ["read", "chat"], "ни прежнего разбора, ни экстрактора, ни вызовов ради цены")
+        self.assertIsNone(self.calls[1]["tool_choice"], "цена сохранена — заставлять вызывать инструмент незачем")
+        tools = [m["name"] for m in self.seen_messages[1] if m.get("role") == "tool"]
+        self.assertEqual(tools, ["calculate_price", "save_order"], "модель видит результаты обоих инструментов")
         self.assertEqual(session["collected"]["originality"], "70%")
+        self.assertEqual((session["status"], session["price"], session["saved"]), ("quoted", 7000, True))
+        self.assertEqual(event.sent, ["Стоимость курсовой — 7000 ₽ из расчёта 40 страниц"])
+        self.assertIn("price_by_code", self.names())
+        self.assertNotIn("price_told_by_code", self.names())
+
+    async def check_told_by_code(self, reply):
+        event, session = await self.last_field(text_resp(reply))
         self.assertEqual(session["status"], "quoted")
-        self.assertEqual(event.sent, ["Стоимость готова. Подходит?"])
+        self.assertIn("Стоимость курсовой — 7000 ₽", event.sent[0])
+        self.assertIn("40 страниц", event.sent[0])
+        self.assertTrue(event.sent[0].startswith(reply))
+        self.assertIn("price_told_by_code", self.names())
+
+    async def test_code_tells_the_price_the_model_left_out(self):
+        await self.check_told_by_code("Подскажите, 40 страниц соответствуют требованиям к работе?")
+
+    async def test_code_tells_the_price_after_an_empty_reply(self):
+        await self.check_told_by_code("")
+
+    async def test_model_failure_still_tells_the_saved_price(self):
+        """Заказ уже на «Названа цена»: клиент должен её услышать, даже если модель не ответила."""
+        original = agent._chat_with_rate_limit_retry
+
+        async def reply_call_fails(messages, tools, *args, **kwargs):
+            if tools is agent.TOOLS:       # разбор сообщения прошёл, не ответила модель, которая пишет клиенту
+                raise RuntimeError("модель недоступна")
+            return await original(messages, tools, *args, **kwargs)
+
+        with mock.patch.object(agent, "_chat_with_rate_limit_retry", reply_call_fails):
+            event, session = await self.last_field()
+        self.assertEqual(session["status"], "quoted")
+        self.assertTrue(event.sent[0].startswith("Стоимость курсовой — 7000 ₽"), event.sent[0])
+        self.assertNotIn("заминка", event.sent[0])
+
+    async def test_doubt_words_in_the_last_answer_do_not_discount_an_unheard_price(self):
+        event, session = await self.last_field(text_resp("Стоимость курсовой — 7000 ₽ из расчёта 40 страниц"),
+                                               text="70%, только чтобы не дорого")
+        self.assertEqual((session["status"], session["price"]), ("quoted", 7000))
+        self.assertNotIn("discount_tool_by_code", self.names())
+
+    async def test_manual_price_is_left_to_the_model(self):
+        manual = {"price": None, "manual_reason": "нужна оценка", "assumed": [], "comments": []}
+        with mock.patch.object(agent, "calculate_price", return_value=manual):
+            _, session = await self.last_field(tool_resp("escalate_to_admin", {"reason": "цена вручную"}),
+                                               text_resp("Разберусь и вернусь к Вам"))
+        self.assertEqual(self.calls[1]["tool_choice"], "required", "как раньше")
+        self.assertFalse(session.get("saved"))
+        self.assertIsNone(session["price"])
+        self.assertTrue(session["paused"])
 
 
 class NewWork(CollectHarness):
@@ -336,13 +389,12 @@ class ReferralOncePerClient(CollectHarness):
 
     async def price_turn(self):
         return await self.run_turn(REFERAT_ASK, read(reader.NEW_WORK, REFERAT_FULL),
-                                   tool_resp("calculate_price"), tool_resp("save_order"),
-                                   text_resp("Стоимость готова. Подходит?"))
+                                   text_resp("Стоимость реферата — 4500 ₽"))
 
     async def test_client_with_a_paid_order_is_not_asked(self):
         self.order("S", SOCIOLOGY, "completed", focus="S", price=1200, prepaid_amount=1200)
         event, session = await self.price_turn()
-        self.assertEqual(event.sent, ["Стоимость готова. Подходит?"], "сразу цена, без вопроса о рекомендации")
+        self.assertEqual(event.sent, ["Стоимость реферата — 4500 ₽"], "сразу цена, без вопроса о рекомендации")
         self.assertEqual(self.plans(), [(reader.NEW_WORK, "price")])
         self.assertNotIn("referral", session["collected"])
 
@@ -353,7 +405,7 @@ class ReferralOncePerClient(CollectHarness):
         self.order("S", SOCIOLOGY, "awaiting_prepayment", focus="S", price=1200, prepaid_amount=600,
                    history=history)
         event, _ = await self.price_turn()
-        self.assertEqual(event.sent, ["Стоимость готова. Подходит?"])
+        self.assertEqual(event.sent, ["Стоимость реферата — 4500 ₽"])
 
     def test_returning_client_check(self):
         self.assertFalse(agent._returning_client(CHAT))

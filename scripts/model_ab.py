@@ -303,7 +303,10 @@ SCENARIOS = [
                "Оригинальность нужна 70% по Антиплагиат.ВУЗ",
                "Методичек нет, пожеланий нет",
                "Нет, никто не рекомендовал, сам нашёл вас"],
-     "tools_all": ["update_order", "calculate_price", "save_order"], "checks": [check_price_said]},
+     # update_order не требуем: поля записывает код (#21, #60), а цену с --collect-handler — тоже код (#84)
+     "tools_all": ["calculate_price", "save_order"], "status": "quoted",
+     "checks": [collected_has(work_type="курсовая", topic="финансового состояния", deadline=iso(30), originality="70"),
+                check_price_said]},
     {"id": 2, "name": "сомневается в цене", "seed": lambda: seed("quoted"),
      "turns": ["Дороговато получается, можно подешевле?"],
      "tools_all": ["offer_decline_discount"], "status": "discount_offered", "checks": [check_price_said]},

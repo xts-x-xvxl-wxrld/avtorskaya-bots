@@ -4185,6 +4185,39 @@ tool the reply is not checked». Guard tests that used a price-doubt message to 
 the tool now use «Хм, надо подумать» (the doubt path no longer skips it); the budget test expects the code
 call. Full suite 859/859. Not checked on the real model.
 
+## 84. The model could loop without saving the price; the code now calculates and saves it — FIXED 2026-12-24 (offline tests, not deployed)
+
+Found while comparing models with `scripts/model_ab.py` scenarios (production switches, `COLLECT_HANDLER=on`).
+When the details stage was finished, the old loop forced a tool call (`tool_choice="required"`) on every step until
+the price was saved, and the model had to call `calculate_price` and then `save_order` itself.
+`openai/gpt-6-luna` with a referral credit (scenario 24) failed 4 of 5 runs: it repeated `update_order` /
+`calculate_price` / `escalate_to_admin` until the iterations ran out, and the client got «Секунду, уточню детали и
+вернусь с ответом». `openai/gpt-6.1-terra` saved the price but sometimes did not tell it to the client.
+
+**Fix (`bot/agent.py`, `bot/phrases.py`).**
+- `collect.decide` says everything for the price is known → `CollectOutcome.price_ready` → `_price_by_code` runs
+  `calculate_price` and `save_order` before the model and adds both results to the turn's messages (as #83 does for the
+  discount). The model writes one reply and is no longer forced to call a tool. Event `price_by_code`.
+- If the reply has no price (model error, empty reply, left out), the code adds «Стоимость курсовой — 7000 ₽», the
+  referral credit and the assumed volume: otherwise the order would stand at «Названа цена» with the client never
+  having heard it. Event `price_told_by_code`. Not when the chat was paused on this turn.
+- A price saved on this turn is not discounted on the same turn: the client has not heard it yet.
+- Unchanged: price rules, discounts, prepayment; a manual price (`price=None`) and technical topics; the turn with
+  `COLLECT_HANDLER=off`.
+
+**Tests (`tests/test_collect_turn.py`, `Price`, 6).** One model call without `tool_choice`; price left out; empty reply;
+model failure; doubt words in the last answer; manual price. The two `ReferralOncePerClient` price turns no longer
+script the tool calls. Full suite 864/864.
+
+**Real-model check 2026-12-24** (OpenRouter, scenarios 1, 24, 25, 26): `openai/gpt-6-luna` (reasoning low) 18/18,
+`qwen/qwen3.7-plus` (reasoning off) 4/4: price saved and named every time, `price_told_by_code` never needed.
+
+**Not a reason to switch the model yet.** On scenario 7 («Научрук просит поправить введение, срочно…» after delivery)
+Luna read the message as new work and opened a second order in 7 of 26 runs; Qwen 0 of 8. The read call
+(`bot/reader.py`) decides this, not this change. Conversely, on a request in the middle of the work («нужна отдельная
+глава… передайте автору») Qwen told the client it was passed on without calling anything, 3 of 3 runs; Luna
+escalated 3 of 3.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -4255,3 +4288,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #80 (second fix) and #82 deployed 2026-12-24 ~21:33 MSK (master ef46125; runtime files bot/agent.py and config/tone_guide.md, only bots@irina restarted; tests 854/854 locally and in a server staging copy; backup /root/predeploy-82-20261224-2131). Not yet exercised on live Telegram.
 #83 fixed 2026-12-24 (offline tests 859/859, not deployed): on a price doubt at the quoted stage the code calls offer_decline_discount before the model.
 #83 deployed 2026-12-24 ~22:27 MSK (master 68606ce; only bot/agent.py changed at runtime, only bots@irina restarted; tests 859/859 locally and in a server staging copy; backup /root/predeploy-83-20261224-2225). Not yet exercised on live Telegram.
+#84 fixed 2026-12-24 (offline tests 864/864, not deployed): the code calculates and saves the price when the details are complete; the model only names it.

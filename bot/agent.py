@@ -3520,6 +3520,7 @@ class CollectOutcome:
     lead: str = ""                # «Хорошо, расчёт по … отменила» — прежний цикл начнёт с этого ответ (#75)
     cancel_question: str = ""     # «Отменяем расчёт по …?» — прежний цикл допишет к ответу (#75)
     cancel_ids: list = dc_field(default_factory=list)
+    price_ready: bool = False     # всё для цены известно — цену считает и сохраняет код, до модели (#84)
 
 
 _BARE_WORD_RE = re.compile(r"[А-Яа-яЁё]+[!.…]*")
@@ -3808,9 +3809,10 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
                 plan.step = collect.ASK_FIELD
 
     if plan.step == collect.PRICE or (plan.step == collect.ANSWER and not plan.field):
-        # Всё для цены известно — цену считает и называет прежний цикл (calculate_price → save_order).
+        # Всё для цены известно — цену считает и сохраняет код в прежнем цикле (_price_by_code, #84),
+        # модель её только называет.
         return CollectOutcome(read_ok=True, opened_new=opened, quote_question=quote_question, quote_ids=quote_ids,
-                              **cancel_kw)
+                              price_ready=True, **cancel_kw)
 
     if file_question:
         if not session.get("greeted"):
@@ -3913,6 +3915,24 @@ def _persist(persona_key: str, chat_id: int, session: dict) -> None:
     except Exception:
         # учёт рекомендаций не должен ломать ход разговора
         logger.exception("referral sync failed chat=%s", chat_id)
+
+
+def _price_by_code(persona_name: str, persona_key: str, chat_id: int, username: str | None,
+                   session: dict) -> list[tuple[str, dict]]:
+    """calculate_price и save_order вместо модели, когда сбор данных закончен (issues.md #84). Возвращает
+    выполненные инструменты с результатами — они уходят в сообщения хода, как если бы их вызвала модель.
+    Технической теме и цене «вручную» (price=None) заказ не сохраняем: дальше решает модель, как раньше."""
+    args = ({}, persona_name, persona_key, chat_id, username, session)
+    done = [("calculate_price", _run_tool("calculate_price", *args))]
+    if done[0][1].get("price") is not None and not done[0][1].get("technical"):
+        done.append(("save_order", _run_tool("save_order", *args)))
+    return done
+
+
+def _names_price(text: str, saved: dict) -> bool:
+    """Есть ли в ответе сумма, кроме самой скидки. Любая другая сумма уже прошла price_guard — вторую цену
+    рядом с ней не дописываем."""
+    return any(a != saved.get("discount_amount") for a in _rub_amounts(text))
 
 
 def _finish_turn_attribution(persona_key: str, chat_id: int, session: dict, user_msg: dict,
@@ -4200,9 +4220,35 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     stale_nudge_sent = False
     rate_limit_retries = [_RATE_LIMIT_MAX_RETRIES]
 
+    # Все данные собраны — цену считает и сохраняет код, до модели (issues.md #84): модель только называет её.
+    # Раньше модель должна была сама вызвать calculate_price и save_order и могла крутиться, не сохранив цену.
+    price_saved: dict | None = None     # ответ save_order, если цену на этом ходу сохранил код
+    if (collected_turn is not None and collected_turn.price_ready and session["status"] == "collecting"
+            and session.get("price") is None and not session["paused"]
+            and all(session["collected"].get(f) for f in REQUIRED_FIELDS)):
+        for name, result in await asyncio.to_thread(
+                _price_by_code, persona_name, persona_key, chat_id, username, session):
+            tools_called.add(name)
+            if not result.get("error"):
+                tools_succeeded.add(name)
+                if name == "calculate_price":
+                    pages = _assumed_pages(result)
+                    assumed_volume = (pages, result["price"]) if pages and result.get("price") is not None else None
+                else:
+                    price_saved = result
+            logger.info("price_by_code persona=%s chat=%s name=%s result=%s", persona_key, chat_id, name, result)
+            call_id = f"code_{name}"
+            working_messages.append({"role": "assistant", "content": "", "tool_calls": [{
+                "id": call_id, "type": "function", "function": {"name": name, "arguments": "{}"}}]})
+            working_messages.append({"role": "tool", "tool_call_id": call_id, "name": name,
+                                     "content": json.dumps(result, ensure_ascii=False)})
+        usage.record_event("price_by_code", {"persona": persona_key, "chat_id": chat_id, "turn": turn_id},
+                           price=(price_saved or {}).get("price"), snippet=user_text[:200])
+
     # Сомнение в названной цене — offer_decline_discount вызывает код, до модели (issues.md #83): положена ли
     # скидка, решает инструмент, а модель только пересказывает его ответ и не успевает предложить скидку сама.
-    if session["status"] == "quoted" and not session["paused"] and _doubts_price(user_text):
+    # Цену, сохранённую на этом же ходу, клиент ещё не слышал — сомневаться не в чем.
+    elif session["status"] == "quoted" and not session["paused"] and _doubts_price(user_text):
         result = await asyncio.to_thread(
             _run_tool, "offer_decline_discount", {}, persona_name, persona_key, chat_id, username, session,
         )
@@ -4902,6 +4948,22 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         break
     else:
         reply_text = "Секунду, уточню детали и вернусь с ответом."
+
+    # Цена сохранена кодом, а модель её не назвала (сбой, пустой ответ, забыла) — называет код: иначе заказ
+    # стоит на «Названа цена», а клиент её не слышал (issues.md #84). Чат на паузе ведёт администратор.
+    if (price_saved and not session["paused"] and session.get("order_id") == price_saved["order_id"]
+            and session["status"] == "quoted" and session.get("price") is not None
+            and not _names_price(reply_text or "", price_saved)):
+        usage.record_event("price_told_by_code", {"persona": persona_key, "chat_id": chat_id, "turn": turn_id},
+                           price=session["price"], snippet=(reply_text or "")[:200])
+        logger.warning("price_told_by_code persona=%s chat=%s — модель не назвала сохранённую цену: %r",
+                       persona_key, chat_id, (reply_text or "")[:200])
+        credit = price_saved.get("discount_amount") or 0
+        told = phrases.price(session["collected"].get("work_type"), session["price"], credit)
+        if assumed_volume:
+            told = f"{told}\n\n{_volume_note_reply(assumed_volume[0])}"
+        stub = not (reply_text or "").strip() or reply_text.startswith("Секунду")
+        reply_text = told if stub else f"{reply_text.rstrip()}\n\n{told}"
 
     if captured and "update_order" not in tools_called:
         # Названное клиентом записал код, а чат-модель за весь ход update_order не вызвала — это
