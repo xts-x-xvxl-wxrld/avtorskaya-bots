@@ -321,6 +321,22 @@ class DiscountClaim(GuardHarness):
         self.assertTrue(session["paused"])
         self.assertIn("скидка", session["escalation_reason"])
 
+    async def test_model_is_told_the_price_has_no_discount(self):
+        """Причина #69: в блоке состояния не было ни цены заказа, ни того, есть ли в ней скидка."""
+        await self.run_turn(self.FILES, text_resp(self.GOOD))
+        state = self.calls[0]["last_user"]
+        self.assertIn(f"Названная цена: {BASE} ₽, скидки в этой цене нет", state)
+
+    def test_price_note(self):
+        self.assertEqual(agent._price_note({"status": "collecting", "price": None}), "")
+        self.assertEqual(agent._price_note({"status": "cancelled", "price": BASE}), "", "отменённый — цена не действует")
+        self.assertIn("скидки в этой цене нет", agent._price_note({"status": "quoted", "price": BASE,
+                                                                    "discount_type": "none"}))
+        note = agent._price_note({"status": "discount_offered", "price": 1800, "discount_type": "decline_offer"})
+        self.assertIn("1800 ₽, в ней уже учтена разовая скидка", note)
+        self.assertIn("скидка за рекомендацию", agent._price_note({"status": "in_progress", "price": 1000,
+                                                                    "discount_type": "referral_credit"}))
+
     async def test_a_real_discount_may_be_mentioned(self):
         db.save_order_state("irina-4242-1", discount_type="hesitation")
         event, _ = await self.run_turn(self.FILES, text_resp(self.LIVE))
