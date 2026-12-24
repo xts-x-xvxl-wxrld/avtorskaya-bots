@@ -3579,7 +3579,7 @@ Without the change: 3 fail or error (the no-promise case passes as it should).
   correction.
 - **Not checked** on the real model.
 
-## 68. Replies still repeat word for word (#54 not holding) — FIXED 2026-12-24 (offline tests, not deployed)
+## 68. Replies still repeat word for word (#54 not holding) — FIXED 2026-12-24; DEPLOYED 2026-12-24 ~14:47 MSK
 
 - **Antiplagiat answer.** «Антиплагиат клиент проверяет сам в системе своего вуза. Если процент будет
   ниже нужного — поднимем его бесплатно до требуемого уровня» was sent at 12:16 and again at 12:26 to the
@@ -4072,3 +4072,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #79 fixed 2026-12-24 (offline tests 820/820, not deployed): the reader sees cancelled orders, so a message about one stays on it; «оформить заново» opens a new order with the old details.
 #79 deployed 2026-12-24 ~12:23 MSK (master c76a17c; bot/agent.py, bot/reader.py, bot/collect.py changed at runtime, only bots@irina restarted; tests 820/820 locally and in a server staging copy; backup /root/predeploy-79-20261224-1220). Not yet exercised on live Telegram.
 #68 fixed 2026-12-24 (offline tests 825/825, not deployed): a reply that nearly repeats one of Irina's last 10 messages gets one retry, then goes out and is logged; the antiplagiat prompt line is now in the second person.
+#68 deployed 2026-12-24 ~14:47 MSK (master f0b357a; only bot/agent.py changed at runtime, only bots@irina restarted; tests 825/825 locally and in a server staging copy; backup /root/predeploy-68-20261224-1445). Not yet exercised on live Telegram.
