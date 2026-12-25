@@ -4526,7 +4526,13 @@ two samples. Two whole orders with real models, no Telegram, finished without er
 остальное потом» went to an admin, «докинула остальное, а правки платные?» was accepted and the question answered. The staff
 card wrongly said the bot would answer by itself after «▶️ Включить бота» at this stage: fixed after the test, not deployed.
 
-**Open.** The answer after «▶️ Включить бота» (#89) still covers only the quote stage. The code does not add up partial
+**Answer after «▶️ Включить бота» at the payment stage** (not deployed). If the second reading says the client paid only a
+part and names no amount of the due sum or more, the code writes «нужна вся предоплата — 500 ₽». Overpaid, unsure, «пришло
+ли?», refund, a picture: an admin again, nothing is sent and nothing is marked. What the client wrote during the pause is a
+normal turn. Two orders waiting: no answer, and the card does not promise one. A first version let the model write the reply:
+it called an admin in 8 of 9 partial payments; now 35 of 35 on real Luna.
+
+**Open.** The code does not add up partial
 payments: «ещё 1000 докинула» goes to a person.
 
 ---

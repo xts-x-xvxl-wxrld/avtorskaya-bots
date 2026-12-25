@@ -10,7 +10,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from bot import agent, control_bot, phrases, reader, turn_loop  # noqa: E402
+from bot import agent, control_bot, phrases, reader, scheduler, turn_loop  # noqa: E402
+from test_answer_after_resume import Client  # noqa: E402
 from test_multi_order_agent import CHAT, COURSE, ESSAY, REQUISITES  # noqa: E402
 from test_tool_skip_guards import text_resp, tool_resp  # noqa: E402
 from test_turn_loop import LoopHarness, act, claims, person  # noqa: E402
@@ -156,14 +157,89 @@ class NotPaid(PayHarness):
         self.assertIn(REQUISITES["phone"], event.sent[0])
 
 
-class StaffCard(PayHarness):
-    async def test_does_not_promise_an_answer_the_bot_will_not_give(self):
-        """После «▶️ Включить бота» на стадии оплаты бот сам не пишет (#89 — только стадия цены)."""
+class AfterResume(PayHarness):
+    """Обещанный ответ после «▶️ Включить бота» на стадии оплаты (issues.md #89, #95)."""
+
+    async def paused(self, text="скинула 200, остальное потом", *responses):
+        await self.run_turn(text, *(responses or [person("часть предоплаты")]))
+        self.client = Client()
+
+    async def resume(self, *responses):
+        await control_bot._apply_resume_generic(Client(), "irina", CHAT)
+        self.script[:] = responses
+        await scheduler.check_resumed_chats(self.client, "irina", "Ирина")
+        return agent.db.get_session("irina", CHAT)
+
+    def card(self):
+        session = agent.db.get_session("irina", CHAT) | {"persona": "irina", "chat_id": CHAT}
+        return control_bot._escalation_card(session)[0]
+
+    async def test_client_is_told_the_amount_once(self):
         self.course()
-        _, session = await self.run_turn("скинула 200, остальное потом", person("часть предоплаты"))
-        card = control_bot._escalation_card(session | {"persona": "irina", "chat_id": CHAT})[0]
-        self.assertIn("Ответьте клиенту сами", card)
-        self.assertNotIn("сам ответит клиенту", card)
+        await self.paused()
+        answer = phrases.whole_amount_needed(4000, False)
+        session = await self.resume(paid("part"))
+        self.assertIn("4000 ₽", answer)
+        self.assertEqual(self.client.sent, [(CHAT, answer)])
+        self.assertFalse(session["paused"])
+        self.assertNotPaid(session)
+        await scheduler.check_resumed_chats(self.client, "irina", "Ирина")
+        self.assertEqual(len(self.client.sent), 1, "второй раз не пишем")
+
+    async def test_old_message_never_marks_the_payment(self):
+        for verdict in ("all", "not_yet", "dispute", "unclear", ""):
+            with self.subTest(verdict):
+                self.course()
+                await self.paused()
+                session = await self.resume(paid(verdict))
+                self.assertNotPaid(session)
+                self.assertEqual(self.client.sent, [])
+                self.assertTrue(session["paused"])
+
+    async def test_balance(self):
+        self.course("awaiting_final_payment")
+        await self.paused("доплатила 2000")
+        await self.resume(paid("part"))
+        self.assertIn("нужна вся доплата — 6000 ₽", self.client.sent[0][1])
+
+    async def test_overpaid_is_never_asked_for_more(self):
+        for text in ("оплатила сразу все 10000", "то ли 3900, то ли 4000 перевела"):
+            with self.subTest(text):
+                self.course()
+                await self.paused(text)
+                session = await self.resume()
+                self.assertEqual(self.client.sent, [])
+                self.assertTrue(session["paused"])
+
+    async def test_calls_the_admin_again_when_it_cannot_answer(self):
+        self.course()
+        await self.paused("верните деньги", person("возврат"), paid("dispute"))
+        session = await self.resume(paid("dispute"))
+        self.assertEqual(self.client.sent, [], "клиенту «вернусь» уже обещано — второй раз не пишем")
+        self.assertTrue(session["paused"])
+
+    async def test_message_written_during_the_pause_is_a_normal_turn(self):
+        self.course()
+        await self.paused()
+        await self.run_turn("докинула остальное")
+        session = await self.resume(sent("докинула остальное"), paid("all"))
+        self.assertEqual(session["status"], "in_progress")
+        self.assertIn(phrases.payment_noted(False), self.client.sent[0][1])
+
+    async def test_card_says_what_the_button_does(self):
+        self.course()
+        await self.paused()
+        self.assertIn("нужна вся сумма — 4000 ₽", self.card())
+        self.assertNotIn("цена прежняя", self.card())
+        self.order("B", ESSAY, "awaiting_prepayment", price=2000, prepaid_amount=1000)
+        self.assertNotIn("Если просто включить", self.card(), "ждут оплаты два заказа — сам не ответит")
+
+    async def test_two_orders_waiting_nothing_is_sent(self):
+        self.course()
+        await self.paused()
+        self.order("B", ESSAY, "awaiting_prepayment", price=2000, prepaid_amount=1000)
+        await self.resume()
+        self.assertEqual(self.client.sent, [])
 
 
 class Requisites(PayHarness):

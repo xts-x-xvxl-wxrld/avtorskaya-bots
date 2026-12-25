@@ -346,7 +346,7 @@ async def _check(chat, client_text: str, reply: str, actions: list[str], has_dis
     return ""
 
 
-async def _read_paid(chat, history: list[dict], client_text: str, due: int) -> str:
+async def read_paid(chat, history: list[dict], client_text: str, due: int) -> str:
     """Второе, независимое чтение: перевёл ли клиент всю сумму. '' — прочитать не удалось."""
     who = {"user": "Клиент", "assistant": "Менеджер"}
     before = "\n".join(f"{who[m['role']]}: {str(m.get('content') or '')[:400]}" for m in history[-6:] if m.get("role") in who)
@@ -408,7 +408,7 @@ async def run(*, chat, execute, facts, status, history: list[dict], client_text:
                     result = {"error": "сейчас это действие недоступно. Ответь клиенту по фактам или выбери другое"}
                 elif (name == CALL_PERSON and paying and PAYMENT_SENT in can() and not reconsidered
                       and set(client_amounts(client_text)) <= {amount_due()}
-                      and await _read_paid(chat, history, client_text, amount_due()) == "all"):
+                      and await read_paid(chat, history, client_text, amount_due()) == "all"):
                     # «Доплатила, всё перевела» после неполной суммы: человека звали снова и снова (issues.md #92, #95)
                     reconsidered = True
                     out.problems.append("человек не нужен: клиент пишет, что перевёл всё")
@@ -434,7 +434,7 @@ async def run(*, chat, execute, facts, status, history: list[dict], client_text:
                     if other := sorted(n for n in client_amounts(client_text) if n != due):
                         out.person = f"клиент назвал другую сумму ({', '.join(map(str, other))} ₽)"
                         return out
-                    paid = await _read_paid(chat, history, client_text, due)
+                    paid = await read_paid(chat, history, client_text, due)
                     if not paid:
                         return Outcome()
                     if paid in ("part", "dispute"):

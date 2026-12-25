@@ -4161,15 +4161,18 @@ def _loop_enabled(chat_id: int) -> bool:
 _LOOP_CHANGE_FIELDS = ("topic", "deadline", "originality", "methodics", "wishes", "page_count", "slide_count")
 
 
+def _one_payment_waits(session: dict, orders: list[dict]) -> bool:
+    """Ждут оплаты два заказа — за какой перевод, решает прежний код по названным работам и суммам (issues.md #95)."""
+    return bool(_amount_due(session)) and sum(o.get("status") in turn_loop.PAY_STAGES for o in orders) <= 1
+
+
 def _loop_takes(session: dict, user_text: str, attachment_paths: list[str] | None, orders: list[dict] = ()) -> bool:
     if not user_text.strip() or attachment_paths or session.get("paused") or not session.get("greeted"):
         return False
     if session.get("status") not in turn_loop.ALLOWED or session.get("price") is None or not session.get("saved"):
         return False
-    if session["status"] in turn_loop.PAY_STAGES:
-        # Ждут оплаты два заказа — за какой перевод, решает прежний код по названным работам и суммам (issues.md #95)
-        if not _amount_due(session) or sum(o.get("status") in turn_loop.PAY_STAGES for o in orders) > 1:
-            return False
+    if session["status"] in turn_loop.PAY_STAGES and not _one_payment_waits(session, orders):
+        return False
     last = next((m for m in reversed(session["messages"][:-1]) if m.get("role") == "assistant"), {})
     return not (last.get("cancel_confirm") or last.get("change_request"))   # ответ на вопрос кода разбирает код
 
@@ -4240,6 +4243,19 @@ def _loop_change_details(persona_name: str, persona_key: str, chat_id: int, user
     return out
 
 
+def _loop_chat(meta: dict, retries: list[int]):
+    """Вызов модели общего цикла: своя модель, если задана."""
+    other_model = {"model": AGENT_LOOP_MODEL, "reasoning": AGENT_LOOP_REASONING or None} if AGENT_LOOP_MODEL else None
+
+    async def chat(messages, tools, tool_choice, purpose):
+        response = await _chat_with_rate_limit_retry(
+            messages, tools, tool_choice, retries,
+            {**meta, "iteration": 0, "tool_choice": tool_choice, "nudge": False, "history_msgs": len(messages) - 1},
+            purpose=purpose, other_model=other_model)
+        return response.choices[0].message
+    return chat
+
+
 async def _loop_turn(persona_key: str, persona_name: str, event, session: dict, user_msg: dict, user_text: str,
                      username: str | None, turn_id: str, past: list[dict] | None = None, note: str = "",
                      allowed: tuple | None = None) -> bool:
@@ -4252,14 +4268,7 @@ async def _loop_turn(persona_key: str, persona_name: str, event, session: dict, 
     prepayment: dict = {}
     noted = again = ""      # что об оплате напишет код: «предоплату отметила», повтор реквизитов (issues.md #95)
     final, due = session["status"] == "awaiting_final_payment", _amount_due(session)
-    other_model = {"model": AGENT_LOOP_MODEL, "reasoning": AGENT_LOOP_REASONING or None} if AGENT_LOOP_MODEL else None
-
-    async def chat(messages, tools, tool_choice, purpose):
-        response = await _chat_with_rate_limit_retry(
-            messages, tools, tool_choice, retries,
-            {**meta, "iteration": 0, "tool_choice": tool_choice, "nudge": False, "history_msgs": len(messages) - 1},
-            purpose=purpose, other_model=other_model)
-        return response.choices[0].message
+    chat = _loop_chat(meta, retries)
 
     async def execute(name: str, args: dict) -> dict:
         if name == turn_loop.CHANGE_DETAILS:
@@ -4375,6 +4384,15 @@ _AFTER_PAUSE_NOTE = (
     "ни в условиях (возврат денег, оплата частями).")
 
 
+def answers_after_resume(persona_key: str, chat_id: int, session: dict) -> bool:
+    """Ответит ли бот клиенту сам, если его просто включить (issues.md #89, #95). Это же обещает карточка админа."""
+    if (not _loop_enabled(chat_id) or session.get("status") not in turn_loop.ALLOWED
+            or session.get("price") is None or not session.get("saved")):
+        return False
+    return session["status"] in turn_loop.QUOTE_STAGES or _one_payment_waits(
+        session, _chat_orders(persona_key, chat_id, session))
+
+
 class _ChatEvent:
     """То, что ходу нужно от события Telegram, когда отвечаем не на новое сообщение."""
     def __init__(self, client, chat_id: int):
@@ -4409,6 +4427,25 @@ async def _still_needs_person(persona_key: str, persona_name: str, chat_id: int,
     _persist(persona_key, chat_id, session)
 
 
+async def _payment_after_resume(client, persona_key: str, persona_name: str, chat_id: int, username: str | None,
+                                session: dict, messages: list[dict], start: int, end: int, text: str) -> None:
+    """Клиент перевёл часть, админ просто включил бота: код пишет, что нужна вся сумма (issues.md #95). Всё остальное —
+    переплата, «пришли ли деньги?», возврат — снова к человеку: видит деньги только он."""
+    due, paid = _amount_due(session), ""
+    if "[Клиент " not in text and all(n < due for n in turn_loop.client_amounts(text)):
+        meta = {"persona": persona_key, "chat_id": chat_id, "turn": uuid.uuid4().hex[:8], "status": session["status"]}
+        history = [_api_message(m) for m in messages[:start]]
+        paid = await turn_loop.read_paid(_loop_chat(meta, [_RATE_LIMIT_MAX_RETRIES]), history, text, due)
+        usage.record_event("payment_after_resume", meta, paid=paid, due=due, snippet=text[:200])
+    if paid != "part":
+        await _still_needs_person(persona_key, persona_name, chat_id, username, session,
+                                  "Это не просто неполная оплата, нужно решение человека", text)
+        return
+    _reset_nudges(persona_key, chat_id, session)
+    await _deliver(persona_key, _ChatEvent(client, chat_id), session, messages[end - 1],
+                   phrases.whole_amount_needed(due, session["status"] == "awaiting_final_payment"))
+
+
 async def answer_after_resume(client, persona_key: str, persona_name: str, chat_id: int) -> None:
     """Одно сообщение клиенту, которому обещали ответ. Только стадии общего цикла и чаты, где он включён."""
     key = (persona_key, chat_id)
@@ -4421,14 +4458,16 @@ async def answer_after_resume(client, persona_key: str, persona_name: str, chat_
         session["escalation_source"] = None
         messages = session["messages"]
         waiting = _unanswered(messages)
-        if (waiting is None or not _loop_enabled(chat_id) or session.get("status") not in turn_loop.QUOTE_STAGES
-                or session.get("price") is None or not session.get("saved")):
+        if waiting is None or not answers_after_resume(persona_key, chat_id, session):
             _persist(persona_key, chat_id, session)
             return
         start, end, new = waiting
         text = "\n".join(str(m.get("content") or "") for m in messages[start:end])
         username = session.get("client_username")
         # Новое сообщение — обычный ход; обещанный ответ — только слова: действия на то сообщение уже были
+        if session["status"] in turn_loop.PAY_STAGES and not new:
+            await _payment_after_resume(client, persona_key, persona_name, chat_id, username, session, messages, start, end, text)
+            return
         limits = {} if new else {"note": _AFTER_PAUSE_NOTE, "allowed": (turn_loop.CALL_PERSON,)}
         if "[Клиент " in text or not await _loop_turn(
                 persona_key, persona_name, _ChatEvent(client, chat_id), session, messages[end - 1], text, username,

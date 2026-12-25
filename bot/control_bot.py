@@ -1802,7 +1802,13 @@ def _escalation_card(session: dict, names: dict | None = None, full: bool = Fals
         "«▶️ Включить бота». «🔕» оставляют чат на паузе и только выключают повторные "
         "напоминания — себе или всем админам."
     )
-    if agent._loop_enabled(session["chat_id"]) and session.get("status") in agent.turn_loop.QUOTE_STAGES:
+    if not agent.answers_after_resume(session["persona"], session["chat_id"], session):
+        pass
+    elif session["status"] in agent.turn_loop.PAY_STAGES:
+        text += (f"\n\nЕсли просто включить бота, он напишет клиенту, что нужна вся сумма — {agent._amount_due(session)} ₽, "
+                 "а если так ответить нельзя (переплата, возврат, «пришли ли деньги?») — позовёт Вас снова. Деньги "
+                 "пришли или решили иначе — сначала напишите клиенту.")
+    else:
         text += ("\n\nЕсли просто включить бота, он сам ответит клиенту по обычным условиям: цена прежняя, скидки больше "
                  "нет. Решили иначе — сначала напишите клиенту.")
     # «…всем админам» — тот же keep_off_esc, что и «Оставить выключенным» у ручного
