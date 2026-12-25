@@ -95,7 +95,7 @@ class Switch(LoopHarness):
         base = {"status": "quoted", "price": 7000, "saved": True, "greeted": True, "paused": False,
                 "messages": [{"role": "user", "content": "x"}]}
         self.assertTrue(agent._loop_takes(base, "привет", None))
-        for change in ({"status": "collecting"}, {"status": "awaiting_prepayment"}, {"price": None}, {"saved": False},
+        for change in ({"status": "collecting"}, {"status": "in_progress"}, {"price": None}, {"saved": False},
                        {"paused": True}, {"messages": [{"role": "assistant", "content": "?", "cancel_confirm": ["A"]},
                                                        {"role": "user", "content": "да"}]}):
             with self.subTest(change=change):

@@ -126,6 +126,13 @@ def prepayment(work: str | None, amount: int, percent: int, requisites: dict) ->
             f"Получатель: {requisites['recipient']}\n\nКак переведёте, напишите мне, пожалуйста")
 
 
+def requisites_again(work: str | None, amount: int, final: bool, requisites: dict) -> str:
+    """Клиент просит сумму и реквизиты ещё раз (issues.md #95)."""
+    head = ("Доплата" if final else "Предоплата") + (f" за {forms(work)[0]}" if work else "")
+    return (f"{head} — {amount} ₽\n\nНомер для перевода: {requisites['phone']}\nБанк: {requisites['bank']}\n"
+            f"Получатель: {requisites['recipient']}\n\nКак переведёте, напишите мне, пожалуйста")
+
+
 def wait_payment(final: bool) -> str:
     """Клиент переведёт позже. Без «договорились»: на «скиньте файлы сейчас, доплачу завтра» это звучало бы
     как согласие отдать работу до оплаты."""

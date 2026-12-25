@@ -4161,11 +4161,15 @@ def _loop_enabled(chat_id: int) -> bool:
 _LOOP_CHANGE_FIELDS = ("topic", "deadline", "originality", "methodics", "wishes", "page_count", "slide_count")
 
 
-def _loop_takes(session: dict, user_text: str, attachment_paths: list[str] | None) -> bool:
+def _loop_takes(session: dict, user_text: str, attachment_paths: list[str] | None, orders: list[dict] = ()) -> bool:
     if not user_text.strip() or attachment_paths or session.get("paused") or not session.get("greeted"):
         return False
     if session.get("status") not in turn_loop.ALLOWED or session.get("price") is None or not session.get("saved"):
         return False
+    if session["status"] in turn_loop.PAY_STAGES:
+        # Ждут оплаты два заказа — за какой перевод, решает прежний код по названным работам и суммам (issues.md #95)
+        if not _amount_due(session) or sum(o.get("status") in turn_loop.PAY_STAGES for o in orders) > 1:
+            return False
     last = next((m for m in reversed(session["messages"][:-1]) if m.get("role") == "assistant"), {})
     return not (last.get("cancel_confirm") or last.get("change_request"))   # ответ на вопрос кода разбирает код
 
@@ -4179,13 +4183,23 @@ def _loop_facts(persona_name: str, persona_key: str, chat_id: int, session: dict
              f"Заказ, о котором разговор: {known}.",
              _price_note(session) + f" Предоплата {percent}% — {round(session['price'] * percent / 100)} ₽."]
     status = session["status"]
+    if status in turn_loop.PAY_STAGES:
+        due = _amount_due(session)
+        lines[-1] = _price_note(session)
+        lines.append(
+            f"Стадия: работа готова, ждём доплату. К оплате сейчас: {due} ₽, предоплату {session.get('prepaid_amount') or 0} ₽ "
+            "клиент уже внёс. Сумму и реквизиты ему отправили. После доплаты файлы придут сюда отдельным сообщением."
+            if status == "awaiting_final_payment" else
+            f"Стадия: ждём предоплату. К оплате сейчас: {due} ₽, вторая часть {session['price'] - due} ₽ — потом, когда работа будет готова. "
+            "Сумму и реквизиты клиенту отправили. Работа начнётся после предоплаты.")
+        status = None
     if status == "quoted":
         lines.append("Стадия: цена названа, скидку клиенту ещё не рассматривали.")
     elif status == "discount_offered":
         given = session.get("discount_type") not in (None, "", "none")
         lines.append("Стадия: клиенту уже дали скидку, она в цене; другой не будет." if given else
                      "Стадия: клиенту уже отказали в скидке, цена полная; скидки не будет.")
-    else:
+    elif status:
         lines.append(f"Стадия: {_STATUS_HUMAN.get(status, status)}.")
     others = [o for o in _live_orders(_chat_orders(persona_key, chat_id, session))
               if o.get("order_id") != session.get("order_id")]
@@ -4236,6 +4250,8 @@ async def _loop_turn(persona_key: str, persona_name: str, event, session: dict, 
     meta = {"persona": persona_key, "chat_id": chat_id, "turn": turn_id, "status": session["status"]}
     retries = [_RATE_LIMIT_MAX_RETRIES]
     prepayment: dict = {}
+    noted = again = ""      # что об оплате напишет код: «предоплату отметила», повтор реквизитов (issues.md #95)
+    final, due = session["status"] == "awaiting_final_payment", _amount_due(session)
     other_model = {"model": AGENT_LOOP_MODEL, "reasoning": AGENT_LOOP_REASONING or None} if AGENT_LOOP_MODEL else None
 
     async def chat(messages, tools, tool_choice, purpose):
@@ -4249,6 +4265,29 @@ async def _loop_turn(persona_key: str, persona_name: str, event, session: dict, 
         if name == turn_loop.CHANGE_DETAILS:
             return await asyncio.to_thread(_loop_change_details, persona_name, persona_key, chat_id, username,
                                            session, args)
+        nonlocal noted, again
+        if name == turn_loop.SEND_REQUISITES:
+            try:
+                requisites = _payment_requisites(persona_key)
+            except KeyError:
+                return {"error": "реквизитов сейчас нет: вызови call_person"}
+            several = _shows_several(_chat_orders(persona_key, chat_id, session))
+            again = phrases.requisites_again(session["collected"].get("work_type") if several else None, due, final, requisites)
+            return {"ok": True, "note": "сумму и реквизиты система допишет под твоим ответом, о них ничего не пиши. "
+                                        "Ответь на остальное, что спросил клиент"}
+        if name == turn_loop.PAYMENT_SENT:
+            named = _named_orders(user_text, _live_orders(_chat_orders(persona_key, chat_id, session)))
+            if named and session.get("order_id") not in named:
+                return {"handover": True}       # платит за другой свой заказ
+            result = await asyncio.to_thread(_run_tool, "confirm_payment_sent", {"order_id": session.get("order_id")},
+                                             persona_name, persona_key, chat_id, username, session)
+            if result.get("error"):
+                if session.get("payment_receipt_rerequested") and due:
+                    return {"reply": phrases.receipt_unclear(due)}
+                return result
+            noted = phrases.payment_noted(final)
+            return {"ok": True, "note": "оплату отметили; об этом, о чеке, начале работы и файлах система напишет сама перед "
+                                        "твоим ответом. Ответь только на остальное, что спросил клиент; если больше ничего — напиши «—»"}
         tool = "offer_decline_discount" if name == turn_loop.OFFER_DISCOUNT else name
         result = await asyncio.to_thread(_run_tool, tool, {}, persona_name, persona_key, chat_id, username, session)
         if name == turn_loop.REQUEST_PREPAYMENT and not result.get("error"):
@@ -4277,6 +4316,8 @@ async def _loop_turn(persona_key: str, persona_name: str, event, session: dict, 
 
     def amounts() -> set[int]:
         price, parts = price_and_parts()
+        if due:
+            parts = parts | {due, session.get("prepaid_amount") or due}
         return {price, *parts, load_pricing().get("referral_discount_flat", 1000)}
 
     out = await turn_loop.run(
@@ -4285,7 +4326,7 @@ async def _loop_turn(persona_key: str, persona_name: str, event, session: dict, 
         known_amounts=amounts, price_and_parts=price_and_parts,
         has_discount=lambda: session.get("discount_type") not in (None, "", "none"),
         has_requisites=lambda text: _reply_has_requisites(text, persona_key),
-        guarantee_days=load_pricing().get("guarantee_days", 30), allowed=allowed)
+        guarantee_days=load_pricing().get("guarantee_days", 30), allowed=allowed, amount_due=lambda: due or 0)
     handed = out.reply is None and not out.person
     usage.record_event("agent_loop", meta, actions=out.actions, problems=out.problems, person=out.person[:200],
                        handed_over=handed, after_pause=after_pause, snippet=user_text[:200])
@@ -4300,7 +4341,8 @@ async def _loop_turn(persona_key: str, persona_name: str, event, session: dict, 
     if out.person:
         await asyncio.to_thread(
             _tool_escalate_to_admin, persona_name, chat_id, username, session,
-            f"{out.person}. Сделано на этом ходу: {', '.join(out.actions) or 'ничего'}. "
+            f"{out.person}. " + (f"К оплате: {due} ₽. Оплата {'отмечена' if noted else 'НЕ отмечена'}. " if due else "") +
+            f"Сделано на этом ходу: {', '.join(out.actions) or 'ничего'}. "
             f"Сообщение клиента: «{user_text[:1000]}»")
         text = random.choice(_ESCALATION_REPLY_VARIANTS)
     else:
@@ -4311,6 +4353,11 @@ async def _loop_turn(persona_key: str, persona_name: str, event, session: dict, 
         block = phrases.prepayment(session["collected"].get("work_type") if several else None,
                                    prepayment["amount"], prepayment["percent"], prepayment)
         text = f"{text}\n\n{block}"
+    if noted:
+        has_receipt = bool(session.get("payment_proof_paths")) or bool(_RECEIPT_WORD_RE.search(user_text))
+        text = "\n\n".join(p for p in (noted, text, "" if has_receipt else phrases.ASK_RECEIPT) if p)
+    elif again:
+        text = f"{text or 'Конечно'}\n\n{again}"
     _reset_nudges(persona_key, chat_id, session)
     await _deliver(persona_key, event, session, user_msg, text)
     return True
@@ -4374,7 +4421,7 @@ async def answer_after_resume(client, persona_key: str, persona_name: str, chat_
         session["escalation_source"] = None
         messages = session["messages"]
         waiting = _unanswered(messages)
-        if (waiting is None or not _loop_enabled(chat_id) or session.get("status") not in turn_loop.ALLOWED
+        if (waiting is None or not _loop_enabled(chat_id) or session.get("status") not in turn_loop.QUOTE_STAGES
                 or session.get("price") is None or not session.get("saved")):
             _persist(persona_key, chat_id, session)
             return
@@ -4641,7 +4688,8 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     turn_id = uuid.uuid4().hex[:8]  # склеивает вызовы одного хода в data/usage.jsonl
 
     # Цена названа — общий цикл (issues.md #87). Не его случай — ход идёт дальше прежним путём.
-    if _loop_enabled(chat_id) and _loop_takes(session, user_text, attachment_paths):
+    if _loop_enabled(chat_id) and _loop_takes(session, user_text, attachment_paths,
+                                              _chat_orders(persona_key, chat_id, session)):
         if await _loop_turn(persona_key, persona_name, event, session, user_msg, user_text, username, turn_id):
             return
 

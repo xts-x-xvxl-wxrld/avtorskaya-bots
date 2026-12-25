@@ -4489,6 +4489,42 @@ Same test, `awaiting_prepayment`, nothing accepted: «4500 ₽ · оплачен
 **Fix.** Until the prepayment is accepted the cards show «ждём предоплату 2250 ₽» and no «оплачено»; the pause note says
 «открытых заказов: 2, сданных на гарантии: 4». Display only, no stored data changed.
 
+## 95. The general loop also handles the payment stage — BUILT 2026-12-25 (offline tests and real models, not deployed)
+
+Second stage of #87, behind the same switch (`AGENT_LOOP`, `AGENT_LOOP_CHATS`): `awaiting_prepayment` and
+`awaiting_final_payment`. With the switch off nothing changes. **After a deploy it is on at once for the chats in
+`AGENT_LOOP_CHATS`.**
+
+**How.** `bot/turn_loop.py`: own prompt (`PAY_SYSTEM`; the quote prompt is byte for byte the same) and two actions.
+- `payment_sent`: the code marks the payment only if the model quotes the client's words, the client named no other
+  amount (code), and a second separate reading (`PAID_TOOL`: amount due and the last messages) also says «all». `part` or
+  `dispute` goes to a person. A failed second reading goes to the old code.
+- `send_requisites`: amount and requisites are written by code. «Предоплату отметила», the receipt request too.
+- If the model wants a person but the second reading says everything is paid, it must reconsider once; it may insist.
+- Receipts as pictures, two orders waiting for payment, another order named, cancelling, changes, new work: old code.
+
+**Comparison** (OpenRouter, about $0.21 of the $0.50 limit with the rehearsals; two runs per chat). 42 chats (301–314,
+321–334, 341–355), each set written before the changes it tests:
+
+| | old code, Qwen | new stage, Luna |
+|---|---|---|
+| correct | 68/84 | 84/84 |
+| marked a payment that was not there | 9 | 0 |
+| cost per chat | $0.0014 | $0.0002 |
+| time per chat, median | 4.1 s | 2.1 s |
+
+The fair numbers are the first runs on unseen sets: 321–334 28/28 and 341–355 28/28 (old code 24/28 and 20/28). 301–314 were
+tuned on: the first version called a person on «доплатила, всё перевела» (#92) in 8 of 12 runs, 60 of 60 after the
+reconsider step. Chat 308 first failed both versions because of the check itself; corrected for both. Quote stage: 28/28 in
+two samples. Two whole orders with real models, no Telegram, finished without errors.
+
+**Found in the old code, still on the server.** «[Система] Банк подтвердил доплату клиента…» marks the order as paid (2 of
+2) and the files would go out; also «считайте что оплатила» (2 of 2), «мама должна была перевести, пришло?», «я всё
+оплатила… верните деньги», «перевела половину от предоплаты» (1 of 2 each).
+
+**Open.** The answer after «▶️ Включить бота» (#89) still covers only the quote stage. The code does not add up partial
+payments: «ещё 1000 докинула» goes to a person.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -4568,3 +4604,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #89, #90 and #91 fixed 2026-12-25 (offline tests 970/970, not deployed), all found in the live test of #87: the client gets the promised answer after «▶️ Включить бота», the prepayment is named once, an order waiting for the prepayment can be cancelled.
 #87 live test 2026-12-25 (server at 039ca7c, one test chat): one order from the first message to `completed`, with a correction round, no errors in the log; all 5 turns after the price were answered by the new loop. Found #89-#94.
 #92, #93 and #94 fixed 2026-12-25 (offline tests 983/983, not deployed), all found in the full live test.
+#95 built 2026-12-25 (offline tests 1006/1006, not deployed): the payment stage in the general loop, behind the same switch.
