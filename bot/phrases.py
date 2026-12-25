@@ -99,6 +99,19 @@ def price(work_type: str | None, amount: int, credit: int = 0) -> str:
     return f"{text}. В цену уже входит скидка {credit} ₽ за рекомендацию" if credit else text
 
 
+def quote(work_type: str | None, amount: int, prepayment: int, percent: int, pages: int | None = None,
+          has_methodics: bool = False, credit: int = 0) -> str:
+    """Цена целиком — пишет код (issues.md #96). pages — объём подставлен: клиент его не называл (#33)."""
+    text = f"Стоимость {forms(work_type)[1]} — {amount} ₽" + (f", из расчёта {pages} страниц" if pages else "")
+    text += f". Предоплата {percent}% — {prepayment} ₽"
+    if credit:
+        text += f". В цену уже входит скидка {credit} ₽ за рекомендацию"
+    if pages:
+        text += ("\n\nСовпадает ли объём с требованиями методички?" if has_methodics else
+                 "\n\nЕсли нужен другой объём, напишите — пересчитаю")
+    return text
+
+
 _CORRECTION_PASSED = [
     "Принято! Передала замечания исполнителю, напишу Вам, как только всё будет готово",
     "Поняла Вас. Передала замечания исполнителю, напишу, когда правки будут готовы",

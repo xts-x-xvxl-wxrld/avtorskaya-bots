@@ -4535,6 +4535,34 @@ it called an admin in 8 of 9 partial payments; now 35 of 35 on real Luna.
 **Open.** The code does not add up partial
 payments: «ещё 1000 докинула» goes to a person.
 
+## 96. The general loop also collects the order details — BUILT 2026-12-25 (offline tests and real models, not deployed)
+
+**Why.** Collecting details was the most expensive stage, and the old code took wrong values: «оригинальность не нужна» from a
+fake system message, «стандартная», «инста» as the person who recommended us; it lost the second work in «курсовая и ещё
+реферат», replaced an earlier wish with a later one, and offered a 10% discount nobody had approved.
+
+**What.** Same switch (`AGENT_LOOP`). The model reads the message, calls `save_details` with everything the client said, and
+answers questions. The code decides the rest:
+- nothing is saved without the client's own words; originality needs a number, a date must be in the future;
+- one work never silently becomes another: the model must say «instead», otherwise it is a second order;
+- the next question, the price (with the assumed volume and the prepayment) and the technical refusal are written by code;
+- no amounts before the price is counted, no discounts except the 1000 ₽ for a referred client;
+- the model marks a technical work that is missing from the keyword list («расчёт железобетонной балки») and a person decides;
+- the same required question left unanswered twice: a person, as before.
+
+Files, two orders in collection at once and cancelling still go the old way.
+
+**Real models** (chats 401–458 and the older collection ones, `scripts/model_ab.py`). New/Luna 106 of 106 against 42 of 53 for
+the old code/Qwen, $0.0002 against $0.0011 per message, 1.9 s against 3.3 s. Reading whole conversations then showed what the
+chats had missed (a plain «нет» about the guide saved as «no wishes», «сколько стоит диплом?» without the work, a person called
+for «а не впритык?»); fixed, new chats added, final run 88 of 88. The chats and the instructions have the same author, so real
+clients will do worse than this.
+
+**Changed on purpose.** Asked «вы бот?», the loop no longer says «нет, я живой менеджер»: it neither confirms nor denies and says
+what it can help with. The old code still denies it (config/tone_guide.md). The owner decides the final wording.
+
+**Open.** Not tried on Telegram.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -4615,3 +4643,5 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #87 live test 2026-12-25 (server at 039ca7c, one test chat): one order from the first message to `completed`, with a correction round, no errors in the log; all 5 turns after the price were answered by the new loop. Found #89-#94.
 #92, #93 and #94 fixed 2026-12-25 (offline tests 983/983, not deployed), all found in the full live test.
 #95 built 2026-12-25 (offline tests 1006/1006, not deployed): the payment stage in the general loop, behind the same switch.
+#95 deployed 2026-12-25 (38ea152 at 22:05 MSK, the answer after «▶️ Включить бота» 5295c8c at 22:24 MSK; one test chat): an essay order went through a partial final payment, the resume answer, the rest and the file, no errors in the log.
+#96 built 2026-12-25 (offline tests 1040/1040, not deployed): collecting the order details in the general loop, behind the same switch.

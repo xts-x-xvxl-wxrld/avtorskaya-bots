@@ -141,6 +141,8 @@ def asked_counts(messages: list[dict]) -> dict[str, Counter]:
             out.setdefault(m["order"], Counter())[m["asked"]] += 1
             if m["asked"] in CHAT_WIDE_ONCE:
                 out.setdefault(CHAT_WIDE, Counter())[m["asked"]] = 1
+        if m.get("no_referral"):    # сам сказал, что никто не рекомендовал (#96)
+            out.setdefault(CHAT_WIDE, Counter())["referral"] = 1
     return out
 
 

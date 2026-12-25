@@ -4169,7 +4169,8 @@ def _one_payment_waits(session: dict, orders: list[dict]) -> bool:
 def _loop_takes(session: dict, user_text: str, attachment_paths: list[str] | None, orders: list[dict] = ()) -> bool:
     if not user_text.strip() or attachment_paths or session.get("paused") or not session.get("greeted"):
         return False
-    if session.get("status") not in turn_loop.ALLOWED or session.get("price") is None or not session.get("saved"):
+    if (session.get("status") not in turn_loop.QUOTE_STAGES + turn_loop.PAY_STAGES or session.get("price") is None
+            or not session.get("saved")):
         return False
     if session["status"] in turn_loop.PAY_STAGES and not _one_payment_waits(session, orders):
         return False
@@ -4254,6 +4255,173 @@ def _loop_chat(meta: dict, retries: list[int]):
             purpose=purpose, other_model=other_model)
         return response.choices[0].message
     return chat
+
+
+def _collect_loop_takes(session: dict, user_text: str, attachment_paths: list[str] | None, orders: list[dict]) -> bool:
+    """Сбор данных в общем цикле (issues.md #96): один заказ в сборе, без файлов и без незакрытого вопроса кода."""
+    if not user_text.strip() or attachment_paths or session.get("paused") or session.get("status") != "collecting":
+        return False
+    if sum(o.get("status") == "collecting" for o in orders) > 1 or _order_file_info(session["messages"], session.get("order_id"))[0]:
+        return False
+    last = next((m for m in reversed(session["messages"][:-1]) if m.get("role") == "assistant"), {})
+    return not any(last.get(k) for k in ("cancel_confirm", "change_request", "quote_asked", "file_offer", "file_mismatch"))
+
+
+def _loop_save_details(session: dict, user_msg: dict, user_text: str, args: dict) -> dict:
+    """Записать детали заказа. Что записано, а что нет — скажет код; технической темы это не касается."""
+    given = {k: v for k, v in args.items() if k in FIELD_LABELS and v not in (None, "")}
+    collected, saved, not_saved = session["collected"], {}, {}
+    work, new_work = collected.get("work_type"), given.get("work_type")
+    if work and new_work and collect._stem(work) != collect._stem(new_work) and args.get("instead") is not True:
+        # «А ещё мне реферат нужен» не должно превратить курсовую в реферат
+        return {"error": f"в заказе уже записана работа «{work}». Клиент хочет «{new_work}» вместо неё — вызови ещё раз с "
+                         "instead=true; вдобавок к ней — вызови other_matter. Ничего не записано"}
+    if _NO_REFERRAL_RE.match(str(given.get("referral") or "")) or _PLAIN_NO_RE.match(str(given.get("referral") or "")):
+        given.pop("referral")
+        user_msg["no_referral"] = True
+    if given.get("originality") and not re.search(r"\d", str(given["originality"])):
+        given.pop("originality")
+        not_saved["originality"] = "нужен процент числом; клиент его не назвал"
+    clean = _sanitize_extracted(given)
+    not_saved |= {k: _value_problem(k, given[k]) or ("нужна будущая дата ГГГГ-ММ-ДД" if k == "deadline" else "непонятное значение")
+                  for k in given if k not in clean}
+    reader.move_subject_from_topic(clean, user_text)
+    if _order_file_info(session["messages"], session.get("order_id"), user_msg)[1]:
+        clean.pop("methodics", None)    # краткое содержание присланной методички уже записано (#45)
+    for key, value in clean.items():
+        old = collected.get(key)
+        if key in ("wishes", "methodics") and old and not _PLAIN_NO_RE.match(str(old)):
+            if _PLAIN_NO_RE.match(str(value)) or str(value).lower() in str(old).lower():
+                continue
+            if str(old).lower() not in str(value).lower():
+                value = f"{old}; {value}"       # «и ещё…» дополняет, а не затирает
+        elif key == "topic" and not collect.accept(key, old, value, user_text):
+            continue
+        if value != old:
+            collected[key] = saved[key] = value
+    return {"ok": True, "saved": {FIELD_LABELS[k]: v for k, v in saved.items()}, "fields": list(saved),
+            **({"not_saved": {FIELD_LABELS[k]: why for k, why in not_saved.items()}} if not_saved else {})}
+
+
+async def _collect_loop_turn(persona_key: str, persona_name: str, event, session: dict, user_msg: dict, user_text: str,
+                             username: str | None, turn_id: str) -> bool:
+    """Ход сбора данных (issues.md #96). Модель понимает клиента и отвечает на его вопросы; что записать можно, что
+    спросить дальше, цену и отказ по технической теме решает и пишет код. False — ход идёт прежним путём."""
+    chat_id = event.chat_id
+    if not session.get("order_id"):
+        session["order_id"] = db.new_order_id(persona_key, chat_id)
+    collected = session["collected"]
+    meta = {"persona": persona_key, "chat_id": chat_id, "turn": turn_id, "status": session["status"]}
+    changed: set[str] = set()
+    last_asked = next((m.get("asked") for m in reversed(session["messages"][:-1]) if m.get("role") == "assistant"), None)
+    tool_args = (persona_name, persona_key, chat_id, username, session)
+
+    def technical() -> bool:
+        return bool(collected.get("topic")) and bool(
+            collect.pricing._is_technical(collected["topic"], collected.get("work_type") or ""))
+
+    def next_question() -> tuple[str, str | None]:
+        """Что код напишет под ответом: (вопрос, поле); ("", None) — всё известно, пора называть цену."""
+        if "deadline" in changed and not collect._EXPLICIT_DATE_RE.search(user_text):
+            return phrases.confirm_deadline(_human_date(collected["deadline"])), None
+        asked = collect.asked_counts(session["messages"])
+        if _returning_client(chat_id):
+            asked.setdefault(collect.CHAT_WIDE, Counter())["referral"] = 1      # #73
+        counts = collect.order_asked(asked, session["order_id"])
+        name = collect.next_field(collected, counts)
+        return (phrases.ask(name, collected.get("work_type"), counts[name]), name) if name else ("", None)
+
+    async def execute(name: str, args: dict) -> dict:
+        result = _loop_save_details(session, user_msg, user_text, args)
+        if result.get("error"):
+            return result
+        changed.update(result.pop("fields"))
+        if technical():
+            return {"ok": True, "closed": True}
+        if args.get("technical") is True:
+            return {"ok": True, "person": "Похоже на техническую работу, а в списке таких тем её нет: решите, берём ли"}
+        if args.get("one_more_work") is True:
+            return {"ok": True, "handover": True}
+        question = next_question()[0]
+        if "deadline" in changed:
+            result["note"] = "о том, успеем ли к сроку, не пиши"
+        result["next"] = (f"под твоим ответом система допишет: «{question}»" if question else
+                          "всё известно: под твоим ответом система допишет цену, о ней ничего не пиши")
+        return result
+
+    def facts() -> str:
+        known = "; ".join(f"{FIELD_LABELS[k]}: {_human_date(v) or v if k == 'deadline' else v}"
+                          for k, v in collected.items() if v) or "пока ничего"
+        lines = [f"Тебя зовут {persona_name}. Сегодня {_today_human()}.", f"Стадия: сбор данных. Уже известно: {known}.",
+                 f"Клиента только что спросили: {FIELD_LABELS.get(last_asked) or 'см. последнее сообщение менеджера'}."]
+        others = [o for o in _live_orders(_chat_orders(persona_key, chat_id, session))
+                  if o.get("order_id") != session["order_id"]]
+        if others:
+            lines.append("Другие заказы клиента (о них — other_matter): " + "; ".join(
+                f"{(o.get('collected') or {}).get('work_type') or 'новый заказ'} — "
+                f"{_STATUS_HUMAN.get(o.get('status'), o.get('status'))}" for o in others) + ".")
+        return "\n".join(lines)
+
+    history = [_api_message(m) for m in trim_history(session["messages"])[:-1][-turn_loop.HISTORY:]]
+    bonus = load_pricing().get("referral_discount_flat", 1000)
+    out = await turn_loop.run(
+        chat=_loop_chat(meta, [_RATE_LIMIT_MAX_RETRIES]), execute=execute, facts=facts, status=lambda: session["status"],
+        history=history, client_text=user_text, detail_properties=_read_field_properties(),
+        known_amounts=lambda: {bonus}, price_and_parts=lambda: (0, set()), has_discount=lambda: False,
+        has_requisites=lambda text: _reply_has_requisites(text, persona_key),
+        guarantee_days=load_pricing().get("guarantee_days", 30))
+    handed = out.reply is None and not out.person
+    usage.record_event("agent_loop", meta, actions=out.actions, problems=out.problems, person=out.person[:200],
+                       handed_over=handed, saved=sorted(changed), snippet=user_text[:200])
+    logger.info("agent_loop persona=%s chat=%s stage=collecting saved=%s problems=%s person=%r handed_over=%s",
+                persona_key, chat_id, sorted(changed), out.problems, out.person[:200], handed)
+    if handed:
+        return False
+
+    greeting = "" if session.get("greeted") else f"Добрый день, меня зовут {persona_name}"
+    answer = _strip_order_labels(_humanize_iso_dates(out.reply or "")).strip().removesuffix(".")
+    question, name = next_question()
+    marks: dict = {}
+    person = out.person
+    if not person and name in collect.REQUIRED and not changed and not answer:
+        asked = collect.order_asked(collect.asked_counts(session["messages"]), session["order_id"])[name]
+        if asked >= collect.MAX_ASKS:
+            person = f"{FIELD_LABELS[name]}: спросили {asked} раза без ответа"
+    declined = technical() or bool(person and collect.pricing._is_technical(user_text, "")
+                                   and not collect._CONFLICT_RE.search(user_text))     # позвала человека, не записав тему
+    if declined:
+        person = ""
+        await asyncio.to_thread(_run_tool, "decline_order", {"reason": f"Техническая тема: {collected.get('topic') or user_text[:200]} "
+                                f"({collected.get('work_type') or 'вид работы не назван'})"}, *tool_args)
+        text = random.choice(_DECLINE_REPLY_VARIANTS)
+    elif not person and answer.endswith("?"):
+        text = answer       # модель уточняет сама — второй вопрос не дописываем
+    elif not person and question:
+        lead = greeting or (phrases.ack(len(session["messages"])) if changed and not answer else "")
+        tail = question if answer else _with_lead(lead, question, "." if greeting else "!")
+        text, greeting = (f"{_with_lead(greeting, answer)}\n\n{tail}" if answer else tail), ""
+        if name:
+            marks["asked"] = name
+    elif not person:
+        done = dict(await asyncio.to_thread(_price_by_code, *tool_args))
+        price, failed = done["calculate_price"], (done.get("save_order") or {"error": "не сохранён"}).get("error")
+        if price.get("price") is None or failed:
+            person = f"Данные собраны, а цену назвать нельзя: {price.get('manual_reason') or price.get('error') or failed}"
+        else:
+            percent = load_pricing().get("prepayment_percent", 50)
+            methods = collected.get("methodics")
+            text = phrases.quote(
+                collected.get("work_type"), session["price"], round(session["price"] * percent / 100), percent,
+                _assumed_pages(price), bool(methods) and not _PLAIN_NO_RE.match(str(methods)),
+                bonus if session.get("discount_type") == "referral_credit" else 0)
+            text = f"{answer}\n\n{text}" if answer else text
+    if person:
+        await asyncio.to_thread(_tool_escalate_to_admin, persona_name, chat_id, username, session,
+                                f"Сбор данных. {person}. Сообщение клиента: «{user_text[:1000]}»")
+        text, marks = random.choice(_ESCALATION_REPLY_VARIANTS), {}
+    _reset_nudges(persona_key, chat_id, session)
+    await _deliver(persona_key, event, session, user_msg, _with_lead(greeting, text), **marks)
+    return True
 
 
 async def _loop_turn(persona_key: str, persona_name: str, event, session: dict, user_msg: dict, user_text: str,
@@ -4386,7 +4554,7 @@ _AFTER_PAUSE_NOTE = (
 
 def answers_after_resume(persona_key: str, chat_id: int, session: dict) -> bool:
     """Ответит ли бот клиенту сам, если его просто включить (issues.md #89, #95). Это же обещает карточка админа."""
-    if (not _loop_enabled(chat_id) or session.get("status") not in turn_loop.ALLOWED
+    if (not _loop_enabled(chat_id) or session.get("status") not in turn_loop.QUOTE_STAGES + turn_loop.PAY_STAGES
             or session.get("price") is None or not session.get("saved")):
         return False
     return session["status"] in turn_loop.QUOTE_STAGES or _one_payment_waits(
@@ -4725,6 +4893,13 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
             logger.info("focus_by_reply persona=%s chat=%s order=%s", persona_key, chat_id, replied_order)
 
     turn_id = uuid.uuid4().hex[:8]  # склеивает вызовы одного хода в data/usage.jsonl
+
+    # Сбор данных — общий цикл (issues.md #96). Файлы, второй заказ в сборе, отмена — прежним путём.
+    if (_loop_enabled(chat_id) and _collect_loop_takes(session, user_text, attachment_paths,
+                                                       _chat_orders(persona_key, chat_id, session))
+            and not _held_unread_files(persona_key, chat_id, session, attachment_paths)):
+        if await _collect_loop_turn(persona_key, persona_name, event, session, user_msg, user_text, username, turn_id):
+            return
 
     # Цена названа — общий цикл (issues.md #87). Не его случай — ход идёт дальше прежним путём.
     if _loop_enabled(chat_id) and _loop_takes(session, user_text, attachment_paths,
