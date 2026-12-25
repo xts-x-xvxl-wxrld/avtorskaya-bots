@@ -1744,8 +1744,12 @@ def _paused_scope_note(session: dict) -> str:
     orders = db.list_chat_orders(session["persona"], session["chat_id"])
     if not agent._is_multi(orders):
         return ""
-    return (f"⚠️ У клиента {len(agent._live_orders(orders))} открытых заказа(ов) — пауза действует на весь "
-            "чат, бот молчит по всем ним. Ниже — заказ, о котором шла речь.\n\n")
+    live = agent._live_orders(orders)
+    done = sum(agent._on_guarantee(o) for o in live)     # сданные на гарантии — не «открытые» (issues.md #94)
+    counts = ([f"открытых заказов: {len(live) - done}"] if len(live) > done else []) + (
+        [f"сданных на гарантии: {done}"] if done else [])
+    return (f"⚠️ У клиента {', '.join(counts)} — пауза действует на весь чат, бот молчит по всем ним. "
+            "Ниже — заказ, о котором шла речь.\n\n")
 
 
 def _decision_body(session: dict, names: dict | None, full: bool) -> str:
@@ -2528,9 +2532,15 @@ def _client_label(session: dict) -> str:
 FULLY_PAID_STATUSES = ("awaiting_final_release", "completed", "revision_requested", "revision_in_progress")
 
 
+# До отметки предоплаты prepaid_amount — сколько попросили перевести, а не сколько заплатили (issues.md #94)
+NOTHING_PAID_STATUSES = ("collecting", "quoted", "discount_offered", "awaiting_prepayment")
+
+
 def _paid_amount(session: dict):
     """Сколько клиент (по его словам) уже заплатил. prepaid_amount — только предоплата:
     после доплаты (awaiting_final_release / completed) оплачена вся цена, а не она одна."""
+    if session.get("status") in NOTHING_PAID_STATUSES:
+        return None
     if session.get("status") in FULLY_PAID_STATUSES and session.get("price") is not None:
         return session["price"]
     return session.get("prepaid_amount")
@@ -2545,6 +2555,8 @@ def _money_line(session: dict) -> str | None:
         parts.append(f"{price} ₽")
     if paid is not None:
         parts.append(f"оплачено {paid} ₽")
+    elif session.get("status") == "awaiting_prepayment" and session.get("prepaid_amount"):
+        parts.append(f"ждём предоплату {session['prepaid_amount']} ₽")
     return "💰 " + " · ".join(parts)
 
 

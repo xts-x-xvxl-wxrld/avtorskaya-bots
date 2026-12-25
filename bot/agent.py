@@ -588,7 +588,7 @@ TOOLS = [
                 "не жди ничьего дополнительного подтверждения, работа продолжается сразу. Если "
                 "клиент прислал скриншот/чек вместе с этим сообщением — это уже сохранено, "
                 "ничего дополнительно делать не нужно. Если это была доплата за готовую "
-                "работу — файлы клиенту отправит отдельно система в течение нескольких минут; "
+                "работу — файлы уйдут клиенту отдельным сообщением в течение нескольких минут; "
                 "сама их не прикладывай и не называй клиенту точное время. Если инструмент "
                 "ответил, что оплата НЕ записана (скриншот не похож на перевод) — заказ не "
                 "продвинут: попроси у клиента нормальный чек, как сказано в ответе."
@@ -989,6 +989,28 @@ def _strip_tool_talk(text: str) -> str:
         if kept:
             out_lines.append(kept)
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out_lines)).strip()
+
+
+# «Система сразу пришлёт работу» выдаёт бота (issues.md #93): то же действие — от первого лица. «Избирательная система»
+# и «система антиплагиата» — предмет работы, их не трогаем.
+_SYSTEM_VERBS = {"пришлёт": "пришлю", "пришлет": "пришлю", "отправит": "отправлю", "вышлет": "вышлю",
+                 "передаст": "передам", "посчитает": "посчитаю", "рассчитает": "рассчитаю", "напомнит": "напомню",
+                 "отметит": "отмечу", "сообщит": "сообщу"}
+_SYSTEM_ACTS_RE = re.compile(
+    r"(?<!ая )\b(?:наша\s+)?система\s+(?P<how>(?:(?:сама|сразу|автоматически|отдельно|тут же|потом|затем)\s+)*)"
+    r"(?P<verb>" + "|".join(_SYSTEM_VERBS) + r")\b"
+    r"|\b(?P<verb2>" + "|".join(_SYSTEM_VERBS) + r")(?:\s+(?:сама|автоматически))?\s+(?:наша\s+)?система\b"
+    r"(?=[ \t]*(?:[.,!?;:…—–)]|\n|$))",
+    re.IGNORECASE,
+)
+
+
+def _hide_system(text: str) -> str:
+    def first_person(m: re.Match) -> str:
+        how = re.sub(r"\b(?:сама|автоматически)\s+", "", m["how"] or "", flags=re.IGNORECASE)
+        said = how + _SYSTEM_VERBS[(m["verb"] or m["verb2"]).lower()]
+        return said[0].upper() + said[1:] if m.group(0)[0].isupper() else said
+    return _SYSTEM_ACTS_RE.sub(first_person, text)
 
 
 def _humanize_iso_dates(text: str) -> str:
@@ -3619,7 +3641,7 @@ async def _write_reply(persona_key: str, persona_name: str, chat_id: int, sessio
     if message.tool_calls:
         logger.warning("write_reply persona=%s chat=%s — модель вызвала инструмент вместо ответа", persona_key, chat_id)
         return None
-    text = _strip_tool_talk(_strip_order_labels(message.content or "")).strip()
+    text = _hide_system(_strip_tool_talk(_strip_order_labels(message.content or ""))).strip()
     problem = _writer_problem(text)
     if problem:
         logger.warning("write_reply persona=%s chat=%s — ответ не отправлен (%s): %r",
@@ -3803,6 +3825,29 @@ _FILES_QUESTION_RE = re.compile(r"\bфайл|\bработ[ауы]\b|\bпришл
 _RECEIPT_WORD_RE = re.compile(r"\bчек\w*|\bскрин\w*|\bквитанци\w*", re.IGNORECASE)
 
 
+# «Доплатила, всё перевела» — заявлена вся сумма, а не её часть (issues.md #92)
+_PAID_IN_FULL_RE = re.compile(
+    r"\bдоплатил(?:а|и)?\b|\bвс[её]\s+(?:уже\s+)?(?:перев|оплат|заплат|отправ|внес|внёс)"
+    r"|\b(?:перев|оплат|заплат|отправ|внес|внёс)\w*\s+(?:уже\s+)?вс[её]\b|\bполностью\b|\bцеликом\b"
+    r"|\bвсю\s+(?:сумму|предоплату|доплату)\b|\bостаток\b|\bостальное\b|\bнедостающ",
+    re.IGNORECASE)
+_PAID_DOUBT_RE = re.compile(
+    r"\bне\b|\bно\b|\bчаст|\bполовин|\bтолько\b(?!\s+что)|\bпотом\b|\bпозже\b|\bзавтра\b|\bещ[её]\b|обещ|договар|скидк|дорог|\?",
+    re.IGNORECASE)
+_NUMBER_WORD_RE = re.compile(r"\d|\bтысяч|\bтыщ|\bтыс\b|сот\b|десят\b|\bсорок\b|\bсто\b|\bдвести\b|\bтриста\b|\bчетыреста\b|\bполтор",
+                             re.IGNORECASE)
+
+
+def _forget_old_amount(read: "reader.ReadResult", due: dict, user_text: str) -> None:
+    """Клиент сначала перевёл не столько, потом пишет «доплатила, всё перевела», а разбор берёт прежнюю сумму из
+    истории и снова видит спор (issues.md #92). Убираем её, только если в самом сообщении числа нет, а вся сумма
+    заявлена без оговорок: просто «я перевела» после части оплаты по-прежнему решает человек."""
+    if (read.paid_amount and read.paid_amount not in due.values() and not read.question
+            and not _NUMBER_WORD_RE.search(user_text) and _PAYMENT_SENT_RE.search(user_text)
+            and _PAID_IN_FULL_RE.search(user_text) and not _PAID_DOUBT_RE.search(user_text)):
+        read.paid_amount, read.payment_state = 0, reader.SENT
+
+
 def _plan_payment(read: "reader.ReadResult", orders: list[dict], user_text: str,
                   attachment_paths: list[str] | None) -> "collect.Plan | None":
     """План для сообщения об оплате (issues.md #86) или None — его ведёт прежний цикл."""
@@ -3811,6 +3856,8 @@ def _plan_payment(read: "reader.ReadResult", orders: list[dict], user_text: str,
     due = {o["order_id"]: _amount_due(o) for o in orders
            if o.get("order_id") and o.get("status") in _AWAITING_PAYMENT_STATUSES}
     has_image = any(Path(p).suffix.lower() in IMAGE_EXTS for p in attachment_paths or [])
+    if due and not attachment_paths:       # с чеком сумма может быть из него
+        _forget_old_amount(read, due, user_text)
     plan = collect.decide_payment(read, orders, due, _named_orders(user_text, _live_orders(orders)),
                                   has_image or bool(_PAYMENT_SENT_RE.search(user_text)), user_text)
     return None if plan.step == collect.HAND_OVER else plan
@@ -4347,6 +4394,7 @@ async def _deliver(persona_key: str, event, session: dict, user_msg: dict, text:
                    attachment_paths: list[str] | None = None, **marks) -> None:
     """Отправить ответ клиенту и закончить ход: история, привязка к заказу, сохранение."""
     chat_id = event.chat_id
+    text = _hide_system(text)     # issues.md #93
     mark_bot_send(persona_key, chat_id)
     sent = await event.respond(text)
     reply_msg = {"role": "assistant", "content": text, **marks}
@@ -5499,7 +5547,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         reply_text = _humanize_iso_dates(reply_text)     # «2026-12-12» → «12 декабря» (issues.md #35)
         reply_text = _strip_order_labels(reply_text)     # «[эссе] Принято» → «Принято» (issues.md #48)
         # «Вызываю подтверждение оплаты» клиенту не уходит (issues.md #49)
-        reply_text = _strip_tool_talk(reply_text) or "Секунду, уточню детали и вернусь с ответом."
+        reply_text = _hide_system(_strip_tool_talk(reply_text)) or "Секунду, уточню детали и вернусь с ответом."
         quote_sent = bool(quote_question) and not reply_text.startswith("Секунду")
         if quote_sent:
             reply_text = f"{reply_text}\n\n{quote_question}"

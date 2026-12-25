@@ -4454,7 +4454,7 @@ orders.
 of 2.
 
 
-## 92. «Доплатила» after a wrong amount is read as the old amount again — OPEN
+## 92. «Доплатила» after a wrong amount is read as the old amount again — FIXED 2026-12-25 (offline tests, not deployed)
 
 Live test 2026-12-25, server at 039ca7c, test chat. Due 2250 ₽. «За реферат перевела 2000» went to an admin (right). After
 «▶️ Включить бота» the client wrote «За реферат доплатила, всё перевела» and an admin was called again: «Клиент называет:
@@ -4464,18 +4464,30 @@ Live test 2026-12-25, server at 039ca7c, test chat. Due 2250 ₽. «За реф�
 (let the client write that they paid, without an amount) therefore does not always work. In a rehearsal with the same
 models a similar message did pass.
 
-**To decide.** Read `paid_amount` only from the current message; what the staff card should offer to settle a partial payment.
+**Fix.** `_forget_old_amount` (`bot/agent.py`): the old amount is dropped and the payment accepted only if the message itself
+has no number, says everything or the rest is paid, has no doubt or partial wording, no question and no attachment. «Я же
+перевела» after a partial payment still goes to an admin. The server log confirmed the read: `dispute`, 2000. The reader's
+prompt is unchanged.
 
-## 93. Irina mentions «система» to the client — OPEN
+**Still open.** The card has no button to settle a partial payment. Nothing here was run on real models yet.
+
+## 93. Irina mentions «система» to the client — FIXED 2026-12-25 (offline tests, not deployed)
 
 Same test. «Скиньте файл сейчас, а я завтра доплачу» got «…Как переведёте остаток — система сразу пришлёт работу». The refusal
 is right, the word gives the bot away. The old loop's prompt says «файлы клиенту отправит отдельно система», and no check
 stops the word there.
 
-## 94. The staff card shows a requested prepayment as paid, and counts finished orders as open — OPEN
+**Fix.** `_hide_system` turns «система (сразу) пришлёт» into «(сразу) пришлю» for the listed verbs in every reply of the
+persona; «избирательная система», «система антиплагиата» stay. The tool text no longer says «система». Other wordings with
+the word are not caught.
+
+## 94. The staff card shows a requested prepayment as paid, and counts finished orders as open — FIXED 2026-12-25 (offline tests, not deployed)
 
 Same test, `awaiting_prepayment`, nothing accepted: «4500 ₽ · оплачено 2250 ₽» (first seen in #84). The same card said «У клиента
 6 открытых заказа(ов)» and, below, «Открытых заказов у клиента: 2»: the pause note counts completed orders.
+
+**Fix.** Until the prepayment is accepted the cards show «ждём предоплату 2250 ₽» and no «оплачено»; the pause note says
+«открытых заказов: 2, сданных на гарантии: 4». Display only, no stored data changed.
 
 ---
 
@@ -4555,4 +4567,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #88 fixed 2026-12-24 (offline tests 864/864, not deployed): the code calculates and saves the price when the details are complete; the model only names it. Was #84 on `code-decides`.
 #89, #90 and #91 fixed 2026-12-25 (offline tests 970/970, not deployed), all found in the live test of #87: the client gets the promised answer after «▶️ Включить бота», the prepayment is named once, an order waiting for the prepayment can be cancelled.
 #87 live test 2026-12-25 (server at 039ca7c, one test chat): one order from the first message to `completed`, with a correction round, no errors in the log; all 5 turns after the price were answered by the new loop. Found #89-#94.
-#92, #93 and #94 open (found in the live test 2026-12-25).
+#92, #93 and #94 fixed 2026-12-25 (offline tests 983/983, not deployed), all found in the full live test.
