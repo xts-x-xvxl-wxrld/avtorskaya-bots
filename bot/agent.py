@@ -1756,7 +1756,7 @@ def _api_message(m: dict, labels: dict | None = None) -> dict:
     открытых заказов, с пометкой работы впереди («[курсовая] …», issues.md #36)."""
     out = {k: v for k, v in m.items()
            if k not in ("order", "tg_id", "asked", "files_read", "quote_asked", "cancel_confirm",
-                        "change_request")}
+                        "change_request", "did", "cancel_asked", "promised")}
     label = (labels or {}).get(m.get("order"))
     if label and m.get("role") in ("user", "assistant") and isinstance(out.get("content"), str):
         out["content"] = f"[{label}] {out['content']}"
@@ -4158,6 +4158,16 @@ def _loop_enabled(chat_id: int) -> bool:
     return AGENT_LOOP == "on" or (AGENT_LOOP == "test" and chat_id in AGENT_LOOP_CHATS)
 
 
+# Один путь для всех текстовых сообщений (issues.md #97, bot/one_loop.py): те же значения и тот же список чатов.
+# Где он включён, циклы стадий (AGENT_LOOP) и прежний код текст не ведут; файлы — пока прежним путём.
+ONE_LOOP = _loop_mode(os.environ.get("ONE_LOOP"))
+ONE_LOOP_REASONING = os.environ.get("ONE_LOOP_REASONING", "").strip() or "medium"
+
+
+def _one_loop_enabled(chat_id: int) -> bool:
+    return ONE_LOOP == "on" or (ONE_LOOP == "test" and chat_id in AGENT_LOOP_CHATS)
+
+
 _LOOP_CHANGE_FIELDS = ("topic", "deadline", "originality", "methodics", "wishes", "page_count", "slide_count")
 
 
@@ -4552,8 +4562,16 @@ _AFTER_PAUSE_NOTE = (
     "ни в условиях (возврат денег, оплата частями).")
 
 
+_ONE_LOOP_AFTER_PAUSE = (
+    "На это сообщение ты уже ответила, что разберёшься и вернёшься. Вопрос посмотрели: особых условий для клиента нет, "
+    "действуют обычные. Напиши ему обещанный ответ сейчас, словами. call_person — только если ответа нет ни в "
+    "заказах, ни в условиях.")
+
+
 def answers_after_resume(persona_key: str, chat_id: int, session: dict) -> bool:
     """Ответит ли бот клиенту сам, если его просто включить (issues.md #89, #95). Это же обещает карточка админа."""
+    if _one_loop_enabled(chat_id):
+        return True
     if (not _loop_enabled(chat_id) or session.get("status") not in turn_loop.QUOTE_STAGES + turn_loop.PAY_STAGES
             or session.get("price") is None or not session.get("saved")):
         return False
@@ -4576,7 +4594,8 @@ def _unanswered(messages: list[dict]) -> tuple[int, int, bool] | None:
     end = len(messages)
     new = end > 0 and messages[-1].get("role") == "user"
     if not new:
-        if not end or str(messages[-1].get("content")).strip() not in _ESCALATION_REPLY_VARIANTS:
+        if not end or not (messages[-1].get("promised")      # обещание своими словами (issues.md #97)
+                           or str(messages[-1].get("content")).strip() in _ESCALATION_REPLY_VARIANTS):
             return None
         end -= 1
     start = end
@@ -4614,6 +4633,31 @@ async def _payment_after_resume(client, persona_key: str, persona_name: str, cha
                    phrases.whole_amount_needed(due, session["status"] == "awaiting_final_payment"))
 
 
+async def _one_loop_after_resume(client, persona_key: str, persona_name: str, chat_id: int, username: str | None,
+                                 session: dict, messages: list[dict], start: int, end: int, text: str, new: bool) -> None:
+    """То же для одного пути (issues.md #97). Пришли ли деньги, видит только человек: о них бот сам говорит лишь
+    тогда, когда клиент перевёл часть, — что нужна вся сумма."""
+    due, reason = _amount_due(session), ""
+    event, turn_id = _ChatEvent(client, chat_id), uuid.uuid4().hex[:8]
+    note = _ONE_LOOP_AFTER_PAUSE
+    if "[Клиент " in text:
+        reason = "Клиент прислал не только текст"
+    elif due and not new:
+        meta = {"persona": persona_key, "chat_id": chat_id, "turn": turn_id, "status": session["status"]}
+        history = [_api_message(m) for m in messages[:start]]
+        paid = await turn_loop.read_paid(_loop_chat(meta, [_RATE_LIMIT_MAX_RETRIES]), history, text, due)
+        if paid in ("", "all", "dispute") or any(n >= due for n in turn_loop.client_amounts(text)):
+            reason = "Клиент пишет об оплате: пришли ли деньги, видите только Вы"
+        elif paid == "part":
+            note += f" Клиент перевёл не всю сумму: поблагодари и скажи, что нужна вся — {due} ₽."
+    if not reason and await one_loop.handle(
+            persona_key, persona_name, event, session, messages[end - 1], text, username, turn_id,
+            past=messages[:start], after_pause=not new, note="" if new else note):
+        return
+    await _still_needs_person(persona_key, persona_name, chat_id, username, session,
+                              reason or "Ответа нет в условиях и данных заказа", text)
+
+
 async def answer_after_resume(client, persona_key: str, persona_name: str, chat_id: int) -> None:
     """Одно сообщение клиенту, которому обещали ответ. Только стадии общего цикла и чаты, где он включён."""
     key = (persona_key, chat_id)
@@ -4632,6 +4676,10 @@ async def answer_after_resume(client, persona_key: str, persona_name: str, chat_
         start, end, new = waiting
         text = "\n".join(str(m.get("content") or "") for m in messages[start:end])
         username = session.get("client_username")
+        if _one_loop_enabled(chat_id):
+            await _one_loop_after_resume(client, persona_key, persona_name, chat_id, username, session,
+                                         messages, start, end, text, new)
+            return
         # Новое сообщение — обычный ход; обещанный ответ — только слова: действия на то сообщение уже были
         if session["status"] in turn_loop.PAY_STAGES and not new:
             await _payment_after_resume(client, persona_key, persona_name, chat_id, username, session, messages, start, end, text)
@@ -4893,6 +4941,12 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
             logger.info("focus_by_reply persona=%s chat=%s order=%s", persona_key, chat_id, replied_order)
 
     turn_id = uuid.uuid4().hex[:8]  # склеивает вызовы одного хода в data/usage.jsonl
+
+    # Один путь для текста (issues.md #97): дальше ход не идёт. Файлы ведёт прежний код.
+    if (_one_loop_enabled(chat_id) and user_text.strip() and not attachment_paths
+            and not _held_unread_files(persona_key, chat_id, session, attachment_paths)):
+        await one_loop.handle(persona_key, persona_name, event, session, user_msg, user_text, username, turn_id)
+        return
 
     # Сбор данных — общий цикл (issues.md #96). Файлы, второй заказ в сборе, отмена — прежним путём.
     if (_loop_enabled(chat_id) and _collect_loop_takes(session, user_text, attachment_paths,
@@ -5832,3 +5886,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     _finish_turn_attribution(persona_key, chat_id, session, user_msg, reply_msg)
     _persist(persona_key, chat_id, session)
     _tag_uploads(persona_key, chat_id, session.get("order_id"), attachment_paths, reply_text)
+
+
+# В конце файла: one_loop сам пользуется функциями этого модуля
+from . import one_loop  # noqa: E402

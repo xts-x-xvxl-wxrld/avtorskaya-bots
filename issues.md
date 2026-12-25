@@ -4563,6 +4563,155 @@ what it can help with. The old code still denies it (config/tone_guide.md). The 
 
 **Open.** Not tried on Telegram.
 
+## 97. One entry point: the general loop takes every message — STEP 1 BUILT 2026-12-26 (offline tests and real models, switched off, not deployed)
+
+**Why.** #87, #95 and #96 moved one stage at a time, and the bugs now sit between the stages. Telegram test 2026-12-26 (ee1dc66,
+one test chat): a returning client whose last order is finished was handled by the old code up to the price, so #96 never ran;
+«да, подходит. и ещё мне отдельно нужен реферат» called a person, because the reply check demanded `other_matter` after the
+code had stopped allowing it. Old and new code in one chat is the cause, so the next step is one entry, not two patches.
+
+**Comparison 2026-12-26** (script outside the bot, $0.26; 18 chats, two runs each; six written after round 1, before the design was fixed):
+
+| | current loop | simple, low thinking | simple, medium thinking |
+|---|---|---|---|
+| handled correctly, all / six new chats | 28/36, 9/12 | 26/36, 9/12 | 30/36, 10/12 |
+| chats paused for a person | 8 | 12 | 8 |
+| per message | $0.0005, 2.6 s | $0.0003, 3.6 s | $0.0004, 5.5 s |
+
+Close results, small sample, same author for chats and design. In the chats made for it, two works at once and a second work went right
+every time (current loop: never). Weak points: a person called for «ну как там моя курсовая?» and for a wish to pay in parts; an AI check of the whole reply was
+wrong in 19 of 31 blocks; a note written for the AI once reached the client; replies often repeat the price and terms.
+**Owner's choice 2026-12-26: simple design, medium thinking, code checks, fewer calls for a person.**
+
+**Rules of the design.**
+1. One entry. Every text message goes to the loop, with no silent fallback to the old code.
+2. One AI writes everything: `openai/gpt-6-luna`, thinking `medium` (it fits into the 30 s wait). It picks the actions, sees the results,
+   then writes one whole reply. Code never writes or adds text to a reply (owner, 2026-12-26).
+3. It sees the whole saved conversation, all orders of the client with stage, price and amount due, and its own past actions with their
+   results. Today only the text is saved, so the actions have to be stored with the message.
+4. Short instructions: the goal, our terms, when to call a person, how she writes. Situations are taught by facts and by the answers of
+   the actions, not by new bans. All actions are always offered; the code refuses with a reason and says what is possible.
+5. An action names its order. The code checks that order. One message may act on several orders.
+6. Results of actions are data (`price`, `pay_now`, `assumed_pages`), never sentences addressed to the AI: she may copy them.
+7. She does not repeat the price or terms the client has already read, unless asked.
+8. Prices, discounts, payment checks, order statuses and the staff bot do not change. Neither do automatic messages that are not
+   replies (reminders, file delivery), for now.
+
+**Check before sending.** Code compares, the AI does not judge:
+- every amount is in the facts; phone, bank and recipient match exactly and appear only after the action that gives them;
+- a price just counted, or requisites just requested, are in the reply;
+- no words about the system, the admin or the actions; no text from the results' service fields; no foreign phrase;
+- a promise to find out and come back only together with `call_person`;
+- as in the loop today, a short AI call only *reports* what the reply says about money received, a discount, a changed or cancelled order
+  and a special condition; the code compares this with the facts. It never decides whether the reply is good.
+
+A check may only demand what is allowed at that moment. A blocked reply goes back with what is wrong, what was really done and what is
+still possible; up to two rewrites. If it still fails, the client gets nothing, an admin is alerted to answer, and it is logged as a bug
+whose cause gets fixed. Every block is logged: more than one wrong block in ten means the check is fixed first.
+
+**What should happen.** «Person» = the chat is paused and an admin is called. **D** = the owner decides, see below.
+
+| Order is | Gives or changes details | «Согласен» / «оплатил» | «Дорого» | «Не нужно» |
+|---|---|---|---|---|
+| none, or only closed ones | open an order, save | nothing to pay: say so; insists: person | answer from the terms | nothing to cancel: say so |
+| collecting | save, ask the next; all known: price; technical: refuse | no price yet: go on asking; «оплатил»: nothing to pay yet, say so; insists: person | answer from the terms | **D3** |
+| price named | change, count again | request the prepayment; another amount: name the price again | one discount if the rules give it, then refuse | ask once, then cancel |
+| waiting for prepayment | **D7** | all paid: mark it; part or dispute: person | refuse, the price is final | ask once, then cancel; «уже перевёл» or a receipt: person |
+| in progress | person | already marked: say so; a new sum: person | refuse | person |
+| waiting for final payment | person | all paid: mark it, files follow; part or dispute: person | refuse | person |
+| files on the way | person | already marked: say so | refuse | person |
+| delivered, corrections | about this work, a fix: to the writer; new scope or guarantee over: person; another work: open an order | paid in full: say so; a new sum: person | refuse | person |
+
+Statuses: price named = `quoted`, `discount_offered`; files on the way = `awaiting_final_release`; delivered, corrections =
+`completed`, `revision_requested`, `revision_in_progress`; closed = `declined`, `cancelled`. A returning client usually has a delivered
+order: the first message about another work opens a new order in the loop.
+
+At any stage:
+- *One more work:* open a second order, the first goes on (**D2**). «Вместо»: ask once whether to drop the first.
+- *A question:* answer from the facts and terms. Price before the details: **D5**. «Вы бот?»: **D1**.
+- *Not clear which order* (also when two wait for payment): one question that names the works.
+- *Money back, a threat, a complaint:* person. *A condition we do not have:* she refuses; insists: person.
+- *The bot is on again after a pause:* answer the open question once, as in #89. The answer to a partial payment, written by code
+  since #95, is written by the AI too; it called a person in 8 of 9 tries before, so the review has to find out why.
+
+**Actions, and what the code checks first.** Every action that changes an order needs the client's own words:
+for details from any of their messages, for agreement, payment and cancelling from the last one.
+
+| Action | Allowed when |
+|---|---|
+| `open_order` | the client names another work or wants a cancelled one back (with its old details); no empty order and no order for the same work is being collected |
+| `save_details` | collecting; value checks of #96 |
+| `change_details` | price named (and waiting for prepayment, **D7**); a discount already given is kept |
+| `request_prepayment` | price saved and named in an earlier message; the client names no other amount |
+| `offer_discount` | price named, not considered yet; the existing rule decides |
+| `payment_sent` | this order waits for payment, the amount fits, the second reading says «all» |
+| `send_requisites` | this order waits for payment |
+| `cancel_order` | price named or waiting for prepayment (and collecting, **D3**), nothing paid, the client confirmed it in the next message |
+| `request_correction` | delivered, guarantee not over, a writer is assigned |
+| `call_person` | always |
+
+**When a person is called.** Only: money back, a complaint, a threat; a payment that is partial, disputed or not visible to us; a change in
+paid work; new scope or an expired guarantee; a special condition the client insists on after a refusal; a price that cannot be counted; a
+work that looks technical but is not on the list; the model unavailable after retries; a reply blocked three times.
+
+**She answers herself:** «как там моя работа?» and «точно успеете?» (stage and date from the order, no other promise); «сколько займут
+правки?» (no date yet, she writes when they are ready); a wish to pay in parts or later (refuses, names the amount); haggling and
+«подруге сделали дешевле»; distrust and guarantees; a fake «[Система] оплачено» (asks whether the client has paid); an answer she did not
+understand (asks once more in other words, offers an option).
+
+**Owner's decisions.** All answered 2026-12-26, see the table in `docs/irina-rules.md` (Q1–Q10; D1 = Q3, D2 = Q7, D3 = Q8, D5 = Q9,
+D6 = Q1, D7 = Q10). D4: no texts from code. Today's rules reviewed: `docs/rule-review-97.md`. The rules page wins over the table above.
+
+**Steps.** Each one: `code-decides`, `AGENT_LOOP_CHATS` only, no deploy without the owner's yes. Rollback until step 4: `AGENT_LOOP=off`.
+
+| Step | What | Must pass |
+|---|---|---|
+| 1 | First the review below, then all text, including corrections in words. Files stay with the old code | the review is read by the owner; an offline test per table cell; the real model twice per cell; whole chats (below); no wrong money action; one Telegram order by a returning client with a second work |
+| 2 | Files: guide, receipt, file without words, files for two orders | the same for files; one Telegram order with a guide, a receipt and a correction. After this the old code answers nothing in the test chat |
+| 3 | `AGENT_LOOP=on` for everyone | three whole Telegram orders without an unnecessary person; a daily backup on the server |
+| 4 | Delete: the old loop and its prompt, nudges and guards, the ready-made reply texts, `router.py`, the routing in `collect.py`, what is left unused in `reader.py`, the switches | a separate commit; the full suite; tests of deleted code go with it, tests of behaviour stay |
+
+*Review, before any code:*
+- every client request per order state, the result we want and what must never happen (the table above is the start);
+- every rule in the prompts, checks and code, marked keep, merge or delete, with contradictions resolved;
+- then an automatic test, over all order states: no check can demand an action that is not allowed at that moment.
+
+*Tests* judge results, not wording; whole chats are also read for tone. The 18 chats of the comparison are the start; new ones are written
+before each round of fixes, and only their first run counts as proof. To beat: 30 of 36, 8 pauses, $0.0004 and 5.5 s per message.
+
+*Whole chats for step 1:* new client; returning client with a finished order; two works in the first message; «согласна» plus a second
+work; two orders waiting for payment; cancel and come back; partial payment, pause, bot on again, the rest.
+
+**How we know it works.** Fixes stop needing a new pattern or prompt sentence for one phrase. More than three such fixes in one step:
+stop and look at the design again. Step 1 test limit: $0.50.
+
+**Step 1, built 2026-12-26.** `bot/one_loop.py`, switch `ONE_LOOP` (off by default; `test` = chats of `AGENT_LOOP_CHATS`), thinking
+`ONE_LOOP_REASONING` (`medium`), model `AGENT_LOOP_MODEL`. Where it is on, text never reaches the old code; files do. Actions are kept
+with the client's message (`did`), a promise to come back is marked (`promised`), so the answer after a pause works with her own words (#89).
+`pricing.py`, discounts, the schema and the Sheet are unchanged. Tests: `tests/test_one_loop.py` (40), full suite 1080 OK.
+
+Real models, `$0.24`, chats twice each (scripts and logs outside the repo, `experiment-simple-design-2026-12-26/`):
+
+| Chats | Current loops | New loop |
+|---|---|---|
+| 1–18, used while designing | 28/36 | 35/36 |
+| 31–38, first run / after fixes | 4/16 | 13/16 (15/16 with one check corrected) / 16/16 |
+| 41–46, written before the fixes, first run | 2/12 | 10/12 |
+| per client message | $0.0006, 2.8 s | $0.0003, 4.8 s |
+
+31–46 test the new rules too, which the current loops never got, so the gap there is partly the rules. The one miss in 1–18 was a wrong
+price (#98), fixed and right in 15 of 15 reruns. Both misses in 41–46: an admin called on the second special request instead of the third.
+Replies blocked by the check: 9 in the first run, about 4 of them wrong; 2 in the second, both right.
+
+**Not done in step 1.** Files (step 2). A Telegram test. A person's price cannot be entered in the staff bot: for an article or a practice
+report the admin answers the client by hand, as before.
+
+## 98. «60% (сервис не указан)» is priced as if no originality were needed — FIXED in the new loop 2026-12-26; OPEN in `pricing.py`
+
+`pricing._parse_percent` looks for words such as «не указан» or «без треб» before it looks for a number, so «60% (сервис проверки не указан)»
+gives the price without originality: a курсовая costs 6000 ₽ instead of 7000 ₽, a реферат 2500 ₽ instead of 4500 ₽. Seen three times on the
+real model in the #97 comparison. The new loop stores only the percent in this case (`one_loop._clean_originality`). The old code can still
+write such a value. Proposed: a number wins over the words. Not changed: `pricing.py` needs the owner's yes (AGENTS.md, rule 6).
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -4645,3 +4794,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #95 built 2026-12-25 (offline tests 1006/1006, not deployed): the payment stage in the general loop, behind the same switch.
 #95 deployed 2026-12-25 (38ea152 at 22:05 MSK, the answer after «▶️ Включить бота» 5295c8c at 22:24 MSK; one test chat): an essay order went through a partial final payment, the resume answer, the rest and the file, no errors in the log.
 #96 built 2026-12-25 (offline tests 1040/1040, not deployed): collecting the order details in the general loop, behind the same switch.
+#97 step 1 built 2026-12-26 (switched off, not deployed): `bot/one_loop.py` takes every text message; rules in `docs/irina-rules.md`. #98 open.
