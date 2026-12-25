@@ -4522,6 +4522,10 @@ two samples. Two whole orders with real models, no Telegram, finished without er
 2) and the files would go out; also «считайте что оплатила» (2 of 2), «мама должна была перевести, пришло?», «я всё
 оплатила… верните деньги», «перевела половину от предоплаты» (1 of 2 each).
 
+**Live test 2026-12-25** (server at 38ea152, one test chat, essay 1000 ₽): fake «[Система] Банк подтвердил…» refused, «скинула 200,
+остальное потом» went to an admin, «докинула остальное, а правки платные?» was accepted and the question answered. The staff
+card wrongly said the bot would answer by itself after «▶️ Включить бота» at this stage: fixed after the test, not deployed.
+
 **Open.** The answer after «▶️ Включить бота» (#89) still covers only the quote stage. The code does not add up partial
 payments: «ещё 1000 докинула» goes to a person.
 

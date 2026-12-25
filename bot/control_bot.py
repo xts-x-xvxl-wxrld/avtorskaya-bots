@@ -1802,7 +1802,7 @@ def _escalation_card(session: dict, names: dict | None = None, full: bool = Fals
         "«▶️ Включить бота». «🔕» оставляют чат на паузе и только выключают повторные "
         "напоминания — себе или всем админам."
     )
-    if agent._loop_enabled(session["chat_id"]) and session.get("status") in agent.turn_loop.ALLOWED:
+    if agent._loop_enabled(session["chat_id"]) and session.get("status") in agent.turn_loop.QUOTE_STAGES:
         text += ("\n\nЕсли просто включить бота, он сам ответит клиенту по обычным условиям: цена прежняя, скидки больше "
                  "нет. Решили иначе — сначала напишите клиенту.")
     # «…всем админам» — тот же keep_off_esc, что и «Оставить выключенным» у ручного

@@ -10,7 +10,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from bot import agent, phrases, reader, turn_loop  # noqa: E402
+from bot import agent, control_bot, phrases, reader, turn_loop  # noqa: E402
 from test_multi_order_agent import CHAT, COURSE, ESSAY, REQUISITES  # noqa: E402
 from test_tool_skip_guards import text_resp, tool_resp  # noqa: E402
 from test_turn_loop import LoopHarness, act, claims, person  # noqa: E402
@@ -154,6 +154,16 @@ class NotPaid(PayHarness):
                                              sent("беру"), text_resp("План согласуете с руководителем"), claims())
         self.assertNotPaid(session)
         self.assertIn(REQUISITES["phone"], event.sent[0])
+
+
+class StaffCard(PayHarness):
+    async def test_does_not_promise_an_answer_the_bot_will_not_give(self):
+        """После «▶️ Включить бота» на стадии оплаты бот сам не пишет (#89 — только стадия цены)."""
+        self.course()
+        _, session = await self.run_turn("скинула 200, остальное потом", person("часть предоплаты"))
+        card = control_bot._escalation_card(session | {"persona": "irina", "chat_id": CHAT})[0]
+        self.assertIn("Ответьте клиенту сами", card)
+        self.assertNotIn("сам ответит клиенту", card)
 
 
 class Requisites(PayHarness):
