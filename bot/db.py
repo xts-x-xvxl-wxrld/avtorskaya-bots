@@ -1401,6 +1401,11 @@ def list_pending_payment_resume_notices(persona: str) -> list[dict]:
     return _orders_where("persona=? AND payment_resume_client_pending=1", (persona,))
 
 
+def list_resumed_chats(persona: str) -> list[int]:
+    """Чаты, где админ включил бота, а клиент ещё ждёт обещанного ответа (agent.RESUMED, issues.md #89)."""
+    return [s["chat_id"] for s in _chats_where("persona=? AND paused=0 AND escalation_source='resumed'", (persona,))]
+
+
 def list_pending_manual_nudges(persona: str) -> list[dict]:
     """Админ нажал «📨 Напомнить клиенту» — этот персональный аккаунт ещё не отправил
     напоминание (issues.md #40, шаг 6)."""

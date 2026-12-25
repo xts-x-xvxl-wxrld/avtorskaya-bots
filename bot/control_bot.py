@@ -746,11 +746,13 @@ async def _apply_resume_generic(client: TelegramClient, persona: str, chat_id: i
     session = db.get_session(persona, chat_id) | {"persona": persona, "chat_id": chat_id}
     if not session["paused"]:
         return False
+    # Бот сам позвал человека (не ручной перехват и не «⏸ Пауза») — клиент ждёт обещанного ответа (issues.md #89)
+    promised = session.get("escalation_source") is None and session.get("escalation_reason") != MANUAL_PAUSE_REASON
     session["paused"] = False
     session["escalation_reason"] = None
     session["escalated_at"] = None
     session["escalation_notified"] = False
-    session["escalation_source"] = None
+    session["escalation_source"] = agent.RESUMED if promised else None
     session["escalation_notify_count"] = 0
     session["escalation_last_notified_at"] = None
     _save(session)
@@ -1796,6 +1798,9 @@ def _escalation_card(session: dict, names: dict | None = None, full: bool = Fals
         "«▶️ Включить бота». «🔕» оставляют чат на паузе и только выключают повторные "
         "напоминания — себе или всем админам."
     )
+    if agent._loop_enabled(session["chat_id"]) and session.get("status") in agent.turn_loop.ALLOWED:
+        text += ("\n\nЕсли просто включить бота, он сам ответит клиенту по обычным условиям: цена прежняя, скидки больше "
+                 "нет. Решили иначе — сначала напишите клиенту.")
     # «…всем админам» — тот же keep_off_esc, что и «Оставить выключенным» у ручного
     # перехвата: без этих кнопок единственный способ остановить напоминания раз в 30 минут —
     # снять паузу, даже если админ ещё не решил, что ответить клиенту.

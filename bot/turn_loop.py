@@ -46,7 +46,7 @@ SYSTEM = """Ты — менеджер сервиса помощи со студ�
 - Не уверена, чего хочет клиент, — задай один короткий вопрос.
 - Ответа нет ни в фактах, ни в условиях ниже, или решать не тебе — вызови call_person. Но не зови человека, если можешь ответить сама.
 
-Когда решать не тебе: спор, угроза, жалоба, требование вернуть деньги; просьба об условиях, которых здесь нет (оплата частями иначе, работа без предоплаты, бесплатные дополнения); клиент недоволен ценой и после ответа про скидку; хочет общаться с исполнителем напрямую или увидеть часть работы до доплаты.
+Когда решать не тебе: спор, угроза, жалоба, требование вернуть деньги; просьба об условиях, которых здесь нет (оплата частями иначе, работа без предоплаты, бесплатные дополнения); клиент хочет общаться с исполнителем напрямую или увидеть часть работы до доплаты.
 
 Условия:
 - Оплата переводом: 50% предоплата, остаток — когда работа готова. Готовые файлы — после доплаты остатка.
@@ -60,6 +60,7 @@ SYSTEM = """Ты — менеджер сервиса помощи со студ�
 Как писать:
 - Коротко: одно-два предложения, без канцелярита, без точки в конце сообщения. «Вы», «Вам» — с большой буквы. Эмодзи не нужны.
 - Цену называй спокойно и утвердительно, не спрашивай, подходит ли она, и не извиняйся за неё.
+- Клиент торгуется, а скидки нет или больше не будет, — откажи сама: прямо, вежливо и с ценой из фактов, сколько бы раз он ни просил. Человек для этого не нужен.
 - О скидке не заговаривай сама: только если её дал инструмент. Сумму, которую предлагает клиент, не повторяй.
 - Не обещай того, что от нас не зависит: проверку на антиплагиат, оценку, допуск, решение руководителя.
 - Работу пишет исполнитель, ты её передаёшь. Не рассказывай о внутренних шагах, системе, администраторе."""
@@ -99,15 +100,15 @@ def _tool(name: str, description: str, properties: dict | None = None, required:
         "type": "object", "properties": properties or {}, "required": required or []}}}
 
 
-def tools(status: str, detail_properties: dict) -> list[dict]:
-    """Только разрешённые на этой стадии действия."""
+def tools(status: str, detail_properties: dict, allowed: tuple | None = None) -> list[dict]:
+    """Только разрешённые на этой стадии действия; allowed — свой список вместо него."""
     every = {
         REQUEST_PREPAYMENT: _tool(REQUEST_PREPAYMENT, (
             "Клиент согласен или спрашивает, как и куда платить. Заказ начинает ждать предоплату, а сумму и "
             "реквизиты система сама отправит клиенту. Не вызывай, если клиент ещё думает."),
             {**_CLIENT_WORDS, "also_asked": {"type": "string", "description": (
-                "что ещё клиент спросил в этом сообщении, кроме оплаты, — на это ты ответишь следом; "
-                "пусто, если больше ничего")}}, ["client_words", "also_asked"]),
+                "что ещё клиент спросил в этом сообщении, кроме оплаты, — на это ты ответишь следом. «Куда переводить», "
+                "«сколько», «скиньте реквизиты» — это про оплату. Пусто, если больше ничего")}}, ["client_words", "also_asked"]),
         OFFER_DISCOUNT: _tool(OFFER_DISCOUNT, (
             "Клиенту дорого: прямо говорит об этом, просит скидку, торгуется, сравнивает с более дешёвым "
             "предложением или отказывается из-за цены. Положена ли скидка, решит система и вернёт цену. "
@@ -124,7 +125,7 @@ def tools(status: str, detail_properties: dict) -> list[dict]:
             "работу (в том числе связанную с этой), пишет о другом своём заказе, прямо отменяет этот, сообщает, что "
             "уже перевёл деньги. Вызови сразу, сама о новой работе не расспрашивай.")),
     }
-    return [every[name] for name in ALLOWED[status]]
+    return [every[name] for name in (ALLOWED.get(status, ()) if allowed is None else allowed)]
 
 
 CHECK_TOOL = _tool("read_reply", "Записать, что утверждается в ответе менеджера.", {
@@ -206,6 +207,20 @@ def other_amounts(text: str, price: int, parts: set[int], haggled: bool) -> list
                   if n != price and (n not in parts or for_work or haggled))
 
 
+def without_prepayment(text: str, amount: int) -> str:
+    """Ответ без слов «предоплата — 2250 ₽»: их следом пишет код, клиент читал сумму дважды (issues.md #90).
+    Остальное («остаток — когда работа готова») остаётся."""
+    lines = []
+    for line in text.split("\n"):
+        parts = re.split(r"(?<=[,;.!?])\s+", line)
+        kept = [p for p in parts if not (re.search("предоплат", p, re.IGNORECASE) and amount in client_amounts(p))]
+        if len(kept) < len(parts):
+            line = re.sub(r"^(?:а|и)\s+", "", " ".join(kept)).strip(" ,;")
+            line = line[:1].upper() + line[1:]
+        lines.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
 _FOREIGN_RE = re.compile(r"[A-Za-z][A-Za-z'’-]*(?:[ ,:;-]+[A-Za-z][A-Za-z'’-]*){3,}")
 _INVISIBLE_RE = re.compile("[\u200b-\u200f\u2060\ufeff]")
 
@@ -270,24 +285,32 @@ async def _check(chat, client_text: str, reply: str, actions: list[str], has_dis
 
 
 async def run(*, chat, execute, facts, status, history: list[dict], client_text: str, detail_properties: dict,
-              known_amounts, price_and_parts, has_discount, has_requisites, guarantee_days: int) -> Outcome:
+              known_amounts, price_and_parts, has_discount, has_requisites, guarantee_days: int,
+              allowed: tuple | None = None) -> Outcome:
     """Один ход.
       chat(messages, tools, tool_choice, purpose) -> message;
       execute(name, args) -> dict — выполняет разрешённое действие, {"error": ...} — не вышло;
       facts() -> str, status() -> str, known_amounts() -> set — текущее состояние: действия меняют его по ходу;
+      allowed — только эти действия вместо разрешённых стадией (ответ после паузы, issues.md #89);
       price_and_parts() -> (цена, {предоплата, остаток}) — с ними сверяются суммы, которые назвал клиент.
     Человека по call_person зовёт вызывающий: здесь только причина."""
     out = Outcome()
     known = known_amounts()     # и прежняя цена тоже: «было 7000, стало 6300» — правда
     system = SYSTEM.replace("{guarantee_days}", str(guarantee_days))
-    allowed_now = ", ".join(ALLOWED[status()])
+
+    def can() -> tuple:
+        return ALLOWED.get(status(), ()) if allowed is None else allowed
+
+    allowed_now = ", ".join(can()) if allowed is None else (
+        f"ответить клиенту словами — обычно нужно именно это; {', '.join(allowed)} — только если ответа нет в фактах и условиях")
     messages = [{"role": "system", "content": system}, *history, {"role": "user", "content": (
         f"[Факты]\n{facts()}\nРазрешённые действия: {allowed_now}\n\n[Сообщение клиента]\n{client_text}")}]
     corrected = False
+    prepayment = 0          # сумма, которую код допишет под ответом
 
     for _ in range(MAX_CALLS):
         # Действие могло перевести заказ дальше (предоплата запрошена) — тогда остаётся только ответить.
-        offered = tools(status(), detail_properties) if status() in ALLOWED else []
+        offered = tools(status(), detail_properties, allowed)
         try:
             message = await chat(messages, offered, None, "loop")
         except Exception:   # noqa: BLE001
@@ -300,7 +323,7 @@ async def run(*, chat, execute, facts, status, history: list[dict], client_text:
                              "tool_calls": [c.model_dump() for c in message.tool_calls]})
             for call in message.tool_calls:
                 name, args = call.function.name, _args(call)
-                if name not in ALLOWED.get(status(), ()):
+                if name not in can():
                     result = {"error": "сейчас это действие недоступно. Ответь клиенту по фактам или выбери другое"}
                 elif name == CALL_PERSON:
                     out.person = str(args.get("reason") or "модель не уверена, что ответить")
@@ -325,6 +348,8 @@ async def run(*, chat, execute, facts, status, history: list[dict], client_text:
                     if not result.get("error"):
                         out.actions.append(name)
                         known |= numbers_in(result)
+                if name == REQUEST_PREPAYMENT and name in out.actions:
+                    prepayment = result.get("prepayment") or prepayment
                 if (name == REQUEST_PREPAYMENT and out.actions == [REQUEST_PREPAYMENT] and "?" not in client_text
                         and not str(args.get("also_asked") or "").strip()):
                     out.reply = "Отлично"     # отвечать больше не на что: сумму и реквизиты допишет код
@@ -337,7 +362,7 @@ async def run(*, chat, execute, facts, status, history: list[dict], client_text:
         problem = facts_problem(reply, known | known_amounts(), has_requisites, f"{facts()}\n{client_text}") or await _check(
             chat, client_text, reply, out.actions, has_discount())
         if not problem:
-            out.reply = reply
+            out.reply = (without_prepayment(reply, prepayment) or "Отлично") if prepayment else reply
             return out
         out.problems.append(problem)
         if corrected:

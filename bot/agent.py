@@ -2559,6 +2559,17 @@ def _tool_decline_order(persona_name: str, chat_id: int, username: str | None,
     return {"ok": True, "next_step": _decline_reply_hint()}
 
 
+def _manual_message(event, session: dict) -> dict:
+    """Слова админа из аккаунта персоны — в переписку: после паузы бот видит, что клиенту уже ответили (issues.md #89)."""
+    text = getattr(event, "raw_text", None)
+    message = {"role": "assistant", "content": text.strip() if isinstance(text, str) and text.strip() else "[отправлен файл]"}
+    if isinstance(getattr(event, "id", None), int):
+        message["tg_id"] = event.id
+    if session.get("order_id"):
+        message["order"] = session["order_id"]
+    return message
+
+
 async def handle_manual_admin_message(persona_key: str, persona_name: str, event: NewMessage.Event) -> None:
     """Админ написал клиенту напрямую из аккаунта персоны (в самом Telegram, не
     через control-бота) — событие ловит исходящий обработчик в userbot.py, отсеяв
@@ -2572,6 +2583,10 @@ async def handle_manual_admin_message(persona_key: str, persona_name: str, event
     if session["paused"]:
         # Уже на паузе (эскалация ИИ, /pause или предыдущее ручное сообщение) —
         # админ просто продолжает переписку, повторно уведомлять не нужно.
+        async with _chat_locks[(persona_key, chat_id)]:
+            session = db.get_session(persona_key, chat_id)
+            session["messages"].append(_manual_message(event, session))
+            _persist(persona_key, chat_id, session)
         return
 
     client_name = session.get("client_username")
@@ -2592,6 +2607,7 @@ async def handle_manual_admin_message(persona_key: str, persona_name: str, event
     session["escalated_at"] = _now()
     session["escalation_notified"] = False
     session["escalation_source"] = "manual"
+    session["messages"].append(_manual_message(event, session))
     if client_name:
         session["client_username"] = client_name
 
@@ -3425,6 +3441,13 @@ def _pending_cancel_confirm(messages: list[dict]) -> list[str]:
     return []
 
 
+def _client_can_cancel(order: dict) -> bool:
+    """Отмена по слову клиента: цена названа или ждём предоплату, а денег ещё не было (issues.md #91). Есть
+    скриншот перевода — решает человек."""
+    status = order.get("status")
+    return status in _QUOTE_STATUSES or (status == "awaiting_prepayment" and not order.get("payment_proof_paths"))
+
+
 def _cancel_quotes(persona_key: str, persona_name: str, chat_id: int, username: str | None,
                    session: dict, order_ids: list[str], turn_id: str | None = None,
                    by: str = "client", actor_id: int | None = None) -> list[str]:
@@ -3435,10 +3458,12 @@ def _cancel_quotes(persona_key: str, persona_name: str, chat_id: int, username: 
     done = []
     for oid in order_ids:
         order = session if oid == session.get("order_id") else db.get_order(oid)
-        if order is None or order.get("status") not in _QUOTE_STATUSES:
+        if order is None or not (_client_can_cancel(order) if by == "client" else order.get("status") in _QUOTE_STATUSES):
             continue
-        order["status"] = "cancelled"
         changes = {"status": "cancelled"}
+        if order["status"] == "awaiting_prepayment":
+            changes["prepaid_amount"] = None    # сумму только запросили, её не платили
+        order.update(changes)
         if db.release_referral_credit(oid) and order.get("discount_type") == "referral_credit":
             order["discount_type"] = changes["discount_type"] = "none"
         if order is not session:
@@ -3881,13 +3906,22 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
     # Отмена расчёта (#75): впервые — переспрашиваем; ответ на наш вопрос или повтор уже спрошенной
     # отмены со словами «отмен… / не нужен» — закрываем.
     labels_before = _order_labels(orders)
-    quote_now = {o["order_id"] for o in orders if o.get("status") in _QUOTE_STATUSES and o.get("order_id")}
+    quote_now = {o["order_id"] for o in orders if o.get("order_id") and _client_can_cancel(o)}
     asked_cancel = {i for m in messages for i in m.get("cancel_confirm") or []}
     pending = [i for i in _pending_cancel_confirm(messages) if i in quote_now]
     confirmed = list(pending) if pending and _confirms_cancel(user_text) else []
     if _CANCEL_WORDS_RE.search(user_text) and _confirms_cancel(user_text):
         confirmed += [i for i in plan.cancel_ids if i in asked_cancel and i in quote_now and i not in confirmed]
     cancel_ask = [i for i in plan.cancel_ids if i in quote_now and i not in asked_cancel and i not in confirmed]
+    unpaid = {o["order_id"]: o for o in orders if o.get("order_id") and o.get("status") == "awaiting_prepayment"}
+    leaving = [unpaid[i] for i in {*_pending_cancel_confirm(messages), *plan.cancel_ids} if i in unpaid]
+    if any(o.get("payment_proof_paths") for o in leaving) or (leaving and _PAYMENT_SENT_RE.search(user_text)):
+        # «Да, отменяйте, но я уже перевела» — деньги могли уйти: решает человек, заказ не закрываем (#91)
+        await asyncio.to_thread(_tool_escalate_to_admin, persona_name, chat_id, username, session,
+                                f"Клиент отменяет заказ, но предоплату, возможно, уже перевёл: «{user_text[:1000]}»")
+        await _deliver(persona_key, event, session, user_msg, random.choice(_ESCALATION_REPLY_VARIANTS),
+                       attachment_paths)
+        return CollectOutcome(done=True, read_ok=True)
     cancel_lead = ""
     if confirmed:
         confirmed = await asyncio.to_thread(_cancel_quotes, persona_key, persona_name, chat_id, username,
@@ -3901,6 +3935,8 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
             cancel_lead = f"Хорошо, расчёт по {_quoted_names(confirmed, labels_before)} отменила"
             user_msg.setdefault("quote_asked", []).extend(i for i in confirmed if i not in user_msg["quote_asked"])
     cancel_question = f"Отменяем расчёт по {_quoted_names(cancel_ask, labels_before)}?" if cancel_ask else ""
+    if any(o.get("order_id") in cancel_ask and o.get("status") == "awaiting_prepayment" for o in orders):
+        cancel_question += " Если уже перевели предоплату, напишите мне, пожалуйста"
     cancel_kw = {"lead": cancel_lead, "cancel_question": cancel_question, "cancel_ids": cancel_ask}
 
     async def code_reply(text: str, **marks) -> CollectOutcome:
@@ -4144,8 +4180,11 @@ def _loop_change_details(persona_name: str, persona_key: str, chat_id: int, user
 
 
 async def _loop_turn(persona_key: str, persona_name: str, event, session: dict, user_msg: dict, user_text: str,
-                     username: str | None, turn_id: str) -> bool:
-    """Ход общего цикла. False — не наш случай: ход идёт прежним путём."""
+                     username: str | None, turn_id: str, past: list[dict] | None = None, note: str = "",
+                     allowed: tuple | None = None) -> bool:
+    """Ход общего цикла. False — не наш случай: ход идёт прежним путём. past — ответ после паузы (issues.md #89):
+    переписка до сообщения, на которое отвечаем; о том, что нужен человек, клиенту второй раз не пишем."""
+    after_pause = past is not None
     chat_id = event.chat_id
     meta = {"persona": persona_key, "chat_id": chat_id, "turn": turn_id, "status": session["status"]}
     retries = [_RATE_LIMIT_MAX_RETRIES]
@@ -4168,13 +4207,20 @@ async def _loop_turn(persona_key: str, persona_name: str, event, session: dict, 
         if name == turn_loop.REQUEST_PREPAYMENT and not result.get("error"):
             prepayment.update(result)
             return {"ok": True, "prepayment": result["amount"],
-                    "note": "сумму и реквизиты система допишет под твоим ответом, сама их не пиши. Ответь только на "
-                            "остальное, что спросил клиент"}
-        if result.get("note"):
-            result = {**result, "note": result["note"].replace("escalate_to_admin", turn_loop.CALL_PERSON)}
+                    "note": "сумму и реквизиты система допишет под твоим ответом. Не пиши о них ничего, даже что они "
+                            "«ниже» или что ты их отправишь. Ответь на остальное, что спросил клиент; если больше "
+                            "ничего — напиши только «Отлично»"}
+        if name == turn_loop.OFFER_DISCOUNT and not result.get("error"):
+            # Примечание инструмента написано для прежнего цикла: «всё равно недоволен — зови админа». Здесь отказ в
+            # скидке говорит сама Ирина (решение владельца, issues.md #89)
+            given = session.get("discount_type") not in (None, "", "none")
+            result = {k: v for k, v in result.items() if k != "note"} | {"note": (
+                "скидка сделана, назови новую цену; другой не будет" if given else
+                "скидки на этот заказ нет: скажи об этом сама и назови цену, человека не зови")}
         return result
 
-    history = [_api_message(m) for m in trim_history(session["messages"])[:-1][-turn_loop.HISTORY:]]
+    before = trim_history(past) if after_pause else trim_history(session["messages"])[:-1]
+    history = [_api_message(m) for m in before[-turn_loop.HISTORY:]]
     props = {k: v for k, v in _read_field_properties().items() if k in _LOOP_CHANGE_FIELDS}
 
     def price_and_parts() -> tuple[int, set[int]]:
@@ -4187,20 +4233,23 @@ async def _loop_turn(persona_key: str, persona_name: str, event, session: dict, 
         return {price, *parts, load_pricing().get("referral_discount_flat", 1000)}
 
     out = await turn_loop.run(
-        chat=chat, execute=execute, facts=lambda: _loop_facts(persona_name, persona_key, chat_id, session),
+        chat=chat, execute=execute, facts=lambda: _loop_facts(persona_name, persona_key, chat_id, session) + note,
         status=lambda: session["status"], history=history, client_text=user_text, detail_properties=props,
         known_amounts=amounts, price_and_parts=price_and_parts,
         has_discount=lambda: session.get("discount_type") not in (None, "", "none"),
         has_requisites=lambda text: _reply_has_requisites(text, persona_key),
-        guarantee_days=load_pricing().get("guarantee_days", 30))
+        guarantee_days=load_pricing().get("guarantee_days", 30), allowed=allowed)
     handed = out.reply is None and not out.person
     usage.record_event("agent_loop", meta, actions=out.actions, problems=out.problems, person=out.person[:200],
-                       handed_over=handed, snippet=user_text[:200])
+                       handed_over=handed, after_pause=after_pause, snippet=user_text[:200])
     logger.info("agent_loop persona=%s chat=%s actions=%s problems=%s person=%r handed_over=%s",
                 persona_key, chat_id, out.actions, out.problems, out.person[:200], handed)
     if handed:
         return False
 
+    if out.person and after_pause and not prepayment:
+        await _still_needs_person(persona_key, persona_name, chat_id, username, session, out.person, user_text)
+        return True
     if out.person:
         await asyncio.to_thread(
             _tool_escalate_to_admin, persona_name, chat_id, username, session,
@@ -4218,6 +4267,80 @@ async def _loop_turn(persona_key: str, persona_name: str, event, session: dict, 
     _reset_nudges(persona_key, chat_id, session)
     await _deliver(persona_key, event, session, user_msg, text)
     return True
+
+
+# ---- Обещанный ответ после «▶️ Включить бота» (issues.md #89) --------------------------------------------
+# Бот позвал человека и написал клиенту «разберусь и вернусь к Вам». Админ включил бота — раньше на этом всё
+# заканчивалось. Теперь бот команды оставляет в чате метку RESUMED, а планировщик персоны отвечает клиенту.
+RESUMED = "resumed"     # sessions.escalation_source у чата, который уже не на паузе
+
+_AFTER_PAUSE_NOTE = (
+    "\nНа это сообщение ты уже ответила «разберусь и вернусь к Вам с ответом». Вопрос посмотрели: особых условий для "
+    "клиента нет, действуют цена и условия выше. Напиши клиенту обещанный ответ сейчас, словами, без инструментов. Торгуется — "
+    "скажи, что дешевле сделать не можем, и назови цену. Инструмент call_person — только если ответа нет ни в фактах, "
+    "ни в условиях (возврат денег, оплата частями).")
+
+
+class _ChatEvent:
+    """То, что ходу нужно от события Telegram, когда отвечаем не на новое сообщение."""
+    def __init__(self, client, chat_id: int):
+        self._client, self.chat_id = client, chat_id
+
+    async def respond(self, text: str):
+        return await self._client.send_message(self.chat_id, text)
+
+
+def _unanswered(messages: list[dict]) -> tuple[int, int, bool] | None:
+    """Сообщения клиента, которые ждут ответа после паузы: (начало, конец, новые). Новые — написал, пока бот молчал;
+    иначе — те, на которые бот обещал вернуться. None — ждать нечего: последним ответил админ или сам бот."""
+    end = len(messages)
+    new = end > 0 and messages[-1].get("role") == "user"
+    if not new:
+        if not end or str(messages[-1].get("content")).strip() not in _ESCALATION_REPLY_VARIANTS:
+            return None
+        end -= 1
+    start = end
+    while start > 0 and messages[start - 1].get("role") == "user":
+        start -= 1
+    return (start, end, new) if start < end else None
+
+
+async def _still_needs_person(persona_key: str, persona_name: str, chat_id: int, username: str | None, session: dict,
+                              reason: str, user_text: str) -> None:
+    """Сам ответить не может: чат снова на паузе и карточка у админов. Клиенту «вернусь с ответом» уже обещано."""
+    await asyncio.to_thread(
+        _tool_escalate_to_admin, persona_name, chat_id, username, session,
+        f"Клиент ждёт ответа, а сам бот ответить не может: напишите клиенту из аккаунта {persona_name}, потом "
+        f"включите бота. {reason}. Сообщение клиента: «{user_text[:1000]}»")
+    _persist(persona_key, chat_id, session)
+
+
+async def answer_after_resume(client, persona_key: str, persona_name: str, chat_id: int) -> None:
+    """Одно сообщение клиенту, которому обещали ответ. Только стадии общего цикла и чаты, где он включён."""
+    key = (persona_key, chat_id)
+    if chat_is_busy(persona_key, chat_id) or _pending_texts.get(key):
+        return      # клиент только что написал — ответит обычный ход
+    async with _chat_locks[key]:
+        session = db.get_session(persona_key, chat_id)
+        if session["paused"] or session.get("escalation_source") != RESUMED:
+            return
+        session["escalation_source"] = None
+        messages = session["messages"]
+        waiting = _unanswered(messages)
+        if (waiting is None or not _loop_enabled(chat_id) or session.get("status") not in turn_loop.ALLOWED
+                or session.get("price") is None or not session.get("saved")):
+            _persist(persona_key, chat_id, session)
+            return
+        start, end, new = waiting
+        text = "\n".join(str(m.get("content") or "") for m in messages[start:end])
+        username = session.get("client_username")
+        # Новое сообщение — обычный ход; обещанный ответ — только слова: действия на то сообщение уже были
+        limits = {} if new else {"note": _AFTER_PAUSE_NOTE, "allowed": (turn_loop.CALL_PERSON,)}
+        if "[Клиент " in text or not await _loop_turn(
+                persona_key, persona_name, _ChatEvent(client, chat_id), session, messages[end - 1], text, username,
+                uuid.uuid4().hex[:8], past=messages[:start], **limits):
+            await _still_needs_person(persona_key, persona_name, chat_id, username, session,
+                                      "Это не вопрос о цене и условиях этого заказа", text)
 
 
 async def _deliver(persona_key: str, event, session: dict, user_msg: dict, text: str,
@@ -4448,6 +4571,9 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     # «перевёл», рискует навсегда остаться в общей папке uploads (issues.md #11).
     # Делаем это и для чатов на паузе — риск утечки не зависит от паузы.
     _capture_payment_proof_images(persona_key, chat_id, session, attachment_paths)
+
+    if session.get("escalation_source") == RESUMED:
+        session["escalation_source"] = None     # клиент написал раньше нас — ответит этот ход (#89)
 
     if session["paused"]:
         # Эскалировано администратору — бот молчит в этом чате, пока админ не

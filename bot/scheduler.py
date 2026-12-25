@@ -392,6 +392,15 @@ async def check_payment_pause_notices(client: TelegramClient, persona_key: str, 
             _persist(persona_key, session)
 
 
+async def check_resumed_chats(client: TelegramClient, persona_key: str, persona_name: str) -> None:
+    """Админ включил бота после «разберусь и вернусь к Вам» — клиент получает обещанный ответ (issues.md #89)."""
+    for chat_id in db.list_resumed_chats(persona_key):
+        try:
+            await agent.answer_after_resume(client, persona_key, persona_name, chat_id)
+        except Exception:
+            logger.exception("Failed to answer after resume persona=%s chat=%s", persona_key, chat_id)
+
+
 async def check_manual_nudges(client: TelegramClient, persona_key: str, persona_name: str) -> None:
     """Админ нажал «📨 Напомнить клиенту» (issues.md #40, шаг 6) — бот команды только ставит
     запрос, а написать клиенту может лишь аккаунт персоны. Перед отправкой всё проверяется
@@ -434,6 +443,7 @@ async def run_loop(client: TelegramClient, persona_key: str, persona_name: str) 
             await check_final_release(client, persona_key, persona_name)
             await check_correction_replies(client, persona_key, persona_name)
             await check_payment_pause_notices(client, persona_key, persona_name)
+            await check_resumed_chats(client, persona_key, persona_name)
             await check_manual_nudges(client, persona_key, persona_name)
         except Exception:
             logger.exception("Scheduler tick failed for persona=%s", persona_key)

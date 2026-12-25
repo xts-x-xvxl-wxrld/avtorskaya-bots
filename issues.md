@@ -4394,6 +4394,66 @@ Luna read the message as new work and opened a second order in 7 of 26 runs; Qwe
 глава… передайте автору») Qwen told the client it was passed on without calling anything, 3 of 3 runs; Luna
 escalated 3 of 3. Both are handled in #85.
 
+## 89. After an admin turns the bot back on, the client never gets the promised answer — FIXED 2026-12-25 (offline tests, not deployed)
+
+Found in the live test on 2026-12-25 (Irina, `AGENT_LOOP=test`, one test chat).
+
+**What happens.** After the 4500 ₽ price and a refused discount the client wrote «Давайте за 4000 и по рукам». Irina
+called an admin and wrote «Услышала Вас. Сейчас во всём разберусь и вернусь к Вам с ответом». The admin pressed
+«▶️ Включить бота» and nothing else was sent. The client is waiting for Irina, Irina is waiting for the client, and the
+order can be lost.
+
+**Why.** `_apply_resume_generic` (`bot/control_bot.py`) only clears the pause. The card asks the admin to answer the
+client from Irina's account first, but nothing checks that this was done. Only the payment pause has a message on
+resume (`payment_resume_client_pending`, `PAYMENT_RESUME_TEXT`).
+
+**Owner's decision (2026-12-25).** After the admin turns the bot back on, Irina answers the open question herself, for
+example that a discount is not possible and the price stays 4500 ₽.
+
+**Fix.**
+- «▶️ Включить бота» after a call for a person leaves a mark on the chat (`escalation_source = "resumed"`, no schema
+  change). Within a minute the persona's scheduler (`check_resumed_chats` → `agent.answer_after_resume`) sends one answer
+  by the usual terms. It can only answer in words, not act on the old message.
+- If the client wrote during the pause, that message gets an ordinary turn instead.
+- What an admin writes from the persona's account during a pause is now kept in the chat history. If the admin has
+  already answered, the bot stays silent.
+- If the bot cannot answer (refund, payment in parts), the chat is paused again and the card asks the admin to write. The
+  client gets no second promise.
+- Not after a manual takeover or «⏸ Пауза бота»; only at the after-price stage and only where `AGENT_LOOP` is on.
+- This is a new proactive message (rule 5 in `AGENTS.md`), approved by the owner for this case only.
+- Haggling after a refused discount no longer calls a person: Irina refuses herself. The loop's prompt and the discount
+  tool's note both told her to call one.
+
+**Checked.** `tests/test_answer_after_resume.py`. Real Luna, no Telegram: 8 of 8 resumes after haggling got a refusal with
+the right price; refund and payment in parts went back to the admin in 4 of 4; haggling called nobody in 5 of 5 chats
+(2 of 4 before the note was changed). First attempt failed 4 of 4: with `call_person` as the only listed action Luna used
+it even though she knew the answer.
+
+**Limits.** An amount the admin agreed to by hand is in the history but not in the order: Irina cannot confirm it.
+
+## 90. The prepayment was named twice — FIXED 2026-12-25 (offline tests, not deployed)
+
+Same live test. «Хорошо, договорились на 4500, куда переводить?» got «Предоплата — 2250 ₽, оставшуюся часть…» from Luna and
+then «Предоплата 50% за реферат — 2250 ₽» with the requisites from the code.
+
+**Fix (`bot/turn_loop.py`, `without_prepayment`).** The part of the reply that names the prepayment amount is cut, the rest
+stays. The model is told not to mention the amount or the requisites at all. Usual result: «Отлично» and one payment block.
+
+## 91. «Отменяем» after the requisites, but the order stays open — FIXED 2026-12-25 (offline tests, not deployed)
+
+Noted in #84. The client was told the order was cancelled, it stayed at `awaiting_prepayment`, and she kept being asked
+about the payment.
+
+**Fix (`bot/agent.py`).** The confirmation from #75 now covers orders waiting for the prepayment. The question adds «Если уже
+перевели предоплату, напишите мне, пожалуйста». On a clear yes the order becomes `cancelled` and the requested amount is
+cleared, since nothing was paid. If the client says the money was sent, or a receipt is attached, nothing is closed and a
+person is called. Orders in progress are never cancelled by code. The staff bot's cancel button still covers only quoted
+orders.
+
+**Checked.** Offline tests; real Qwen + Luna, no Telegram: cancelled in 9 of 9 chats, «уже перевела» went to a person in 2
+of 2.
+
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -4470,3 +4530,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #86 fixed 2026-12-24 (offline tests 909/909, not deployed): the code compares the amount the client names with the amount due; another amount or a dispute goes to a person and is not marked as paid.
 #87 built 2026-12-24 (offline tests 935/935, not deployed, `AGENT_LOOP` off by default): general loop for the after-price stage; the model picks the action, code checks what is allowed and what the reply claims.
 #88 fixed 2026-12-24 (offline tests 864/864, not deployed): the code calculates and saves the price when the details are complete; the model only names it. Was #84 on `code-decides`.
+#89, #90 and #91 fixed 2026-12-25 (offline tests 970/970, not deployed), all found in the live test of #87: the client gets the promised answer after «▶️ Включить бота», the prepayment is named once, an order waiting for the prepayment can be cancelled.
