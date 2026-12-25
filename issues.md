@@ -4760,7 +4760,12 @@ Agreed with the owner 2026-12-26. The photo reading and the queue are used only 
 
 Real models, about `$0.03`, chats 61–65 and 58, twice each: 14 of 16 at first; both misses were #102. Reading showed one more mistake the
 score did not see, the originality above. After the fixes: 4 of 4 readings of the photo right, chat 64 2 of 2. Chat 64 was given another file
-(50 pages instead of 45), because 45 pages cost the same as 40. The other chats were not repeated after the last fixes.
+(50 pages instead of 45), because 45 pages cost the same as 40. 
+**Full rerun on 73d7c22, 2026-12-26** (47 chats once, `$0.07`): 46 of 47; chat 32 was first cut off by the script's own spending cap and passed when
+repeated. The miss: chat 4, «а если без оригинальности будет дешевле?» went to an admin; three repeats were right. Found by reading, not
+counted by the score, OPEN: in chat 44 an admin was called, but the client read a plain refusal and no promise of an answer; in chat 45
+an unpaid order was called «в работе»; in chat 17 the 70% question was asked five turns in a row. In chat 52 the client
+said 30 pages, the guidelines 45: she took 45 and said so, but did not ask which one counts (rule 5).
 
 **Known limit.** A file that comes while the chat is paused is not sent to the writer if an admin answers the client by hand.
 
