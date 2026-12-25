@@ -160,6 +160,72 @@ class Actions(LoopHarness):
         self.assertEqual(session["status"], "quoted")
         self.assertEqual(event.sent, ["Да, скидка 1000 ₽ на следующий заказ"])
 
+    async def test_another_amount_is_not_an_agreement(self):
+        """Репетиция 2026-12-25: «Давайте за 500 и по рукам» при цене 1000 ₽ — клиент получил реквизиты."""
+        self.quoted("discount_offered")
+        words = "Давайте за 500 и по рукам"
+        event, session = await self.run_turn(words, act(turn_loop.REQUEST_PREPAYMENT, words, also_asked=""),
+                                             text_resp(f"Стоимость — {self.price} ₽"), claims())
+        self.assertEqual((session["status"], session.get("prepaid_amount")), ("discount_offered", None))
+        self.assertEqual(event.sent, [f"Стоимость — {self.price} ₽"])
+        self.assertEqual(self.loop_event()["actions"], [])
+        self.assertIn("500", self.loop_event()["problems"][0])
+
+    async def test_agreement_may_name_the_price_or_the_prepayment(self):
+        for share, words in ((1, "Хорошо, {} ₽ подходит"), (2, "Ок, перевожу {}"), (1, "Беру за {}, это 30 страниц к 20.01.2027")):
+            with self.subTest(words=words):
+                self.quoted()
+                said = words.format(self.price // share)
+                _, session = await self.run_turn(said, act(turn_loop.REQUEST_PREPAYMENT, said, also_asked=""))
+                self.assertEqual(session["status"], "awaiting_prepayment")
+
+    async def test_half_the_price_is_an_offer_when_it_is_for_the_work(self):
+        """Цена 1000 ₽, «давайте за 500»: предоплата тоже 500 ₽, но это торг — так и было на репетиции."""
+        self.order("OLD", ESSAY, "completed", price=1000)     # заказ не первый — скидки не будет
+        for status, words, before in (("discount_offered", "Давайте за {} и по рукам", ()),
+                                      ("quoted", "дорого, {} и по рукам", (act(turn_loop.OFFER_DISCOUNT, "дорого"),))):
+            with self.subTest(words=words):
+                self.quoted(status)
+                said = words.format(self.price // 2)
+                _, session = await self.run_turn(said, *before, act(turn_loop.REQUEST_PREPAYMENT, said, also_asked=""),
+                                                 text_resp("Цена прежняя"), claims())
+                self.assertEqual((session["status"], session["price"]), ("discount_offered", self.price))
+
+    def test_other_amounts(self):
+        for text, haggled, other in (
+                ("давайте за 500", False, [500]), ("за 1000 беру, 500 перевожу", False, []), ("перевожу 500", False, []),
+                ("500 и по рукам", True, [500]), ("дорого, но ладно, 1000", True, []), ("за 0,5 тыс", False, [500]),
+                ("согласна", True, [])):
+            with self.subTest(text=text, haggled=haggled):
+                self.assertEqual(turn_loop.other_amounts(text, 1000, {500}, haggled), other)
+
+    async def test_referral_amount_is_not_the_price(self):
+        """1000 ₽ за друга называть можно, но «давайте за 1000» — не согласие."""
+        self.quoted()
+        _, session = await self.run_turn("давайте за 1000", act(turn_loop.REQUEST_PREPAYMENT, "давайте за 1000", also_asked=""),
+                                         text_resp("Цена прежняя"), claims())
+        self.assertEqual(session["status"], "quoted")
+
+    async def test_discount_then_agreement_to_the_new_price(self):
+        self.quoted()
+        reduced = agent.calculate_price(discount_type="decline_offer", **agent._price_kwargs(COURSE))["price"]
+        words = f"дорого, за {reduced} беру"
+        _, session = await self.run_turn(words, act(turn_loop.OFFER_DISCOUNT, "дорого"),
+                                         act(turn_loop.REQUEST_PREPAYMENT, f"за {reduced} беру", also_asked=""),
+                                         text_resp(f"Сделаем за {reduced} ₽"), claims(discount="applied"))
+        self.assertEqual((session["status"], session["price"]), ("awaiting_prepayment", reduced))
+
+    def test_client_amounts(self):
+        for text, amounts in (
+                ("Давайте за 500 и по рукам", {500}), ("за 4 500р", {4500}), ("4500 дорого, а за 4к?", {4500, 4000}),
+                ("1,5 тыс и договорились", {1500}), ("давайте за 2000", {2000}), ("2025 ₽ перевела", {2025}),
+                ("да,500.", {500}), ("500-600 максимум", {500, 600}), ("согласна, куда переводить?", set()),
+                ("эссе 5 к 28 января", set()), ("к 30.01.2027, 120 страниц, 70%, 300 слов", set()),
+                ("защита в 2027 году", set()), ("группа 305, ГОСТ 7.32, №412, @anna500", set()),
+                ("мой номер 89990000000", set())):
+            with self.subTest(text=text):
+                self.assertEqual(set(turn_loop.client_amounts(text)), amounts)
+
     async def test_discount_comes_from_the_same_tool(self):
         self.quoted()
         reduced = agent.calculate_price(discount_type="decline_offer", **agent._price_kwargs(COURSE))["price"]

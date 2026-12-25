@@ -4177,15 +4177,19 @@ async def _loop_turn(persona_key: str, persona_name: str, event, session: dict, 
     history = [_api_message(m) for m in trim_history(session["messages"])[:-1][-turn_loop.HISTORY:]]
     props = {k: v for k, v in _read_field_properties().items() if k in _LOOP_CHANGE_FIELDS}
 
-    def amounts() -> set[int]:
+    def price_and_parts() -> tuple[int, set[int]]:
         price, percent = session["price"], load_pricing().get("prepayment_percent", 50)
         prepaid = round(price * percent / 100)
-        return {price, prepaid, price - prepaid, load_pricing().get("referral_discount_flat", 1000)}
+        return price, {prepaid, price - prepaid}
+
+    def amounts() -> set[int]:
+        price, parts = price_and_parts()
+        return {price, *parts, load_pricing().get("referral_discount_flat", 1000)}
 
     out = await turn_loop.run(
         chat=chat, execute=execute, facts=lambda: _loop_facts(persona_name, persona_key, chat_id, session),
         status=lambda: session["status"], history=history, client_text=user_text, detail_properties=props,
-        known_amounts=amounts,
+        known_amounts=amounts, price_and_parts=price_and_parts,
         has_discount=lambda: session.get("discount_type") not in (None, "", "none"),
         has_requisites=lambda text: _reply_has_requisites(text, persona_key),
         guarantee_days=load_pricing().get("guarantee_days", 30))

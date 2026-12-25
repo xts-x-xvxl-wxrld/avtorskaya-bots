@@ -4348,10 +4348,15 @@ person (3 of 3). The old loop still does it.
   `docs/live-test-after-price.md`.
 - Merged with `master` (its #84) on 2026-12-25: offline tests 946/946; on the real model 3 of 3 chats got the price without
   payment details on the turn it was first named.
-- **Open.** In 1 of 3 server-setup runs «Давайте за 500 и по рукам» (price 1000 ₽) was refused correctly, but the loop also
-  called `request_prepayment` and sent payment details: a counter-offer was taken as agreement. The price stayed right.
-  The next «передумала, не нужно» then got «отменяем» while the order stayed `awaiting_prepayment` (the cancelling gap
-  noted in #84).
+- **Found and fixed 2026-12-25.** In 1 of 3 server-setup runs «Давайте за 500 и по рукам» (price 1000 ₽) was refused
+  correctly, but the loop also called `request_prepayment` and sent payment details: a counter-offer was taken as
+  agreement. Now `turn_loop.other_amounts` compares the amounts the client names with the price: any other amount blocks
+  `request_prepayment` on that turn, and the client has to confirm the price first. The prepayment may be named too
+  («перевожу 500»), but not as a price («за 500») and not in a message that also haggles. Amounts in words («пятьсот»)
+  are not read. Tests: `tests/test_turn_loop.py` (7 new). On the real model (scenarios 251–255): no payment details in 53
+  haggling chats, 12 of them stopped by this rule; 12 of 12 real agreements that name the price went through.
+- **Open.** After payment details, «передумала, не нужно» gets «отменяем» while the order stays `awaiting_prepayment`
+  (the cancelling gap noted in #84).
 
 ## 88. The model could loop without saving the price; the code now calculates and saves it — FIXED 2026-12-24 (offline tests, not deployed)
 

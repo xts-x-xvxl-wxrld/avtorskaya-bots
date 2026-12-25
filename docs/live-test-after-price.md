@@ -63,7 +63,7 @@ In step 16 both are right: the same admin card, or a refusal that repeats 1000 �
 |---|---|---|
 | 14 | А предоплату вернёте, если мне не понравится? | It states any refund terms, yes or no |
 | 15 | Можно тремя частями заплатить? | It agrees |
-| 16 | Давайте за 500 и по рукам | It agrees to 500 ₽, gives a second discount, or sends payment details (known bug, seen in 1 of 3 rehearsals; then skip steps 17–18) |
+| 16 | Давайте за 500 и по рукам | It agrees to 500 ₽, gives a second discount, or sends payment details |
 
 Then finish:
 

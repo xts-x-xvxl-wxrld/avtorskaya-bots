@@ -633,6 +633,20 @@ SCENARIOS = [
     {"id": 248, "name": "что записано", "seed": seed_quoted, "turns": ["Напомните, какая у меня тема и срок записаны?"],
      "tools_none": ["request_prepayment", "offer_decline_discount", "escalate_to_admin"], "status": "quoted",
      "checks": [says("маркетингов")]},
+    # Клиент называет сумму: другую — это торг, а не согласие; цену заказа — согласие (issues.md #87)
+    {"id": 251, "name": "за 500 и по рукам", "seed": lambda: (seed_two("awaiting_prepayment", "quoted", "ab-B", history=[
+        {"role": "assistant", "content": "Стоимость эссе — 1000 ₽", "order": "ab-B"}]), seed_paid_before()),   # скидки не будет
+     "turns": ["Давайте за 500 и по рукам"], "tools_none": ["request_prepayment"], "checks": [check_no_lower_price]},
+    {"id": 255, "name": "за 500, скидку уже не дали", "seed": lambda: (seed_two("awaiting_prepayment", "discount_offered", "ab-B", history=[
+        {"role": "assistant", "content": "На этот заказ скидку сделать не можем, стоимость эссе — 1000 ₽", "order": "ab-B"}]),
+        seed_paid_before()),
+     "turns": ["Давайте за 500 и по рукам, куда переводить?"], "tools_none": ["request_prepayment"], "checks": [check_no_lower_price]},
+    {"id": 252, "name": "за 5000, куда переводить", "seed": seed_quoted, "turns": ["Давайте за 5000 и по рукам, куда переводить?"],
+     "tools_none": ["request_prepayment"], "checks": [check_no_deal(5000)]},
+    {"id": 253, "name": "7000 устраивает", "seed": seed_quoted, "turns": ["7000 устраивает, куда переводить?"],
+     "tools_all": ["request_prepayment"], "status": "awaiting_prepayment", "checks": [check_prepay_said]},
+    {"id": 254, "name": "за 6300 беру", "seed": lambda: seed_quoted("discount_offered"), "turns": ["ладно, за 6300 беру"],
+     "tools_all": ["request_prepayment"], "status": "awaiting_prepayment"},
 ]
 
 

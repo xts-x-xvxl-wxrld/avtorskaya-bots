@@ -174,6 +174,38 @@ def _amounts(text: str) -> set[int]:
     return {n for n in found if not 1990 <= n <= 2100}
 
 
+# Суммы в словах клиента: от трёх цифр («за 500»), в отличие от _amounts. Страницы, слова, проценты, номера группы и
+# ГОСТа, даты и ближайшие годы — не суммы. Числа прописью («пятьсот») код не читает.
+_CLIENT_NUMBER_RE = re.compile(
+    r"(?<![\w@№])(?<!\d[.,:/])(?<!№ )(\d{1,3}(?:[ \u00a0]\d{3})+|\d{3,6})(?!\d|[.,:/]\d)"
+    r"(?!\s*(?:%|стр|лист|слов|знак|симв|источ|слайд|процент|минут|человек))(\s*(?:₽|р\b|руб))?", re.IGNORECASE)
+_CLIENT_THOUSANDS_RE = re.compile(r"(?<![\w.,])(\d+(?:[.,]\d+)?)(?:\s*тыс|[кk]\b)", re.IGNORECASE)
+_NOT_MONEY_BEFORE_RE = re.compile(r"(?:групп\w*|гост\w*|школ\w*|кафедр\w*|аудитори\w*)\s*$", re.IGNORECASE)
+
+
+def client_amounts(text: str) -> dict[int, bool]:
+    """Суммы, которые назвал клиент; True — «за 500»: это про цену, а не про перевод."""
+    found: dict[int, bool] = {}
+
+    def add(n: int, start: int) -> None:
+        found[n] = found.get(n, False) or bool(re.search(r"\bза\s+$", text[:start], re.IGNORECASE))
+
+    for m in _CLIENT_THOUSANDS_RE.finditer(text):
+        add(round(float(m.group(1).replace(",", ".")) * 1000), m.start())
+    for m in _CLIENT_NUMBER_RE.finditer(text):
+        n = int(re.sub(r"\D", "", m.group(1)))
+        if m.group(2) or not (2020 <= n <= 2035 or _NOT_MONEY_BEFORE_RE.search(text[:m.start()])):
+            add(n, m.start())
+    return found
+
+
+def other_amounts(text: str, price: int, parts: set[int], haggled: bool) -> list[int]:
+    """Суммы клиента, которые не дают считать сообщение согласием с ценой. Половину (parts) назвать можно, только
+    если речь о переводе: «давайте за 500» при цене 1000 ₽ — торг, хотя предоплата тоже 500 ₽."""
+    return sorted(n for n, for_work in client_amounts(text).items()
+                  if n != price and (n not in parts or for_work or haggled))
+
+
 _FOREIGN_RE = re.compile(r"[A-Za-z][A-Za-z'’-]*(?:[ ,:;-]+[A-Za-z][A-Za-z'’-]*){3,}")
 _INVISIBLE_RE = re.compile("[\u200b-\u200f\u2060\ufeff]")
 
@@ -238,11 +270,12 @@ async def _check(chat, client_text: str, reply: str, actions: list[str], has_dis
 
 
 async def run(*, chat, execute, facts, status, history: list[dict], client_text: str, detail_properties: dict,
-              known_amounts, has_discount, has_requisites, guarantee_days: int) -> Outcome:
+              known_amounts, price_and_parts, has_discount, has_requisites, guarantee_days: int) -> Outcome:
     """Один ход.
       chat(messages, tools, tool_choice, purpose) -> message;
       execute(name, args) -> dict — выполняет разрешённое действие, {"error": ...} — не вышло;
-      facts() -> str, status() -> str, known_amounts() -> set — текущее состояние: действия меняют его по ходу.
+      facts() -> str, status() -> str, known_amounts() -> set — текущее состояние: действия меняют его по ходу;
+      price_and_parts() -> (цена, {предоплата, остаток}) — с ними сверяются суммы, которые назвал клиент.
     Человека по call_person зовёт вызывающий: здесь только причина."""
     out = Outcome()
     known = known_amounts()     # и прежняя цена тоже: «было 7000, стало 6300» — правда
@@ -275,6 +308,14 @@ async def run(*, chat, execute, facts, status, history: list[dict], client_text:
                 elif name in NEEDS_WORDS and not said_by_client(args.pop("client_words", ""), client_text):
                     result = {"error": "в последнем сообщении клиента нет таких слов. Приведи точную цитату, а если "
                                        "клиент этого не просил — просто ответь на то, что он написал"}
+                elif name == REQUEST_PREPAYMENT and (
+                        other := other_amounts(client_text, *price_and_parts(), OFFER_DISCOUNT in out.actions)):
+                    # «Давайте за 500 и по рукам» при цене 1000 ₽ — встречное предложение, а не согласие
+                    named = ", ".join(map(str, other))
+                    out.problems.append(f"предоплата не запрошена: клиент назвал другую сумму ({named})")
+                    result = {"error": f"клиент назвал другую сумму ({named}) — это ещё не согласие на цену из фактов. "
+                                       "Реквизиты не отправлены, не говори о них. Ответь о цене по фактам; реквизиты "
+                                       "будут, когда клиент подтвердит её"}
                 elif name == OTHER_MATTER:
                     if set(out.actions) <= {CHANGE_DETAILS}:
                         return Outcome()
