@@ -4454,6 +4454,29 @@ orders.
 of 2.
 
 
+## 92. «Доплатила» after a wrong amount is read as the old amount again — OPEN
+
+Live test 2026-12-25, server at 039ca7c, test chat. Due 2250 ₽. «За реферат перевела 2000» went to an admin (right). After
+«▶️ Включить бота» the client wrote «За реферат доплатила, всё перевела» and an admin was called again: «Клиент называет:
+2000 ₽». Only «Перевела за реферат всю предоплату, 2250» was accepted.
+
+**Cause.** The read call took the 2000 from the earlier message, so `decide_payment` saw a wrong amount. The README advice
+(let the client write that they paid, without an amount) therefore does not always work. In a rehearsal with the same
+models a similar message did pass.
+
+**To decide.** Read `paid_amount` only from the current message; what the staff card should offer to settle a partial payment.
+
+## 93. Irina mentions «система» to the client — OPEN
+
+Same test. «Скиньте файл сейчас, а я завтра доплачу» got «…Как переведёте остаток — система сразу пришлёт работу». The refusal
+is right, the word gives the bot away. The old loop's prompt says «файлы клиенту отправит отдельно система», and no check
+stops the word there.
+
+## 94. The staff card shows a requested prepayment as paid, and counts finished orders as open — OPEN
+
+Same test, `awaiting_prepayment`, nothing accepted: «4500 ₽ · оплачено 2250 ₽» (first seen in #84). The same card said «У клиента
+6 открытых заказа(ов)» and, below, «Открытых заказов у клиента: 2»: the pause note counts completed orders.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -4531,3 +4554,5 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #87 built 2026-12-24 (offline tests 935/935, not deployed, `AGENT_LOOP` off by default): general loop for the after-price stage; the model picks the action, code checks what is allowed and what the reply claims.
 #88 fixed 2026-12-24 (offline tests 864/864, not deployed): the code calculates and saves the price when the details are complete; the model only names it. Was #84 on `code-decides`.
 #89, #90 and #91 fixed 2026-12-25 (offline tests 970/970, not deployed), all found in the live test of #87: the client gets the promised answer after «▶️ Включить бота», the prepayment is named once, an order waiting for the prepayment can be cancelled.
+#87 live test 2026-12-25 (server at 039ca7c, one test chat): one order from the first message to `completed`, with a correction round, no errors in the log; all 5 turns after the price were answered by the new loop. Found #89-#94.
+#92, #93 and #94 open (found in the live test 2026-12-25).
