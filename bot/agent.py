@@ -1756,7 +1756,7 @@ def _api_message(m: dict, labels: dict | None = None) -> dict:
     открытых заказов, с пометкой работы впереди («[курсовая] …», issues.md #36)."""
     out = {k: v for k, v in m.items()
            if k not in ("order", "tg_id", "asked", "files_read", "quote_asked", "cancel_confirm",
-                        "change_request", "did", "cancel_asked", "promised")}
+                        "change_request", "did", "cancel_asked", "promised", "files")}
     label = (labels or {}).get(m.get("order"))
     if label and m.get("role") in ("user", "assistant") and isinstance(out.get("content"), str):
         out["content"] = f"[{label}] {out['content']}"
@@ -3179,11 +3179,11 @@ _AS_IN_METHODICS_RE = re.compile(r"как\s+в\s+методичк|по\s+мет�
 
 
 async def _read_files(persona_key: str, chat_id: int, session: dict, attachment_paths: list[str] | None,
-                      turn_id: str) -> list["methodics.FileFacts"]:
+                      turn_id: str, any_stage: bool = False) -> list["methodics.FileFacts"]:
     """Описание каждого читаемого файла хода. Никогда не ломает ход: сбой — файл просто не прочитан."""
     if not FILE_READING:
         return []
-    if session.get("status", "collecting") != "collecting":
+    if not any_stage and session.get("status", "collecting") != "collecting":
         # Заказ в фокусе уже дальше сбора данных: файл без слов — скорее всего к нему (материалы исполнителю),
         # не читаем. Со словами — может открыться новый заказ («нужна курсовая, вот методичка»).
         words = re.sub(r"\[Клиент прислал файл:[^\]]*\]", "", session["messages"][-1].get("content") or "")
@@ -4640,8 +4640,10 @@ async def _one_loop_after_resume(client, persona_key: str, persona_name: str, ch
     due, reason = _amount_due(session), ""
     event, turn_id = _ChatEvent(client, chat_id), uuid.uuid4().hex[:8]
     note = _ONE_LOOP_AFTER_PAUSE
-    if "[Клиент " in text:
-        reason = "Клиент прислал не только текст"
+    # Файлы, пришедшие в паузу, ход прочитает сам. Картинку, пока ждём оплату, агент убрал к чекам — её смотрит человек.
+    files = [UPLOADS_DIR / persona_key / str(chat_id) / name for name in client_files.MARKER_RE.findall(text)] if new else []
+    if any(not f.exists() for f in files):
+        reason = "Клиент прислал чек или файл, которого бот не видит"
     elif due and not new:
         meta = {"persona": persona_key, "chat_id": chat_id, "turn": turn_id, "status": session["status"]}
         history = [_api_message(m) for m in messages[:start]]
@@ -4652,7 +4654,7 @@ async def _one_loop_after_resume(client, persona_key: str, persona_name: str, ch
             note += f" Клиент перевёл не всю сумму: поблагодари и скажи, что нужна вся — {due} ₽."
     if not reason and await one_loop.handle(
             persona_key, persona_name, event, session, messages[end - 1], text, username, turn_id,
-            past=messages[:start], after_pause=not new, note="" if new else note):
+            past=messages[:start], after_pause=not new, note="" if new else note, files=[str(f) for f in files]):
         return
     await _still_needs_person(persona_key, persona_name, chat_id, username, session,
                               reason or "Ответа нет в условиях и данных заказа", text)
@@ -4693,8 +4695,9 @@ async def answer_after_resume(client, persona_key: str, persona_name: str, chat_
 
 
 async def _deliver(persona_key: str, event, session: dict, user_msg: dict, text: str,
-                   attachment_paths: list[str] | None = None, **marks) -> None:
-    """Отправить ответ клиенту и закончить ход: история, привязка к заказу, сохранение."""
+                   attachment_paths: list[str] | None = None, tag_files: bool = True, **marks) -> None:
+    """Отправить ответ клиенту и закончить ход: история, привязка к заказу, сохранение. tag_files=False — файлы
+    хода уже разложены по заказам (один путь, issues.md #99)."""
     chat_id = event.chat_id
     text = _hide_system(text)     # issues.md #93
     mark_bot_send(persona_key, chat_id)
@@ -4705,7 +4708,8 @@ async def _deliver(persona_key: str, event, session: dict, user_msg: dict, text:
     session["messages"].append(reply_msg)
     _finish_turn_attribution(persona_key, chat_id, session, user_msg, reply_msg)
     _persist(persona_key, chat_id, session)
-    _tag_uploads(persona_key, chat_id, session.get("order_id"), attachment_paths, text)
+    if tag_files:
+        _tag_uploads(persona_key, chat_id, session.get("order_id"), attachment_paths, text)
 
 
 _CORE_SESSION_KEYS = {"messages", "collected", "greeted", "done", "persona", "chat_id"}
@@ -4930,7 +4934,10 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         # вызовет /resume. Сообщение всё равно сохраняем, чтобы не потерять его.
         _finish_turn_attribution(persona_key, chat_id, session, user_msg, None)
         _persist(persona_key, chat_id, session)
-        _tag_uploads(persona_key, chat_id, session.get("order_id"), attachment_paths)
+        if _one_loop_enabled(chat_id):
+            client_files.settle(persona_key, chat_id, session, attachment_paths or [])
+        else:
+            _tag_uploads(persona_key, chat_id, session.get("order_id"), attachment_paths)
         return
 
     # Ответ (reply) на наше сообщение по конкретному заказу — явная подсказка, к какому заказу
@@ -4942,10 +4949,10 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
 
     turn_id = uuid.uuid4().hex[:8]  # склеивает вызовы одного хода в data/usage.jsonl
 
-    # Один путь для текста (issues.md #97): дальше ход не идёт. Файлы ведёт прежний код.
-    if (_one_loop_enabled(chat_id) and user_text.strip() and not attachment_paths
-            and not _held_unread_files(persona_key, chat_id, session, attachment_paths)):
-        await one_loop.handle(persona_key, persona_name, event, session, user_msg, user_text, username, turn_id)
+    # Один путь для текста и файлов (issues.md #97, #99): дальше ход не идёт.
+    if _one_loop_enabled(chat_id):
+        await one_loop.handle(persona_key, persona_name, event, session, user_msg, user_text, username, turn_id,
+                              files=attachment_paths)
         return
 
     # Сбор данных — общий цикл (issues.md #96). Файлы, второй заказ в сборе, отмена — прежним путём.
@@ -5889,4 +5896,4 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
 
 
 # В конце файла: one_loop сам пользуется функциями этого модуля
-from . import one_loop  # noqa: E402
+from . import client_files, one_loop  # noqa: E402

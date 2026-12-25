@@ -172,8 +172,10 @@ def analyze_payment_screenshot(image_path: str, expected_amount: int, expected_r
         ext = "jpeg"
 
     prompt = (
-        f"Это скриншот банковского перевода, который клиент прислал как подтверждение оплаты. "
+        f"Клиент прислал это изображение как подтверждение оплаты. Сегодня {time.strftime('%d.%m.%Y')}. "
         f"Ожидается перевод на сумму {expected_amount} ₽ получателю «{expected_recipient}». "
+        "looks_valid = true, если это чек или скриншот завершённого перевода этому получателю. Другая сумма, "
+        "незнакомый банк и простое оформление — не причина для false: сумму сверят отдельно. "
         "Посмотри на скриншот и ответь СТРОГО в виде JSON-объекта, без текста вокруг, в формате: "
         '{"amount_seen": <число или null>, "recipient_seen": "<строка или null>", '
         '"looks_valid": <true/false>, "note": "<кратко по-русски, что смущает или подтверждает, если есть>"}'
@@ -199,7 +201,8 @@ def analyze_payment_screenshot(image_path: str, expected_amount: int, expected_r
         )
         usage.record(response, "payment_vision", model, started)
         raw = response.choices[0].message.content or "{}"
-        return json.loads(raw)
+        # модель часто оборачивает JSON в ```json … ``` (issues.md #100)
+        return json.loads(raw[raw.find("{"):raw.rfind("}") + 1] or raw)
     except json.JSONDecodeError:
         logger.warning("Payment screenshot vision reply wasn't valid JSON: %r", raw)
         return {"error": "не удалось разобрать ответ модели по скриншоту"}

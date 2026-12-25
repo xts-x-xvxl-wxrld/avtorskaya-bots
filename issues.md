@@ -4686,7 +4686,7 @@ work; two orders waiting for payment; cancel and come back; partial payment, pau
 stop and look at the design again. Step 1 test limit: $0.50.
 
 **Step 1, built 2026-12-26.** `bot/one_loop.py`, switch `ONE_LOOP` (off by default; `test` = chats of `AGENT_LOOP_CHATS`), thinking
-`ONE_LOOP_REASONING` (`medium`), model `AGENT_LOOP_MODEL`. Where it is on, text never reaches the old code; files do. Actions are kept
+`ONE_LOOP_REASONING` (`medium`), model `AGENT_LOOP_MODEL`. Where it is on, text never reaches the old code (files: #99). Actions are kept
 with the client's message (`did`), a promise to come back is marked (`promised`), so the answer after a pause works with her own words (#89).
 `pricing.py`, discounts, the schema and the Sheet are unchanged. Tests: `tests/test_one_loop.py` (40), full suite 1080 OK.
 
@@ -4703,15 +4703,46 @@ Real models, `$0.24`, chats twice each (scripts and logs outside the repo, `expe
 price (#98), fixed and right in 15 of 15 reruns. Both misses in 41–46: an admin called on the second special request instead of the third.
 Replies blocked by the check: 9 in the first run, about 4 of them wrong; 2 in the second, both right.
 
-**Not done in step 1.** Files (step 2). A Telegram test. A person's price cannot be entered in the staff bot: for an article or a practice
+**Not done in step 1.** Files (done in #99). A Telegram test. A person's price cannot be entered in the staff bot: for an article or a practice
 report the admin answers the client by hand, as before.
 
-## 98. «60% (сервис не указан)» is priced as if no originality were needed — FIXED in the new loop 2026-12-26; OPEN in `pricing.py`
+## 98. «60% (сервис не указан)» is priced as if no originality were needed — FIXED 2026-12-26 (offline tests, not deployed)
 
 `pricing._parse_percent` looks for words such as «не указан» or «без треб» before it looks for a number, so «60% (сервис проверки не указан)»
 gives the price without originality: a курсовая costs 6000 ₽ instead of 7000 ₽, a реферат 2500 ₽ instead of 4500 ₽. Seen three times on the
-real model in the #97 comparison. The new loop stores only the percent in this case (`one_loop._clean_originality`). The old code can still
-write such a value. Proposed: a number wins over the words. Not changed: `pricing.py` needs the owner's yes (AGENTS.md, rule 6).
+real model in the #97 comparison. Fixed in `pricing._parse_percent` with the owner's yes: a named
+percent always counts, whatever words stand next to it. Without a number («не важно», «без требований») nothing changes. Effect on live
+orders: only those whose originality has both a number and such words; they get the normal price when the price is next counted.
+
+## 99. Client files go through the new loop — BUILT 2026-12-26 (offline tests and real models, switched off, not deployed)
+
+Step 2 of #97. With `ONE_LOOP` on, nothing reaches the old code any more. `bot/client_files.py`:
+
+- A file is described once, when it comes: guidelines (`_read_files`, one retry), receipt (`analyze_payment_screenshot`) or a picture. The
+  description stays with the client's message (`files`), so later turns see it.
+- One open order: the file is its own. Several: the model says which one (`file_for_order`); until then the file is held (`?held`, #55).
+- `payment_sent` accepts a receipt without words when its sum is the sum due, or the total of all orders that wait. Another sum is refused.
+- A picture that is surely not a receipt (guidelines photographed while the prepayment is awaited) can go back to the order's files.
+  Receipts still never reach writers (#11).
+- A file for an order a writer already works on calls an admin: nobody else would tell the writer.
+
+Also changed after the first round: reasons for `call_person` are a fixed list; "insists" is asked back once per turn; showing a part is refused
+by code until the work is ready; the price message is four lines (median 42 → 25 words); refusals are logged (`refused`).
+
+Real models, about `$0.23` (all of #97 so far: about `$0.47`). New chats 51–60, written before the first run: first run 11 of 16, 4 more
+did not finish (the computer ran out of memory); after fixes 19 of 20. Final run, all 42 chats once: 42 of 42, 10 admin calls, all needed,
+$0.0004 and 4.8 s per message. The chats were used for fixing, so this is not proof on unseen ones.
+
+**Known limits.** Photos of guidelines are not read. A file that comes while the chat is paused is read after «▶️ Включить бота»; a picture
+that came while a payment was awaited goes to an admin. If the receipt check itself fails, the client's words decide, as before (#30).
+
+## 100. The receipt check often failed silently and took today's date for the future — FIXED 2026-12-26 (offline tests, not deployed)
+
+Affects the current bot too. The model often wraps its JSON in a code block; `analyze_payment_screenshot` could not parse it, returned an
+error, and the payment was noted on the client's word: a receipt for 2000 ₽ passed as 3500 ₽ in a test. In 4 of 6 trial calls the answer was lost.
+The model also did not know today's date and called good receipts fake. Now the JSON is taken out of the block, the prompt has the date, and
+another sum or an unknown bank is no reason for `looks_valid: false` (the code compares the sum). Effect: the old code will now ask for a
+proper receipt once in cases it used to let through, as #30 intended.
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -4794,4 +4825,5 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #95 built 2026-12-25 (offline tests 1006/1006, not deployed): the payment stage in the general loop, behind the same switch.
 #95 deployed 2026-12-25 (38ea152 at 22:05 MSK, the answer after «▶️ Включить бота» 5295c8c at 22:24 MSK; one test chat): an essay order went through a partial final payment, the resume answer, the rest and the file, no errors in the log.
 #96 built 2026-12-25 (offline tests 1040/1040, not deployed): collecting the order details in the general loop, behind the same switch.
-#97 step 1 built 2026-12-26 (switched off, not deployed): `bot/one_loop.py` takes every text message; rules in `docs/irina-rules.md`. #98 open.
+#97 step 1 built 2026-12-26 (switched off, not deployed): `bot/one_loop.py` takes every text message; rules in `docs/irina-rules.md`.
+#98, #99 and #100 fixed or built 2026-12-26 (offline tests 1103/1103, not deployed): originality percent in the price, client files in the new loop, the receipt check.

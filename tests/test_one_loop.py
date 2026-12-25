@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from bot import agent, ai_client, control_bot, db, one_loop, pricing, scheduler  # noqa: E402
 from test_multi_order_agent import CHAT, COURSE, ESSAY, MultiHarness  # noqa: E402
-from test_tool_skip_guards import text_resp, tool_resp  # noqa: E402
+from test_tool_skip_guards import FakeEvent, text_resp, tool_resp  # noqa: E402
 
 REQUISITES = {"phone": "+79990000000", "bank": "Тестбанк", "recipient": "Тест Т."}
 PAY = "3500 ₽ на +79990000000, Тестбанк, Тест Т. Пришлите, пожалуйста, чек"
@@ -66,14 +66,11 @@ class Switch(Harness):
         with mock.patch.object(agent, "ONE_LOOP", "off"):
             self.assertFalse(agent._one_loop_enabled(CHAT))
 
-    async def test_files_and_paused_chats_do_not_reach_it(self):
+    async def test_files_reach_it_and_paused_chats_do_not(self):
         self.course("collecting", price=None)
         with mock.patch.object(one_loop, "handle") as handle:
-            event = SimpleNamespace(chat_id=CHAT)
-            with mock.patch.object(agent, "_read_files", side_effect=RuntimeError("old path")), self.assertRaises(RuntimeError):
-                from test_tool_skip_guards import FakeEvent
-                await agent._process_message("irina", "Ирина", FakeEvent(), "вот [Клиент прислал файл: a.docx]", ["a.docx"])
-            handle.assert_not_called()
+            await agent._process_message("irina", "Ирина", FakeEvent(), "вот [Клиент прислал файл: a.docx]", ["a.docx"])
+            self.assertEqual(handle.call_args.kwargs["files"], ["a.docx"])
         self.course(paused=True)
         event, _ = await self.run_turn("привет")
         self.assertEqual((event.sent, self.calls), ([], []))
@@ -118,6 +115,12 @@ class Conversation(Harness):
         self.assertEqual({o["order_id"]: o["status"] for o in db.list_chat_orders("irina", CHAT)},
                          {"A": "awaiting_prepayment", "B": "quoted"})
 
+    async def test_ready_to_pay_again_gets_the_same_details(self):
+        self.course("awaiting_prepayment", prepaid_amount=3500)
+        _, session = await self.run_turn("сейчас оплачу", act("request_prepayment", "сейчас оплачу"), text_resp(PAY), says())
+        self.assertEqual(self.results(session)[0][1]["pay_now"], 3500)
+        self.assertEqual(session["status"], "awaiting_prepayment")
+
     async def test_words_the_client_did_not_say(self):
         self.course()
         _, session = await self.run_turn("подумаю", act("request_prepayment", "согласна"), text_resp("Хорошо, подумайте"), says())
@@ -150,8 +153,31 @@ class Price(Harness):
                 self.order("A", {k: v for k, v in COURSE.items() if k != "originality"}, "collecting", focus="A")
                 _, session = await self.run_turn("60 наверное", act("save_details", "60 наверное", originality=value),
                                                  act("count_price"), text_resp("Стоимость 7000 ₽"), says())
-                self.assertEqual((session["price"], session["collected"]["originality"]), (7000, "60%"))
-        self.assertEqual(one_loop._clean_originality("70%, Антиплагиат.ВУЗ"), "70%, Антиплагиат.ВУЗ")
+                self.assertEqual((session["price"], session["collected"]["originality"]), (7000, value))
+                self.assertEqual(pricing._parse_percent(value), 60)
+        for value in ("не важно", "без требований", "не указана", "любая", "нет", ""):
+            self.assertIsNone(pricing._parse_percent(value))
+
+    async def test_nothing_to_show_before_the_work_is_ready(self):
+        """Просьба посмотреть часть до предоплаты ставила чат на паузу (сравнение 2026-12-26)."""
+        self.course()
+        event, session = await self.run_turn("можно сначала кусочек?", tool_resp("call_person", {"why": "show_part", "reason": "часть"}),
+                                             text_resp("Когда будет готова, часть покажем до доплаты"), says())
+        self.assertEqual((len(event.sent), session["paused"]), (1, False))
+        self.course("awaiting_final_payment", prepaid_amount=3500)
+        _, session = await self.run_turn("можно кусочек?", tool_resp("call_person", {"why": "show_part", "reason": "часть"}),
+                                         text_resp("Уточню и вернусь к Вам"), says(comes_back=True))
+        self.assertTrue(session["paused"])
+
+    async def test_person_for_insisting_is_asked_twice(self):
+        """Вторую, другую просьбу об оплате она отдавала человеку вместо отказа (сравнение 2026-12-26)."""
+        self.course()
+        call = {"why": "insists", "reason": "хочет 30%"}
+        _, session = await self.run_turn("а если 30%?", tool_resp("call_person", call), text_resp("Предоплата только 3500 ₽"), says())
+        self.assertFalse(session["paused"])
+        _, session = await self.run_turn("спросите руководителя", tool_resp("call_person", call), tool_resp("call_person", call),
+                                         text_resp("Уточню и вернусь к Вам"), says(comes_back=True))
+        self.assertTrue(session["paused"])
 
     async def test_guess_is_not_no_originality(self):
         """«Поставьте обычную» записалось как «без требований»: цена 6000 вместо 7000 (сравнение 2026-12-26)."""

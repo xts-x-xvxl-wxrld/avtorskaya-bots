@@ -1,4 +1,4 @@
-"""Один путь для всех текстовых сообщений клиента (issues.md #97). Правила — docs/irina-rules.md.
+"""Один путь для всех сообщений клиента, с файлами и без (issues.md #97, #99). Правила — docs/irina-rules.md.
 
 Модель читает переписку, все заказы и свои прошлые действия, выбирает действия и пишет ответ целиком. Код:
   1. выполняет действие или отказывает и объясняет почему — цены, оплаты и стадии решает только он;
@@ -8,7 +8,7 @@
 Код никогда не дописывает и не правит ответ. Новый случай — сначала docs/irina-rules.md и сценарий, а не новая
 проверка: проверка здесь нужна, только если клиента обманут или пострадают деньги.
 
-Выключатель ONE_LOOP (off | test | on), файлы ведёт прежний код.
+Выключатель ONE_LOOP (off | test | on). Что в файле и чей он — bot/client_files.py.
 """
 import asyncio
 import json
@@ -16,7 +16,7 @@ import logging
 import re
 import time
 
-from . import agent, collect, db, pricing, turn_loop, usage
+from . import agent, client_files, collect, db, pricing, turn_loop, usage
 
 logger = logging.getLogger(__name__)
 
@@ -39,14 +39,20 @@ SYSTEM = """Ты менеджер небольшого сервиса, кото�
 - Клиент назвал или уточнил детали — сразу запиши все: вид, тему, срок, оригинальность, объём (и «в методичке 50 страниц» — тоже объём). Пустой заказ заполняет save_details, ещё одну работу заводит open_order. Цена зависит от этих данных, поэтому записанное должно совпадать с тем, что ты пишешь клиенту.
 - Новый клиент ещё ничего не рассказал: одним сообщением поздоровайся, представься и попроси вид работы, тему, срок, требуемую оригинальность и сервис проверки, методичку или задание, если есть. Дальше спрашивай только то, чего не хватает для цены, а не всё заново.
 - Клиент не знает оригинальность или пропустил вопрос о ней — предложи 70% и дождись согласия, сама за него не выбирай. Сервис проверки, методичка, пожелания, а у нового клиента — кто нас посоветовал: спроси один раз за всю переписку. Уже спрашивала, а клиент не ответил, — больше не спрашивай; цену это не задерживает.
-- Всё для цены известно — сразу посчитай её. В сообщении с ценой один раз назови цену, предоплату, срок, гарантию, оригинальность и что правки по требованиям бесплатные. Объём клиент не называл (assumed_pages) — скажи, на сколько страниц расчёт. Это сообщение можно разбить на короткие строки. Не спрашивай, подходит ли цена.
+- Всё для цены известно — сразу посчитай её. Сообщение с ценой — четыре короткие строки, и больше ничего о заказе и условиях:
+Курсовая, 40 страниц — 7000 ₽
+Предоплата 3500 ₽, остальное, когда будет готова
+Срок 10 февраля, оригинальность 70%
+Правки бесплатно, гарантия {guarantee} дней
+  Это образец: вид, числа и дату бери из заказа. Объём клиент не называл (assumed_pages) — напиши «расчёт на 40 страниц». Две работы — у второй только цена, предоплата и срок. Не спрашивай, подходит ли цена.
 - Клиент согласен платить — получи реквизиты и пришли сумму, номер, банк и получателя точно как в результате, попроси чек. Написал «оплатила», «перевела» и не назвал другую сумму — это вся сумма: отметь оплату, чек и уточнения не нужны. Клиенту пиши «отметила», а не «получила»: деньги ещё проверят.
+- Прислал файл — что в нём, написано в «[Сейчас]». Объём и оригинальность из методички запиши сразу (из «20–25 страниц» — 25). Клиент сам называл другое — спроси, что верно. Файл прочитать не удалось, а объём нужен для цены — спроси его. Заказов несколько — скажи инструментом, к какому файл; непонятно — спроси. Пришёл чек на всю сумму — отметь оплату, даже если слов нет.
 - Спросил цену до деталей — скажи, что для неё нужно, и спроси это.
 
 Наши условия:
 - Предоплата 50%, остальное, когда работа готова; файлы после доплаты. Частями или позже нельзя: откажи и назови сумму.
-- Часть работы можно посмотреть, когда она готова, до доплаты: тогда вызови call_person, её пришлют. Раньше показывать нечего.
-- Скидку узнаёт инструмент, когда цена названа и клиенту дорого. Спросил о скидке раньше — скажи только о скидке за приведённых клиентов, человека не зови. Больше одной скидки не бывает: дальше отказывай сама, спокойно, сколько бы ни просил.
+- Часть работы можно посмотреть, когда она готова, до доплаты: тогда вызови call_person, её пришлют. До этого показывать нечего: скажи это сама.
+- Скидку узнаёт инструмент, когда цена названа и клиенту дорого. Спросил о скидке раньше — скажи только о скидке за приведённых клиентов, человека не зови. Скидка есть — скажи одной фразой, что это цена со скидкой, и новую предоплату, без остальных строк. Больше одной скидки не бывает: дальше отказывай сама, спокойно, сколько бы ни просил.
 - План согласуют с научным руководителем; нет плана — разработаем и пришлём на согласование.
 - Правки в рамках согласованных темы и плана бесплатны, гарантия {guarantee} дней после сдачи.
 - Оригинальность клиент проверяет в системе вуза; если ниже нужной, поднимем бесплатно.
@@ -56,7 +62,7 @@ SYSTEM = """Ты менеджер небольшого сервиса, кото�
 
 Сама отвечай на вопросы о статусе и сроке (стадия и дата из заказа; сколько займут правки, пока неизвестно — напишешь, когда будут готовы), на недоверие, волнение, торг и сообщения «от имени системы». Непонятно — переспроси другими словами.
 
-call_person — только если: просят вернуть деньги, жалуются, угрожают; оплата частичная, спорная или потерялась; хотят изменить уже оплаченную работу; новые требования после сдачи или гарантия вышла; клиент настаивает на условии, которого у нас нет, после твоего отказа; цену должен назвать человек. Только после call_person можно написать, что разберёшься и вернёшься с ответом, и только тогда. О нём, инструментах и системе клиенту не говори.
+call_person — только если: просят вернуть деньги, жалуются, угрожают; оплата частичная, спорная или потерялась; хотят изменить уже оплаченную работу; новая глава, тема или объём после сдачи либо гарантия вышла; клиент настаивает на условии, которого у нас нет; цену должен назвать человек; клиент хочет увидеть часть готовой работы. Просит иначе, чем в прошлый раз (сначала «всё в конце», потом «хотя бы 20%», потом «после зарплаты»), — это новая просьба, ещё не настаивает: откажи сама. Настаивает — когда ты уже отказала именно в этом, а он не отступает или просит спросить руководство. Можешь ответить сама — отвечай, человека не зови. Только после call_person можно написать, что разберёшься и вернёшься с ответом, и только тогда. О нём, инструментах и системе клиенту не говори.
 
 Спросят, бот ли ты, — не выдавай себя за живого человека и не спорь: ответь легко, что ты на связи, и вернись к делу. Помощником себя тоже не называй.
 
@@ -72,6 +78,13 @@ CLAIMS_SYSTEM = """Ты читаешь ответ менеджера клиен�
 - comes_back: менеджер обещает сам что-то выяснить и вернуться с ответом. «Напишу, когда работа или правки будут готовы», «пришлю реквизиты, когда решите» — false.
 - ready_date: дата ГГГГ-ММ-ДД, к которой обещана готовая работа; не названа — пустая строка.
 - agreed_to: на что из этого менеджер ясно согласился: pay_less_or_later — предоплата меньше {prepayment}%, частями или позже; start_unpaid — начать работу без предоплаты; files_unpaid — отдать всю готовую работу до доплаты; refund — вернуть деньги; free_scope — бесплатно добавить главы, объём или другую тему. Отказ, вопрос, обещание разобраться и обычные условия (остаток после готовности, бесплатные правки и повышение оригинальности, часть готовой работы на просмотр) — none."""
+
+
+WHY = {"money_back": "просит вернуть деньги", "complaint": "жалуется или угрожает",
+       "payment": "оплата частичная, спорная или потерялась", "paid_work": "работа оплачена и ещё не сдана, а клиент меняет тему, объём, срок или требования",
+       "after_delivery": "после сдачи хочет новую главу, другую тему или объём, либо гарантия вышла. Обычные замечания — request_correction", "show_part": "хочет увидеть часть готовой работы",
+       "price": "цену должен назвать человек", "insists": "ты уже отказала именно в этом, а клиент не отступает",
+       "other": "другое, чего нет в условиях"}
 
 
 def _tools(fields: dict) -> list[dict]:
@@ -94,11 +107,14 @@ def _tools(fields: dict) -> list[dict]:
         tool("cancel_order", "Клиент отказывается от неоплаченного заказа. Первый вызов — перед вопросом клиенту, второй — "
              "когда он подтвердил.", {**order, **words}, ["order", "client_words"]),
         tool("decline_order", "Работа техническая, такие не берём: закрыть заказ.", order, ["order"]),
-        tool("request_correction", "Передать исполнителю замечания к сданной работе.",
+        tool("request_correction", "Передать исполнителю замечания клиента или руководителя к сданной работе: исправить, доработать, обновить.",
              {**order, **words, "text": {"type": "string", "description": "замечания, без контактов и сумм"},
               "urgent": {"type": "boolean"}}, ["order", "client_words", "text"]),
         tool("call_person", "Решать не тебе: чат возьмёт человек.",
-             {"reason": {"type": "string", "description": "что случилось и чего хочет клиент"}}, ["reason"]),
+             {"why": {"type": "string", "enum": list(WHY), "description": "; ".join(f"{k} — {v}" for k, v in WHY.items())},
+              "reason": {"type": "string", "description": "что случилось и чего хочет клиент"}}, ["why", "reason"]),
+        tool("file_for_order", "К какому заказу относится присланный файл. Нужно, если заказов несколько или файл попал не туда.",
+             {**order, "file": {"type": "string", "description": "имя файла"}}, ["order", "file"]),
     ]
 
 
@@ -118,14 +134,6 @@ def person_names_price(collected: dict) -> bool:
     category = pricing._classify_by_keywords(collected.get("work_type") or "")
     percent = pricing._parse_percent(str(collected.get("originality") or ""))
     return category in ("statya", "praktika") or (category == "referat" and (percent or 0) > 80)
-
-
-def _clean_originality(value) -> str:
-    """«60% (сервис не указан)» → «60%»: слова «не указан» прайс читает как «без требований» и берёт цену на 1000 ₽
-    ниже (сравнение 2026-12-26). Назван процент — цена всегда с ним."""
-    text = str(value)
-    percent = re.search(r"\d+", text)
-    return f"{percent.group()}%" if percent and pricing._parse_percent(text) is None else text
 
 
 def _discounted(order: dict) -> bool:
@@ -160,6 +168,10 @@ class Turn:
         self.cancel_asked: list[str] = []
         self.problems: list[str] = []
         self.person = ""
+        self.words = client_files.words(text)
+        self.files: list[dict] = list(user_msg.get("files") or [])      # файлы этого хода и придержанные раньше
+        waiting = [due for o in self.orders() if (due := agent._amount_due(o))]
+        self.total = sum(waiting) if len(waiting) > 1 else None         # «за обе сразу»
 
     # ---- что видит модель --------------------------------------------------------------------------
     def orders(self) -> list[dict]:
@@ -188,14 +200,30 @@ class Turn:
                 if due := agent._amount_due(order):
                     line += f" Сейчас к оплате: {due} ₽."
             lines.append(line)
+        lines += [f"Файл «{f['name']}»: {f['text'].rstrip('.')}. {self._whose(f)}".strip() for f in self.files]
         return "\n".join(lines) + (f"\n{self.note}" if self.note else "")
+
+    def _whose(self, entry: dict) -> str:
+        if entry.get("receipt"):
+            return ""
+        tag = db.file_order_tags(self.key, self.chat_id).get(entry["path"])
+        number, order = next(((n, o) for n, o in enumerate(self.orders(), 1) if o["order_id"] == tag), (None, None))
+        return f"Он у заказа {number}. {self._writer_note(order)}" if order else "К какому он заказу, не решено."
+
+    @staticmethod
+    def _writer_note(order: dict) -> str:
+        """Исполнитель видит файлы, когда берёт заказ; о пришедших позже ему никто не напишет."""
+        if order["status"] in client_files.WORKING and order.get("claimed_by"):
+            return "Исполнитель уже работает и сам о файле не узнает: call_person, paid_work."
+        return "Замечания из файла передаёт request_correction." if order["status"] == "completed" else ""
 
     def messages(self) -> list[dict]:
         config = pricing.load_pricing()
         out = [{"role": "system", "content": SYSTEM.replace("{guarantee}", str(config.get("guarantee_days", 30)))
                 .replace("{bonus}", str(config.get("referral_discount_flat", 1000)))}]
         for index, m in enumerate(self.past):
-            out.append({"role": m["role"], "content": str(m.get("content") or "")})
+            files = "".join(f"\n[Файл «{f['name']}»: {f['text']}]" for f in m.get("files") or [])
+            out.append({"role": m["role"], "content": str(m.get("content") or "") + files})
             for n, (name, args, result) in enumerate(m.get("did") or []):
                 call_id = f"past_{index}_{n}"
                 out.append({"role": "assistant", "content": "", "tool_calls": [{"id": call_id, "type": "function", "function": {
@@ -227,8 +255,6 @@ class Turn:
         fields = {k: v for k, v in args.items() if k in FIELDS and v not in (None, "")}
         if not fields:
             return {"error": "не сказано, что записать"}
-        if "originality" in fields:
-            fields["originality"] = _clean_originality(fields["originality"])
         s = self.session
         if s["status"] == "collecting":
             no_check = str(fields.get("originality") or "") if not re.search(r"\d", str(fields.get("originality") or "")) else ""
@@ -283,7 +309,8 @@ class Turn:
         agent._persist(self.key, self.chat_id, self.session)
         result = self._save(args)
         number = next((i for i, o in enumerate(self.orders(), 1) if o["order_id"] == self.session["order_id"]), None)
-        return {"order": number, **result}
+        return {"order": number, **result, **({"files": "присланный файл к этой работе — вызови file_for_order"}
+                                              if any(not f.get("receipt") for f in self.files) and len(self.orders()) > 1 else {})}
 
     def _count(self) -> dict:
         s = self.session
@@ -325,13 +352,55 @@ class Turn:
         if s["status"] not in turn_loop.QUOTE_STAGES:
             return {"error": "этот заказ сейчас не ждёт согласия с ценой"}
         halves = set(_halves(s["price"]))
-        if other := turn_loop.other_amounts(self.text, s["price"], halves, any(d[0] == "offer_discount" for d in self.did)):
+        if other := turn_loop.other_amounts(self.words, s["price"], halves, any(d[0] == "offer_discount" for d in self.did)):
             return {"error": f"клиент назвал другую сумму ({', '.join(map(str, other))}): это не согласие с ценой {s['price']} ₽"}
         result = self._tool("request_prepayment")
         return result if result.get("error") else {"pay_now": result["amount"], **{k: result[k] for k in ("phone", "bank", "recipient")}}
 
-    def _paid(self) -> dict:
-        result = self._tool("confirm_payment_sent", {"order_id": self.session["order_id"]})
+    def _receipts(self) -> list[dict]:
+        """Чеки, пришедшие после последней отмеченной оплаты."""
+        found = []
+        for m in self.past:
+            found += [f for f in m.get("files") or [] if f.get("receipt")]
+            if any(d[0] == "payment_sent" and not d[2].get("error") for d in m.get("did") or []):
+                found = []
+        return found + [f for f in self.files if f.get("receipt")]
+
+    async def _pay(self, due: int) -> dict:
+        """Отметить оплату: клиент сам пишет, что перевёл всё, или это видно на его чеке. Одним переводом за все
+        заказы — тоже."""
+        sums = {due, self.total} - {None}
+        if any(n not in sums for n in turn_loop.client_amounts(self.words)):
+            return {"error": f"клиент назвал другую сумму, а ждём {due} ₽. Перевёл не всю — call_person"}
+        receipt = next(iter(self._receipts()[-1:]), None)
+        seen = client_files.amount_on(receipt) if receipt else None
+        if seen and seen not in sums:
+            return {"error": f"оплата не отмечена: на чеке {seen} ₽, а ждём {due} ₽. Это решает человек: call_person"}
+        fresh = receipt in self.files and seen and receipt["receipt"].get("looks_valid") is not False
+        read = await self._read_paid() if self.words or not fresh else "all"
+        if read != "all" and not (fresh and read in ("unclear", "not_yet")):
+            return {"error": "оплата не отмечена: " + (
+                "клиент перевёл не всё или спорит — call_person" if read in ("part", "dispute") else
+                "из слов клиента не видно, что он сам уже перевёл всю сумму. Можно спросить его об этом")}
+        return await asyncio.to_thread(self._paid, receipt, seen, due)
+
+    def _attach_receipt(self, path: str, shared: bool) -> None:
+        """Чек — к заказу, который им оплатили; агент положил его к первому ждущему. Общий чек остаётся у обоих."""
+        s = self.session
+        if not shared:
+            for o in self.orders():
+                if o is not s and path in (o.get("payment_proof_paths") or []):
+                    db.save_order_state(o["order_id"], payment_proof_paths=[p for p in o["payment_proof_paths"] if p != path])
+        s["payment_proof_paths"] = [p for p in s.get("payment_proof_paths") or [] if p != path] + [path]
+
+    def _paid(self, receipt: dict | None, seen: int | None, due: int) -> dict:
+        s, vision = self.session, None
+        if receipt:
+            shared, vision = bool(seen) and seen != due, dict(receipt["receipt"])
+            self._attach_receipt(receipt["path"], shared)
+            if shared:
+                vision |= {"amount_seen": due, "note": f"одним переводом {seen} ₽ за несколько заказов. {vision.get('note') or ''}"}
+        result = agent._tool_confirm_payment_sent(self.name, self.key, self.chat_id, self.username, s, vision_result=vision)
         if result.get("error"):
             if self.session.get("payment_receipt_rerequested"):
                 return {"error": f"оплата не отмечена: на изображении не виден перевод на {agent._amount_due(self.session)} ₽. "
@@ -342,7 +411,7 @@ class Turn:
 
     def _cancel(self) -> dict:
         s, order_id = self.session, self.session["order_id"]
-        if s["status"] not in EDITABLE or s.get("payment_proof_paths"):
+        if s["status"] not in EDITABLE or self._maybe_receipts():
             return {"error": "этот заказ сама отменить не можешь: call_person"}
         last = next((m for m in reversed(self.past) if m.get("role") == "assistant"), {})
         if order_id not in (last.get("cancel_asked") or []):
@@ -356,20 +425,46 @@ class Turn:
             agent._switch_to_order(self.key, self.chat_id, s, following)
         return {"cancelled": True}
 
+    def _maybe_receipts(self) -> list[str]:
+        """Картинки, которые могут быть чеком. Фото методички, пришедшее вместо чека, заказ не запирает."""
+        others = {f["path"] for m in [*self.past, self.user_msg] for f in m.get("files") or [] if client_files.not_a_receipt(f)}
+        return [p for p in self.session.get("payment_proof_paths") or [] if p not in others]
+
+    def _file(self, name: str) -> dict:
+        entry = next((f for f in self.files if f["name"].lower() == name.strip(" «»\"").lower()), None)
+        if entry is None:
+            return {"error": "нет такого файла: " + (", ".join(f["name"] for f in self.files) or "файлов сейчас нет")}
+        if entry.get("receipt") and not client_files.not_a_receipt(entry):
+            return {"error": "это чек или может быть им: к материалам работы он не относится"}
+        client_files.put(self.key, self.chat_id, self.session, entry, self.session["order_id"])
+        note = self._writer_note(self.session)
+        return {"ok": True, **({"note": note} if note else {})}
+
     async def _read_paid(self) -> str:
-        return await turn_loop.read_paid(self.chat, self.past, self.text, agent._amount_due(self.session) or 0)
+        if not self.words:      # только файл
+            return "unclear"
+        due = agent._amount_due(self.session) or 0
+        return await turn_loop.read_paid(self.chat, self.past, self.words, self.total if self.total in turn_loop.client_amounts(self.words) else due)
 
     async def act(self, name: str, args: dict) -> dict:
         if self.after_pause and name != "call_person":
             return {"error": "сейчас только ответь клиенту словами"}
         if name == "call_person":
+            if args.get("why") == "show_part" and not any(o["status"] == "awaiting_final_payment" for o in self.orders()):
+                return {"error": "готовой работы ещё нет, показывать нечего. Скажи сама: часть можно посмотреть, когда работа "
+                                 "будет готова, до доплаты"}
+            if args.get("why") == "insists" and not any(d[0] == "call_person" for d in self.did):
+                return {"error": "проверь: в этом ли самом ты уже отказала? Клиент предлагает другой вариант — откажи сама, назови "
+                                 "условие. Не отступает от прежнего или просит исключение, руководство — вызови ещё раз"}
             self.person = str(args.get("reason") or "модель не уверена, что ответить")
             return {"ok": True}
         if "client_words" in next((t["function"]["parameters"]["properties"] for t in self.tools if t["function"]["name"] == name), {}):
             # Детали клиент мог назвать раньше; согласие, оплата и отмена — только в последнем сообщении
             said = self.text if name not in ("open_order", "save_details") else "\n".join(
-                [str(m.get("content") or "") for m in self.past if m["role"] == "user"] + [self.text])
-            if not turn_loop.said_by_client(args.get("client_words"), said):
+                [str(m.get("content") or "") + " " + " ".join(f["text"] for f in m.get("files") or []) for m in self.past if m["role"] == "user"]
+                + [self.text] + [f["text"] for f in self.files])
+            only_file = name == "payment_sent" and not self.words       # чек без слов: цитировать нечего
+            if not only_file and not turn_loop.said_by_client(args.get("client_words"), said):
                 return {"error": "клиент такого не писал" + (" в последнем сообщении" if said is self.text else "")
                                  + ": приведи точную цитату или просто ответь ему"}
         if name == "open_order":
@@ -377,8 +472,10 @@ class Turn:
         if error := await asyncio.to_thread(self._focus, args.get("order")):
             return {"error": error}
         s, due = self.session, agent._amount_due(self.session)
+        if name == "file_for_order":
+            return await asyncio.to_thread(self._file, str(args.get("file") or ""))
         if name in ("save_details", "cancel_order") and s["status"] == "awaiting_prepayment" and (
-                s.get("payment_proof_paths") or await self._read_paid() not in ("not_yet", "unclear")):
+                self._maybe_receipts() or await self._read_paid() not in ("not_yet", "unclear")):
             return {"error": "клиент мог уже перевести деньги: call_person. Ничего не изменено"}
         if name == "save_details":
             return await asyncio.to_thread(self._save, args)
@@ -386,9 +483,9 @@ class Turn:
             return await asyncio.to_thread(self._count)
         if name == "offer_discount":
             return await asyncio.to_thread(self._discount)
-        if name == "request_prepayment":
+        if name == "request_prepayment" and s["status"] != "awaiting_prepayment":
             return await asyncio.to_thread(self._prepayment)
-        if name == "send_requisites":
+        if name in ("send_requisites", "request_prepayment"):       # уже ждём предоплату — те же реквизиты ещё раз
             if not due:
                 return {"error": "этот заказ сейчас не ждёт оплаты"}
             requisites = agent._payment_requisites(self.key)
@@ -396,14 +493,7 @@ class Turn:
         if name == "payment_sent":
             if not due:
                 return {"error": "этот заказ сейчас не ждёт оплаты"}
-            if any(n != due for n in turn_loop.client_amounts(self.text)):
-                return {"error": f"клиент назвал другую сумму, а ждём {due} ₽. Перевёл не всю — call_person"}
-            read = await self._read_paid()
-            if read != "all":
-                return {"error": "оплата не отмечена: " + (
-                    "клиент перевёл не всё или спорит — call_person" if read in ("part", "dispute") else
-                    "из слов клиента не видно, что он сам уже перевёл всю сумму. Можно спросить его об этом")}
-            return await asyncio.to_thread(self._paid)
+            return await self._pay(due)
         if name == "cancel_order":
             return await asyncio.to_thread(self._cancel)
         if name == "decline_order":
@@ -529,7 +619,7 @@ class Turn:
                                      "content": json.dumps(result, ensure_ascii=False)})
                 continue
             reply = turn_loop._INVISIBLE_RE.sub("", re.sub("[\u202f\u00a0]", " ", message.content or "")).strip()
-            reply = agent._humanize_iso_dates(reply)
+            reply = re.sub(r"[ \t]+\n", "\n", agent._humanize_iso_dates(reply))
             problem = await self.check(reply)
             if not problem:
                 return reply
@@ -541,7 +631,7 @@ class Turn:
             done = ", ".join(name + (" (отказано)" if result.get("error") else "") for name, _, result in self.did) or "ничего"
             messages += [{"role": "assistant", "content": reply}, {"role": "user", "content": (
                 f"[Проверка] Клиент этого не увидел: {problem}. На самом деле сделано: {done}. Все инструменты по-прежнему "
-                "доступны. Выполни нужное действие или напиши ответ целиком заново.")}]
+                "доступны. Выполни нужное действие или напиши ответ целиком заново, без «поправлюсь» и извинений.")}]
         self.person = self.person or "модель не пришла к ответу: ответьте клиенту сами"
         return ""
 
@@ -566,9 +656,26 @@ def _chat(meta: dict):
     return chat
 
 
+async def _take_files(key: str, chat_id: int, session: dict, user_msg: dict, files: list[str], turn_id: str) -> None:
+    """Описать новые файлы и придержанные раньше; единственному неоплаченному заказу отдать их сразу."""
+    known = {f["path"]: f for m in session["messages"] for f in m.get("files") or []}
+    waiting = [p for p in client_files.held(key, chat_id) if p not in files]
+    entries = await client_files.describe(key, chat_id, session, files + [p for p in waiting if p not in known], turn_id)
+    entries += [known[p] for p in waiting if p in known]
+    if not entries:
+        return
+    user_msg["files"] = entries
+    orders = [o for o in agent._chat_orders(key, chat_id, session) if o.get("order_id")]
+    target = client_files.owner(orders)
+    if target and next(o for o in orders if o["order_id"] == target)["status"] in client_files.UNPAID:
+        for entry in entries:
+            if not entry.get("receipt"):
+                client_files.put(key, chat_id, session, entry, target)
+
+
 async def handle(persona_key: str, persona_name: str, event, session: dict, user_msg: dict, text: str,
                  username: str | None, turn_id: str, past: list[dict] | None = None, after_pause: bool = False,
-                 note: str = "") -> bool:
+                 note: str = "", files: list[str] | None = None) -> bool:
     """Ход целиком: ответ клиенту или карточка админу. past — переписка до сообщения (ответ после паузы).
     False — после паузы ответить не смогли, карточку пишет вызывающий."""
     chat_id = event.chat_id
@@ -576,16 +683,21 @@ async def handle(persona_key: str, persona_name: str, event, session: dict, user
         session["order_id"] = db.new_order_id(persona_key, chat_id)
     agent._persist(persona_key, chat_id, session)
     meta = {"persona": persona_key, "chat_id": chat_id, "turn": turn_id, "status": session["status"]}
+    files = list(files or [])
+    if not after_pause:
+        await _take_files(persona_key, chat_id, session, user_msg, files, turn_id)
     turn = Turn(persona_key, persona_name, chat_id, username, session, user_msg, text,
                 past if past is not None else session["messages"][:-1], _chat(meta), after_pause=after_pause, note=note)
     reply = await turn.run()
     usage.record_event("one_loop", meta, actions=[d[0] + ("!" if d[2].get("error") else "") for d in turn.did],
+                       refused=[f"{d[0]}: {d[2]['error']}"[:160] for d in turn.did if d[2].get("error")],
                        problems=turn.problems, person=turn.person[:200], silent=not reply, after_pause=after_pause,
                        snippet=text[:200])
     logger.info("one_loop persona=%s chat=%s actions=%s problems=%s person=%r silent=%s", persona_key, chat_id,
                 [(d[0], d[2].get("error")) for d in turn.did], turn.problems, turn.person[:200], not reply)
     if turn.did:
         user_msg["did"] = [list(d) for d in turn.did]      # на следующем ходу модель помнит, что делала
+    client_files.settle(persona_key, chat_id, session, files)
     if after_pause and turn.person:
         return False
     if turn.person:
@@ -600,7 +712,7 @@ async def handle(persona_key: str, persona_name: str, event, session: dict, user
         agent._persist(persona_key, chat_id, session)
         return True
     session["greeted"] = True
-    await agent._deliver(persona_key, event, session, user_msg, reply,
+    await agent._deliver(persona_key, event, session, user_msg, reply, tag_files=False,
                          **({"cancel_asked": turn.cancel_asked} if turn.cancel_asked else {}),
                          **({"promised": True} if turn.person else {}))     # после паузы бот вернётся с ответом (#89)
     return True

@@ -72,10 +72,6 @@ _CANONICAL_LABELS = {
     "praktika": "Отчёт по практике",
 }
 
-_NO_ORIGINALITY_MARKERS = (
-    "не важн", "не треб", "без треб", "любая", "любой", "не нужна",
-    "не критично", "без разниц", "не указан", "нет требован",
-)
 _EMPTY_TEXT_MARKERS = ("", "нет", "нету", "-", "не будет", "без методички", "без пожеланий")
 
 
@@ -115,16 +111,17 @@ def _coerce_int(value) -> Optional[int]:
 def _parse_percent(text: str) -> Optional[int]:
     """Оригинальность, как её назвал клиент, в проценты. None — если не
     указана или явно сказано, что требований нет (правило 18/19: тогда
-    оригинальность не участвует в расчёте цены)."""
+    оригинальность не участвует в расчёте цены). Назван процент — он и действует, что бы ни стояло рядом:
+    «60% (сервис проверки не указан)» — это 60, а не «без требований» (issues.md #98)."""
     if not text:
         return None
     t = text.strip().lower()
     if t in _EMPTY_TEXT_MARKERS:
         return None
-    if any(marker in t for marker in _NO_ORIGINALITY_MARKERS):
-        return None
     match = re.search(r"\d+", t)
-    return int(match.group()) if match else None
+    if match:
+        return int(match.group())
+    return None     # «не важно», «без требований», «не указана»
 
 
 def _parse_date(text: str) -> Optional[date]:
