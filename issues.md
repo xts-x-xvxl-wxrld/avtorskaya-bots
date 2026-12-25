@@ -4724,7 +4724,7 @@ Step 2 of #97. With `ONE_LOOP` on, nothing reaches the old code any more. `bot/c
 - `payment_sent` accepts a receipt without words when its sum is the sum due, or the total of all orders that wait. Another sum is refused.
 - A picture that is surely not a receipt (guidelines photographed while the prepayment is awaited) can go back to the order's files.
   Receipts still never reach writers (#11).
-- A file for an order a writer already works on calls an admin: nobody else would tell the writer.
+- A file for an order a writer already works on called an admin: nobody else would tell the writer. Changed in #101.
 
 Also changed after the first round: reasons for `call_person` are a fixed list; "insists" is asked back once per turn; showing a part is refused
 by code until the work is ready; the price message is four lines (median 42 → 25 words); refusals are logged (`refused`).
@@ -4733,7 +4733,7 @@ Real models, about `$0.23` (all of #97 so far: about `$0.47`). New chats 51–60
 did not finish (the computer ran out of memory); after fixes 19 of 20. Final run, all 42 chats once: 42 of 42, 10 admin calls, all needed,
 $0.0004 and 4.8 s per message. The chats were used for fixing, so this is not proof on unseen ones.
 
-**Known limits.** Photos of guidelines are not read. A file that comes while the chat is paused is read after «▶️ Включить бота»; a picture
+**Known limits.** (Photos and files for a writer: #101.) A file that comes while the chat is paused is read after «▶️ Включить бота»; a picture
 that came while a payment was awaited goes to an admin. If the receipt check itself fails, the client's words decide, as before (#30).
 
 ## 100. The receipt check often failed silently and took today's date for the future — FIXED 2026-12-26 (offline tests, not deployed)
@@ -4743,6 +4743,31 @@ error, and the payment was noted on the client's word: a receipt for 2000 ₽ pa
 The model also did not know today's date and called good receipts fake. Now the JSON is taken out of the block, the prompt has the date, and
 another sum or an unknown bank is no reason for `looks_valid: false` (the code compares the sum). Effect: the old code will now ask for a
 proper receipt once in cases it used to let through, as #30 intended.
+
+## 101. Photos of guidelines are read; a new file for an order in progress goes to the writer — BUILT 2026-12-26 (offline tests and real models, not deployed)
+
+Agreed with the owner 2026-12-26. The photo reading and the queue are used only where `ONE_LOOP` is on.
+
+- **Photos** (.jpg, .png, .webp up to 10 MB): one call of the vision model per photo, same fields as for a document. A number counts only if
+  the model also gives the words it stands in: at first it took «не менее 25 источников» for originality 25%. A picture that came instead
+  of a receipt goes to the order by itself when it is not a receipt and has requirements on it.
+- **Cannot be read:** a blurry photo, a scanned PDF, an old .doc: she asks for it in another form or for the numbers in words.
+- **Files for the writer:** `order_files.send_to_writer` (new column, 0 for all existing rows), `control_bot._notify_new_files` on the usual
+  tick. An order nobody has taken yet keeps the file in the queue. No client, price or receipt in the message. Three failures in a row or
+  a writer who left the team: the admins are told.
+- **Admin** only when the price list would ask more for the work with the file than without it (`client_files.changes_paid_work`), or the
+  client changes the work in words. Then the file is not sent to the writer, and the admin card says so.
+
+Real models, about `$0.03`, chats 61–65 and 58, twice each: 14 of 16 at first; both misses were #102. Reading showed one more mistake the
+score did not see, the originality above. After the fixes: 4 of 4 readings of the photo right, chat 64 2 of 2. Chat 64 was given another file
+(50 pages instead of 45), because 45 pages cost the same as 40. The other chats were not repeated after the last fixes.
+
+**Known limit.** A file that comes while the chat is paused is not sent to the writer if an admin answers the client by hand.
+
+## 102. A guidelines file was often taken for unreadable — FIXED 2026-12-26 (offline tests and real models, not deployed)
+
+Affects the current bot too. When the file does not name, say, the originality, the model may write `"originality": ,`. That is not valid JSON,
+and the whole reading was dropped: 3 of 9 trial calls. `methodics.load_args` reads such an answer as an empty value.
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -4827,3 +4852,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #96 built 2026-12-25 (offline tests 1040/1040, not deployed): collecting the order details in the general loop, behind the same switch.
 #97 step 1 built 2026-12-26 (switched off, not deployed): `bot/one_loop.py` takes every text message; rules in `docs/irina-rules.md`.
 #98, #99 and #100 fixed or built 2026-12-26 (offline tests 1103/1103, not deployed): originality percent in the price, client files in the new loop, the receipt check.
+#101 and #102 built or fixed 2026-12-26 (offline tests 1120/1120, not deployed): photos of guidelines, new files to the writer, lost readings of guidelines.

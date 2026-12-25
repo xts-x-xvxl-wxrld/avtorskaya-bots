@@ -46,7 +46,7 @@ SYSTEM = """Ты менеджер небольшого сервиса, кото�
 Правки бесплатно, гарантия {guarantee} дней
   Это образец: вид, числа и дату бери из заказа. Объём клиент не называл (assumed_pages) — напиши «расчёт на 40 страниц». Две работы — у второй только цена, предоплата и срок. Не спрашивай, подходит ли цена.
 - Клиент согласен платить — получи реквизиты и пришли сумму, номер, банк и получателя точно как в результате, попроси чек. Написал «оплатила», «перевела» и не назвал другую сумму — это вся сумма: отметь оплату, чек и уточнения не нужны. Клиенту пиши «отметила», а не «получила»: деньги ещё проверят.
-- Прислал файл — что в нём, написано в «[Сейчас]». Объём и оригинальность из методички запиши сразу (из «20–25 страниц» — 25). Клиент сам называл другое — спроси, что верно. Файл прочитать не удалось, а объём нужен для цены — спроси его. Заказов несколько — скажи инструментом, к какому файл; непонятно — спроси. Пришёл чек на всю сумму — отметь оплату, даже если слов нет.
+- Прислал файл — что в нём, написано в «[Сейчас]». Объём и оригинальность из методички запиши сразу (из «20–25 страниц» — 25). Клиент сам называл другое — спроси, что верно. Файл прочитать не удалось — сделай, как там написано: попроси прислать иначе или назвать объём и оригинальность словами; если заказ уже оплачен, просить не нужно. Заказов несколько — скажи инструментом, к какому файл; непонятно — спроси. Пришёл чек на всю сумму — отметь оплату, даже если слов нет.
 - Спросил цену до деталей — скажи, что для неё нужно, и спроси это.
 
 Наши условия:
@@ -206,15 +206,33 @@ class Turn:
     def _whose(self, entry: dict) -> str:
         if entry.get("receipt"):
             return ""
-        tag = db.file_order_tags(self.key, self.chat_id).get(entry["path"])
+        tag = self._order_of(entry)
         number, order = next(((n, o) for n, o in enumerate(self.orders(), 1) if o["order_id"] == tag), (None, None))
-        return f"Он у заказа {number}. {self._writer_note(order)}" if order else "К какому он заказу, не решено."
+        return f"Он у заказа {number}. {self._writer_note(order, entry)}" if order else "К какому он заказу, не решено."
+
+    def _order_of(self, entry: dict) -> str | None:
+        tag = db.file_order_tags(self.key, self.chat_id).get(entry["path"])
+        return client_files.owner(self.orders()) if tag in (None, agent.HELD_FILE_TAG) else tag
+
+    def _paid_change(self) -> str:
+        """Файл хода требует больше, чем оплачено: это решает человек."""
+        orders = {o["order_id"]: o for o in self.orders()}
+        return next((why for f in self.files if not f.get("receipt") and (o := orders.get(self._order_of(f)))
+                     and (why := client_files.changes_paid_work(f, o))), "")
+
+    def _files_reach_writer(self) -> bool:
+        orders = {o["order_id"]: o for o in self.orders()}
+        return any(not f.get("receipt") and (o := orders.get(self._order_of(f))) and client_files.for_writer(o) for f in self.files)
 
     @staticmethod
-    def _writer_note(order: dict) -> str:
-        """Исполнитель видит файлы, когда берёт заказ; о пришедших позже ему никто не напишет."""
-        if order["status"] in client_files.WORKING and order.get("claimed_by"):
-            return "Исполнитель уже работает и сам о файле не узнает: call_person, paid_work."
+    def _writer_note(order: dict, entry: dict) -> str:
+        if why := client_files.changes_paid_work(entry, order):
+            return f"Работа уже оплачена, {why}: call_person, paid_work."
+        if client_files.for_writer(order):
+            return ("Исполнителю он уйдёт сам, скажи клиенту, что передашь; человека не зови. Только если клиент или файл меняет тему, "
+                    "объём или план оплаченной работы — call_person, paid_work.")
+        if order["status"] in ("awaiting_final_payment", "awaiting_final_release"):
+            return "Работа уже готова, исполнитель о файле не узнает. Нужно что-то изменить — call_person, paid_work."
         return "Замечания из файла передаёт request_correction." if order["status"] == "completed" else ""
 
     def messages(self) -> list[dict]:
@@ -437,7 +455,7 @@ class Turn:
         if entry.get("receipt") and not client_files.not_a_receipt(entry):
             return {"error": "это чек или может быть им: к материалам работы он не относится"}
         client_files.put(self.key, self.chat_id, self.session, entry, self.session["order_id"])
-        note = self._writer_note(self.session)
+        note = self._writer_note(self.session, entry)
         return {"ok": True, **({"note": note} if note else {})}
 
     async def _read_paid(self) -> str:
@@ -568,7 +586,7 @@ class Turn:
             return "сказано, что заказ изменён, а изменение не записано"
         if says("cancelled") and not (any(o["status"] == "cancelled" for o in orders) or "cancel_order" in before and not self.cancel_asked):
             return "сказано, что заказ отменён, а он не отменён"
-        if says("passed_to_writer") and "request_correction" not in done and not any(
+        if says("passed_to_writer") and "request_correction" not in done and not self._files_reach_writer() and not any(
                 o["status"] in ("revision_requested", "revision_in_progress") for o in orders):
             return "сказано, что замечания переданы, а request_correction не выполнено"
         if says("comes_back") and not self.person:
@@ -582,6 +600,8 @@ class Turn:
     async def check(self, reply: str) -> str:
         if problem := self.facts_problem(reply):
             return problem
+        if not self.after_pause and not self.person and (why := self._paid_change()):
+            return f"работа уже оплачена, {why}. Это решает человек: call_person, paid_work"
         percent = str(pricing.load_pricing().get("prepayment_percent", 50))
         try:
             message = await self.chat([
@@ -667,9 +687,12 @@ async def _take_files(key: str, chat_id: int, session: dict, user_msg: dict, fil
     user_msg["files"] = entries
     orders = [o for o in agent._chat_orders(key, chat_id, session) if o.get("order_id")]
     target = client_files.owner(orders)
-    if target and next(o for o in orders if o["order_id"] == target)["status"] in client_files.UNPAID:
+    unpaid = target and next(o for o in orders if o["order_id"] == target)["status"] in client_files.UNPAID
+    if target:
         for entry in entries:
-            if not entry.get("receipt"):
+            if not unpaid and not entry.get("receipt"):
+                continue        # единственному оплаченному — в конце хода: клиент может завести новую работу
+            if not entry.get("receipt") or entry.get("note") and client_files.not_a_receipt(entry):
                 client_files.put(key, chat_id, session, entry, target)
 
 
@@ -698,6 +721,12 @@ async def handle(persona_key: str, persona_name: str, event, session: dict, user
     if turn.did:
         user_msg["did"] = [list(d) for d in turn.did]      # на следующем ходу модель помнит, что делала
     client_files.settle(persona_key, chat_id, session, files)
+    unsent = ""
+    if not after_pause and turn.files:
+        if not turn.person:
+            client_files.announce(persona_key, chat_id, session, turn.files)
+        elif turn._files_reach_writer():
+            unsent = "Файл клиента исполнителю НЕ отправлен: перешлите, если он нужен. "
     if after_pause and turn.person:
         return False
     if turn.person:
@@ -705,7 +734,7 @@ async def handle(persona_key: str, persona_name: str, event, session: dict, user
         await asyncio.to_thread(
             agent._tool_escalate_to_admin, persona_name, chat_id, username, session,
             f"{turn.person}. " + (f"К оплате: {due} ₽, оплата НЕ отмечена. " if due else "")
-            + ("" if reply else "Клиенту НИЧЕГО не отправлено. ") + f"Сообщение клиента: «{text[:1000]}»")
+            + unsent + ("" if reply else "Клиенту НИЧЕГО не отправлено. ") + f"Сообщение клиента: «{text[:1000]}»")
     agent._reset_nudges(persona_key, chat_id, session)
     if not reply:
         agent._finish_turn_attribution(persona_key, chat_id, session, user_msg, None)

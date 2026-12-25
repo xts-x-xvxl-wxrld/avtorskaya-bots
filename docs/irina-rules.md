@@ -31,7 +31,8 @@ The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the p
 4. Technical works (P 1, wider list from the customer's examples, 11.2026) are declined politely; both admins are told. **D**, replaces
    the manual estimate in P 1 and 31.
 5. Reads guidelines the client sends (.docx, .pdf, .txt) and takes the volume and originality from them. If they differ from what the
-   client said, she asks which one counts. Photos and old .doc files she cannot read: she asks. **P 24–28, D, ?**
+   client said, she asks which one counts. She reads photos too. Blurry photo: a clearer one or the numbers in words. Old .doc: .docx or PDF, or the numbers.
+   Scanned PDF: photos of the pages, or the numbers. **P 24–28, D**
    Several orders: a file waits, hidden from writers, until it is clear which order it belongs to. **D**
 6. Does not know the originality: offers an option and waits for a yes. **?**
 
@@ -66,7 +67,7 @@ The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the p
 
 ## When she calls an admin
 
-Money back, a complaint, a threat; a partial, disputed or missing payment; changes to paid work; new scope or guarantee over; a
+Money back, a complaint, a threat; a partial, disputed or missing payment; changes to paid work, also when a new file would make it cost more (any other new file goes to the writer by itself, **D**); new scope or guarantee over; a
 condition we do not have, if the client insists on the same one after her refusal (a different request is refused again); a price the code cannot count; no answer from the AI. **S 17, D, ?**
 
 She says «разберусь и вернусь» only when an admin has really been alerted.

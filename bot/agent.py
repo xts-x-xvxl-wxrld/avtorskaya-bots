@@ -3207,7 +3207,7 @@ async def _read_files(persona_key: str, chat_id: int, session: dict, attachment_
                 methodics.build_messages(name, text), methodics.tools(), "required", [0], meta, purpose="file_read",
             )
             calls = response.choices[0].message.tool_calls or []
-            args = json.loads(calls[0].function.arguments) if calls else None
+            args = methodics.load_args(calls[0].function.arguments) if calls else None
         except Exception:
             logger.warning("file_read persona=%s chat=%s file=%s — вызов модели не удался",
                            persona_key, chat_id, name, exc_info=True)

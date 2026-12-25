@@ -257,6 +257,8 @@ def _connect() -> sqlite3.Connection:
         )
         """
     )
+    # 1 — файл ждёт отправки исполнителю, который уже взял заказ (issues.md #101); у прежних строк 0
+    _ensure_columns(conn, "order_files", {"send_to_writer": "INTEGER NOT NULL DEFAULT 0"})
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS subscribers (
@@ -1214,6 +1216,28 @@ def tag_uploaded_file(path: str, order_id: str, persona: str, chat_id: int) -> N
             (str(path), order_id, persona, chat_id, time.strftime("%Y-%m-%d %H:%M:%S")),
         )
         conn.commit()
+    finally:
+        conn.close()
+
+
+def queue_files_for_writer(paths: list[str], waiting: bool = True) -> None:
+    """Поставить файлы в очередь исполнителю или снять с неё (issues.md #101)."""
+    conn = _connect()
+    try:
+        conn.executemany("UPDATE order_files SET send_to_writer=? WHERE path=?", [(int(waiting), str(p)) for p in paths])
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def files_for_writers() -> dict[str, list[str]]:
+    """{order_id: [пути]} — файлы, о которых исполнитель ещё не знает."""
+    conn = _connect()
+    try:
+        out: dict[str, list[str]] = {}
+        for order_id, path in conn.execute("SELECT order_id, path FROM order_files WHERE send_to_writer=1 ORDER BY added_at, path"):
+            out.setdefault(order_id, []).append(path)
+        return out
     finally:
         conn.close()
 

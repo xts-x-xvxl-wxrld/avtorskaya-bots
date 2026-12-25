@@ -2,6 +2,7 @@
 
 Запуск:  python -m unittest discover -s tests -v
 """
+import sqlite3
 import sys
 import tempfile
 import time
@@ -13,7 +14,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from bot import agent, ai_client, client_files, control_bot, db  # noqa: E402
+from bot import agent, ai_client, client_files, control_bot, db, methodics  # noqa: E402
 from test_methodics import make_docx  # noqa: E402
 from test_multi_order_agent import CHAT, COURSE, ESSAY  # noqa: E402
 from test_one_loop import PAY, Harness, act, paid, says  # noqa: E402
@@ -166,6 +167,158 @@ class ReceiptReader(unittest.TestCase):
         self.assertIn(time.strftime("%d.%m.%Y"), self.look("{}")[1])
 
 
+class Photos(Files):
+    def collecting(self):
+        self.order("A", {k: v for k, v in COURSE.items() if k != "page_count"}, "collecting", focus="A")
+
+    async def test_photo_of_guidelines_is_read(self):
+        self.collecting()
+        _, session = await self.send("вот методичка", [self.photo()], describe(page_min=50, page_max=50, clear="yes", volume_words="Объём 50 страниц"),
+                                     act("save_details", "вот методичка", page_count="50"), act("count_price"),
+                                     text_resp("Курсовая, 50 страниц — 8000 ₽"), says())
+        self.assertEqual(session["price"], 8000)
+        self.assertIn(SUMMARY, session["collected"]["methodics"])
+        self.assertIn("объём: 50 страниц", self.now(1))
+        self.assertTrue(self.seen_messages[0][1]["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+        self.assertNotIn("base64", str(session["messages"]), "картинка в переписку не пишется")
+
+    def test_number_from_a_photo_needs_its_words(self):
+        """«Не менее 25 источников» модель приняла за оригинальность 25% (проверка 2026-12-26)."""
+        for words, kept in (("не менее 25 источников", False), ("", False), ("оригинальность не ниже 75%", False), ("Оригинальность от 25%", True)):
+            with self.subTest(words):
+                fact = methodics.FileFacts("a.jpg", methodics.REQUIREMENTS, "", {"originality": 25, "page_count": [40, 40]})
+                methodics.drop_unproven(fact, {"originality_words": words, "volume_words": "Объём работы 40 страниц"})
+                self.assertEqual(fact.hints, {"page_count": [40, 40], **({"originality": 25} if kept else {})})
+
+    def test_empty_value_does_not_lose_the_whole_answer(self):
+        raw = '{"kind": "requirements", "page_min": 45, "page_max": 45, "originality": , "summary": "Объём: 45, шрифт 14"}'
+        self.assertEqual(methodics.parse("a.docx", methodics.load_args(raw)).hints, {"page_count": [45, 45]})
+
+    async def test_blurry_photo(self):
+        self.collecting()
+        _, session = await self.send("вот", [self.photo()], describe(page_min=50, clear="no"), text_resp("Пришлите фото почётче"), says())
+        self.assertIn("не разобрать", self.now(1))
+        self.assertNotIn("50", self.now(1), "догадки по размытому фото в ход не идут")
+
+    async def test_failed_photo_reading_does_not_break_the_turn(self):
+        self.collecting()
+        event, _ = await self.send("вот", [self.photo()], RuntimeError("1"), RuntimeError("2"), text_resp("Сколько там страниц?"), says())
+        self.assertEqual(len(event.sent), 1)
+        self.assertIn("прочитать не удалось", self.now(2))
+
+    async def test_guidelines_photo_instead_of_a_receipt_goes_to_the_order_itself(self):
+        self.course("awaiting_prepayment", prepaid_amount=3500)
+        self.vision.return_value = seen(None, valid=False)
+        _, session = await self.send("", [self.photo()], describe(page_min=40, page_max=40, clear="yes"), text_resp("Спасибо, учла"), says())
+        self.assertEqual((self.of("A"), session["payment_proof_paths"]), (["photo.jpg"], []))
+
+    async def test_a_receipt_is_never_sent_to_the_photo_reader(self):
+        self.course("awaiting_prepayment", prepaid_amount=3500)
+        await self.send("", [self.photo()], act("payment_sent"), text_resp("Спасибо, оплату отметила"), says(payment_noted=True))
+        self.assertFalse(any("image_url" in str(m) for m in self.seen_messages))
+
+    def test_what_to_ask_for_when_a_file_cannot_be_read(self):
+        for name, words in (("a.doc", ".docx или PDF"), ("a.pdf", "фото страниц"), ("a.heic", "обычным фото")):
+            self.assertIn(words, client_files._unread_text(name))
+
+
+class ToTheWriter(Files):
+    WRITER = 11
+
+    def setUp(self):
+        super().setUp()
+        for patcher in (mock.patch.object(control_bot, "_is_authorized", side_effect=lambda i: i == self.WRITER),
+                        mock.patch.object(control_bot, "_alert_admins", new_callable=mock.AsyncMock),
+                        mock.patch.object(control_bot, "_send_card", new_callable=mock.AsyncMock),
+                        mock.patch.dict(control_bot._new_file_failures, clear=True)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def working(self, **extra):
+        self.course("in_progress", **{"claimed_by": self.WRITER, "prepaid_amount": 3500, "broadcast_sent": True, **extra})
+
+    async def file(self, *responses, **fields):
+        return await self.send("вот ещё материалы", [self.docx()], describe(**fields),
+                               *(responses or (text_resp("Спасибо, передам исполнителю"), says(passed_to_writer=True))))
+
+    async def test_new_file_is_sent_once_and_the_chat_goes_on(self):
+        self.working()
+        event, session = await self.file()
+        self.assertEqual((len(event.sent), session["paused"]), (1, False))
+        await control_bot._notify_new_files(None)
+        await control_bot._notify_new_files(None)
+        control_bot._send_card.assert_awaited_once()
+        _, to, text, _, files, caption = control_bot._send_card.call_args.args
+        self.assertEqual((to, [Path(f).name for f in files]), (self.WRITER, ["metod.docx"]))
+        for hidden in ("7000", "3500", "client", "Клиент ", str(CHAT)):
+            self.assertNotIn(hidden, text + caption)
+
+    async def test_more_than_was_paid_for_is_for_a_person(self):
+        self.working()
+        _, session = await self.file(text_resp("Спасибо, передам исполнителю"),
+                                     tool_resp("call_person", {"why": "paid_work", "reason": "в файле 90 страниц"}),
+                                     text_resp("Уточню и вернусь к Вам"), says(comes_back=True), page_min=90, page_max=90)
+        self.assertTrue(session["paused"])
+        self.assertIn("исполнителю НЕ отправлен", session["escalation_reason"])
+        self.assertEqual(db.files_for_writers(), {})
+
+    def test_only_a_dearer_work_is_for_a_person(self):
+        order = {"status": "in_progress", "collected": {k: v for k, v in COURSE.items() if k != "page_count"}}
+        for hints, dearer in (({"page_count": [45, 45]}, False), ({"page_count": [50, 50]}, True), ({"page_count": [20, 30]}, False),
+                              ({"originality": 60}, False), ({}, False)):
+            with self.subTest(hints):
+                self.assertEqual(bool(client_files.changes_paid_work({"hints": hints}, order)), dearer)
+        self.assertEqual(client_files.changes_paid_work({"hints": {"page_count": [90, 90]}}, {**order, "status": "quoted"}), "")
+
+    async def test_waits_until_somebody_takes_the_order(self):
+        self.working(claimed_by=None)
+        await self.file()
+        await control_bot._notify_new_files(None)
+        control_bot._send_card.assert_not_awaited()
+        db.save_order_state("A", claimed_by=self.WRITER)
+        await control_bot._notify_new_files(None)
+        control_bot._send_card.assert_awaited_once()
+
+    async def test_order_not_announced_yet_takes_the_file_with_it(self):
+        self.working(claimed_by=None, broadcast_sent=False)
+        await self.file(text_resp("Спасибо, учту"), says())
+        self.assertEqual((db.files_for_writers(), self.of("A")), ({}, ["metod.docx"]))
+
+    async def test_unclear_order_sends_nothing_until_it_is_known(self):
+        self.working()
+        self.order("B", ESSAY, "in_progress", focus="B", price=1000, claimed_by=self.WRITER, broadcast_sent=True)
+        await self.file(text_resp("Это к курсовой или к эссе?"), says())
+        self.assertEqual(db.files_for_writers(), {})
+        await self.run_turn("к эссе", act("file_for_order", order=2, file="metod.docx"), text_resp("Спасибо, передам"), says())
+        self.assertEqual(list(db.files_for_writers()), ["B"])
+
+    async def test_failed_sending_is_repeated_and_reported(self):
+        self.working()
+        await self.file()
+        control_bot._send_card.side_effect = RuntimeError("blocked")
+        for _ in range(control_bot.CORRECTION_NOTIFY_ALERT_AFTER + 1):
+            await control_bot._notify_new_files(None)
+        control_bot._alert_admins.assert_awaited_once()
+        self.assertEqual(list(db.files_for_writers()), ["A"])
+
+    async def test_receipt_after_payment_never_reaches_the_writer(self):
+        self.working(payment_claim_at="2026-12-26 12:00:00")
+        await self.send("вот чек", [self.photo()], text_resp("Спасибо, чек получила"), says())
+        self.assertEqual((db.files_for_writers(), self.of("A")), ({}, []))
+
+    def test_files_from_before_the_update_are_not_sent(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(db, "DB_PATH", Path(folder) / "old.db"):
+            conn = sqlite3.connect(db.DB_PATH)
+            conn.execute("CREATE TABLE order_files (path TEXT PRIMARY KEY, order_id TEXT NOT NULL, persona TEXT NOT NULL, chat_id INTEGER NOT NULL, added_at TEXT)")
+            conn.execute("INSERT INTO order_files VALUES ('a.docx', 'A', 'irina', 1, '2026-12-01')")
+            conn.commit()
+            conn.close()
+            self.assertEqual(db.files_for_writers(), {})
+            self.assertEqual(db.file_order_tags("irina", 1), {"a.docx": "A"})
+            db.queue_files_for_writer(["a.docx"])
+            self.assertEqual(db.files_for_writers(), {"A": ["a.docx"]})
+
+
 class Receipts(Files):
     def waiting(self):
         self.course("awaiting_prepayment", prepaid_amount=3500)
@@ -209,7 +362,7 @@ class Receipts(Files):
         """Не чек: возвращается к материалам, и заказ снова можно менять."""
         self.waiting()
         self.vision.return_value = seen(None, valid=False)
-        _, session = await self.send("вот методичка", [self.photo()], act("file_for_order", order=1, file="photo.jpg"),
+        _, session = await self.send("вот методичка", [self.photo()], describe("other", clear="yes"), act("file_for_order", order=1, file="photo.jpg"),
                                      text_resp("Спасибо, передам вместе с заказом"), says())
         self.assertEqual(self.of("A"), ["photo.jpg"])
         self.assertEqual(session["payment_proof_paths"], [])
@@ -222,7 +375,8 @@ class Receipts(Files):
                 session["payment_proof_paths"], session["messages"] = [], []
                 agent._persist("irina", CHAT, session)
                 self.vision.return_value = picture
-                _, session = await self.send("вот методичка, там 50 страниц", [self.photo()], act("save_details", "50 страниц", page_count="50"),
+                _, session = await self.send("вот методичка, там 50 страниц", [self.photo()], *([describe("other", clear="yes")] if status == "quoted" else []),
+                                             act("save_details", "50 страниц", page_count="50"),
                                              *([paid("not_yet")] if status == "quoted" else []),
                                              text_resp("Теперь 8000 ₽" if status == "quoted" else "Спасибо"), says())
                 self.assertEqual(session["status"], status)

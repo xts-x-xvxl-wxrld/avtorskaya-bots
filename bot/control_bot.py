@@ -1730,6 +1730,42 @@ async def _notify_corrections(client: TelegramClient) -> None:
         _save(session)
 
 
+_new_file_failures: dict[str, int] = {}      # заказ → неудачных отправок подряд; после перезапуска счёт с нуля
+
+
+async def _notify_new_files(client: TelegramClient) -> None:
+    """Клиент прислал файл к заказу, который уже в работе, — тому, кто его взял (issues.md #101). Заказ ещё не взят —
+    файл ждёт в очереди. Клиента, цену и чеки исполнитель не видит."""
+    for order_id, paths in db.files_for_writers().items():
+        order = db.get_order(order_id)
+        files = [p for p in paths if Path(p).exists()]
+        if order is None or order["status"] in agent._CLOSED_STATUSES or not files:
+            db.queue_files_for_writer(paths, waiting=False)
+            continue
+        claimed_by = _claimant(order)
+        if claimed_by is None:
+            if order.get("claimed_by") and not order.get("orphan_alerted"):
+                await _alert_admins(client, f"⚠️ По заказу {order_id} клиент прислал файл, но исполнитель больше не в команде. "
+                                            "Передайте заказ — файл уйдёт новому исполнителю.", _hand_over_buttons(order_id))
+                order["orphan_alerted"] = True
+                _save(order)
+            continue
+        text = (f"📎 Новый файл от клиента по заказу {order_id}. Посмотрите, нет ли в нём новых требований: "
+                "если они меняют работу, напишите администратору.")
+        try:
+            await _send_card(client, claimed_by, text, None, files, f"Файлы клиента к заказу {order_id}")
+        except Exception:
+            logger.exception("Failed to send new files to claimant=%s order_id=%s", claimed_by, order_id)
+            _new_file_failures[order_id] = _new_file_failures.get(order_id, 0) + 1
+            if _new_file_failures[order_id] == CORRECTION_NOTIFY_ALERT_AFTER:
+                await _alert_admins(client, f"⚠️ Не удаётся отправить исполнителю новый файл клиента по заказу {order_id} "
+                                            f"({CORRECTION_NOTIFY_ALERT_AFTER} попытки подряд). Возможно, он заблокировал бота. "
+                                            "Попытки продолжаются; заказ можно передать другому.", _hand_over_buttons(order_id))
+            continue
+        _new_file_failures.pop(order_id, None)
+        db.queue_files_for_writer(paths, waiting=False)
+
+
 async def _alert_admins(client: TelegramClient, text: str, buttons=None) -> None:
     for admin_id in _admin_ids():
         try:
@@ -3316,6 +3352,7 @@ async def run_control_loop(client: TelegramClient) -> None:
         try:
             await _broadcast_new_orders(client)
             await _notify_corrections(client)
+            await _notify_new_files(client)
             await _notify_payment_reviews(client)
             await _notify_escalations(client)
             await _notify_declines(client)

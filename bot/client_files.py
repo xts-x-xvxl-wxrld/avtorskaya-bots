@@ -5,17 +5,21 @@
 придержан и исполнителям не виден (#55). Чеки лежат отдельно и исполнителям не видны никогда (#11).
 """
 import asyncio
+import base64
 import logging
+import os
 import re
 import shutil
 from pathlib import Path
 
-from . import agent, ai_client, db, file_text, methodics
+from . import agent, ai_client, db, file_text, methodics, usage
 
 logger = logging.getLogger(__name__)
 
 MARKER_RE = re.compile(r"\[Клиент прислал файл: ([^\]]*)\]")
 WORKING = ("in_progress", "awaiting_final_payment", "awaiting_final_release", "revision_requested", "revision_in_progress")
+PHOTO_TYPES = {".jpg": "jpeg", ".jpeg": "jpeg", ".png": "png", ".webp": "webp"}     # остальное модель не принимает
+MAX_PHOTO_BYTES = 10 * 1024 * 1024
 UNPAID = ("collecting", "quoted", "discount_offered", "awaiting_prepayment")
 
 
@@ -51,6 +55,60 @@ def _receipt_text(entry: dict) -> str:
     return "похоже на чек, но суммы не видно"
 
 
+async def _read_photo(key: str, chat_id: int, session: dict, path: str, turn_id: str):
+    """FileFacts; "unclear" — не разобрать; None — прочитать не удалось. Сбой ход не ломает."""
+    kind, source = PHOTO_TYPES.get(Path(path).suffix.lower()), Path(path)
+    if not agent.FILE_READING or not kind or not source.exists() or source.stat().st_size > MAX_PHOTO_BYTES:
+        return None
+    data = base64.b64encode(await asyncio.to_thread(source.read_bytes)).decode()
+    meta = {"persona": key, "chat_id": chat_id, "turn": turn_id, "iteration": 0, "status": session["status"],
+            "tool_choice": "required", "nudge": False, "history_msgs": 0}
+    vision = os.environ.get("LLM_VISION_MODEL", "").strip()
+    messages = methodics.build_photo_messages(source.name, f"data:image/{kind};base64,{data}")
+    for _ in range(2):      # обрыв связи — ещё раз
+        try:
+            response = await agent._chat_with_rate_limit_retry(messages, methodics.photo_tools(), "required", [0], meta, purpose="photo_read",
+                                                               other_model={"model": vision, "reasoning": None} if vision else None)
+            calls = response.choices[0].message.tool_calls or []
+            args = methodics.load_args(calls[0].function.arguments) if calls else {}
+        except Exception:   # noqa: BLE001
+            logger.warning("photo_read persona=%s chat=%s file=%s failed", key, chat_id, source.name, exc_info=True)
+            continue
+        fact = methodics.parse(source.name, args, agent._strip_injection)
+        usage.record_event("photo_read", {"persona": key, "chat_id": chat_id, "turn": turn_id, "status": session["status"]},
+                           kind=fact.kind if fact else None, hints=fact.hints if fact else {}, clear=args.get("clear"))
+        if args.get("clear") == "no":
+            return "unclear"
+        if fact:
+            methodics.drop_unproven(fact, args)
+        if fact:
+            return fact
+    return None
+
+
+def _unread_text(path: str) -> str:
+    """Что сказать модели о файле, который не прочитан."""
+    ask = "Если это требования — попроси {} либо написать, какие там объём и оригинальность"
+    suffix = Path(path).suffix.lower()
+    if is_image(path):
+        return "фотография, прочитать не удалось. " + ask.format("прислать её ещё раз обычным фото")
+    if suffix == ".pdf":
+        return "PDF без текста, скорее скан: прочитать нельзя. " + ask.format("фото страниц")
+    if suffix in (".doc", ".odt", ".rtf"):
+        return "документ в формате, который не открывается. " + ask.format("прислать его в .docx или PDF")
+    return "прочитать не удалось. " + ask.format("прислать его в .docx или PDF")
+
+
+def _use(entry: dict, fact) -> None:
+    """Прочитанное — в описание файла."""
+    if fact == "unclear":
+        entry["text"] = "фотография, текст не разобрать. Попроси фото почётче либо написать, какие там объём и оригинальность"
+        return
+    entry["text"] = _fact_text(fact)
+    if fact.kind == methodics.REQUIREMENTS:
+        entry["note"], entry["hints"] = methodics.methodics_note(fact), fact.hints
+
+
 def _fact_text(fact) -> str:
     if fact.kind != methodics.REQUIREMENTS:
         return f"не требования к работе. {fact.summary}"
@@ -78,14 +136,17 @@ async def describe(key: str, chat_id: int, session: dict, paths: list[str], turn
             entry["receipt"] = result if isinstance(result, dict) else {"error": "непонятный ответ"}
             entry["text"] = _receipt_text(entry)
         elif name in facts:
-            entry["text"] = _fact_text(facts[name])
-            if facts[name].kind == methodics.REQUIREMENTS:
-                entry["note"] = methodics.methodics_note(facts[name])
-        elif is_image(path):
-            entry["text"] = "изображение. Что на нём, тебе не видно, исполнитель его получит"
+            _use(entry, facts[name])
         else:
-            entry["text"] = "прочитать не удалось, исполнитель его получит. Если это требования — спроси, какие там объём и оригинальность"
+            entry["text"] = _unread_text(path)
         out.append(entry)
+    # Фото требований: и обычное, и то, что пришло вместо чека
+    photos = [e for e in out if is_image(e["path"]) and (not e.get("receipt") or not_a_receipt(e))]
+    for entry, fact in zip(photos, await asyncio.gather(*(_read_photo(key, chat_id, session, e["path"], turn_id) for e in photos))):
+        if fact:
+            _use(entry, fact)
+            if entry.get("receipt"):
+                entry["text"] += ". Это не чек. Исполнитель его пока не увидит: материалы к работе — вызови file_for_order"
     return out
 
 
@@ -113,7 +174,7 @@ def put(key: str, chat_id: int, session: dict, entry: dict, order_id: str) -> No
             if str(path) in (o.get("payment_proof_paths") or []):
                 _change(session, o, payment_proof_paths=[p for p in o["payment_proof_paths"] if p != str(path)])
         entry.pop("receipt")
-        entry["text"] = "изображение. Что на нём, тебе не видно, исполнитель его получит"
+        entry["text"] = entry["text"].split(". Это не чек.")[0] if ". Это не чек." in entry["text"] else _unread_text(entry["path"])
     db.tag_uploaded_file(entry["path"], order_id, key, chat_id)
     note = entry.get("note")
     for o in agent._chat_orders(key, chat_id, session) if note else []:
@@ -124,6 +185,38 @@ def put(key: str, chat_id: int, session: dict, entry: dict, order_id: str) -> No
         elif o["order_id"] == order_id and note not in current and o["status"] in UNPAID:
             keep = "" if agent._PLAIN_NO_RE.match(current) or entry["name"].lower() in current.lower() else current
             _change(session, o, collected={**(o.get("collected") or {}), "methodics": "; ".join(t for t in (keep, note) if t)[:agent._FILE_NOTES_LIMIT]})
+
+
+def changes_paid_work(entry: dict, order: dict) -> str:
+    """Чем требования файла дороже оплаченного; '' — ничем. Объём и оригинальность, за которые прайс не берёт больше
+    (до пяти страниц сверху), заказ не меняют: исполнитель увидит их в файле."""
+    hints, collected = entry.get("hints") or {}, order.get("collected") or {}
+    if order.get("status") not in WORKING:
+        return ""
+    price = lambda fields: agent.calculate_price(**agent._price_kwargs(fields)).get("price")      # noqa: E731
+    for field, label in (("page_count", "страниц"), ("slide_count", "слайдов"), ("originality", "% оригинальности")):
+        if hint := hints.get(field):
+            need = hint[0] if isinstance(hint, list) else hint
+            have = methodics._first_int(collected.get(field))
+            before, after = price(collected), price({**collected, field: f"{need}%" if field == "originality" else str(need)})
+            if (have is None or need > have) and (after is None or before is None or after > before):
+                return f"а в файле {need} {label}: такая работа стоит дороже"
+    return ""
+
+
+def for_writer(order: dict) -> bool:
+    """Исполнитель уже видел заказ, а сам о новом файле не узнает: его пришлёт бот команды. К правкам (revision_requested)
+    файлы и так уйдут вместе с карточкой."""
+    return order.get("status") in ("in_progress", "revision_in_progress") and bool(order.get("claimed_by") or order.get("broadcast_sent"))
+
+
+def announce(key: str, chat_id: int, session: dict, entries: list[dict]) -> list[str]:
+    """Файлы хода — в очередь исполнителю (control_bot._notify_new_files). Чеки туда не попадают никогда."""
+    tags, orders = db.file_order_tags(key, chat_id), {o["order_id"]: o for o in agent._chat_orders(key, chat_id, session) if o.get("order_id")}
+    paths = [e["path"] for e in entries if not e.get("receipt") and (o := orders.get(tags.get(e["path"]))) and for_writer(o)]
+    if paths:
+        db.queue_files_for_writer(paths)
+    return paths
 
 
 def _change(session: dict, order: dict, **fields) -> None:
