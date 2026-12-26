@@ -5168,7 +5168,7 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #120 fixed 2026-12-26 (offline tests 1241/1241, not deployed): the root cause of #119 checked for every event.
 #121 fixed 2026-12-26 (offline tests 1243/1243, not deployed): one description of every decision replaces the notes of #119 and #120.
 #119, #120 and #121 deployed for all chats 2026-12-26 by the owner's order (suite on the server 1243, one clock-dependent test fixed and passed). The live test in Telegram is still to be done.
-Live test of #119-#121, 2026-12-27, 9 client messages and one staff answer, no errors in the log, no reply sent back by the check: the refused January 3
+Live test of #119-#121, 2026-12-27, 10 client messages and one staff answer, no errors in the log, no reply sent back by the check: the refused January 3
 date, the total owed (6300 ₽), «is the article cancelled already» while the cancel was unconfirmed, the cancel itself, the refund staff had refused, a staff
-answer asked about again three questions later, and an old staff answer (crypto, contract) that was no longer in the history. All correct, nothing asked of
+answer asked about again four questions later, and an old staff answer (crypto, contract) that was no longer in the history. All correct, nothing asked of
 staff twice. Not tried live: a new payment and its refusal, a partial payment, a writer's answer, a file, pause and resume.
