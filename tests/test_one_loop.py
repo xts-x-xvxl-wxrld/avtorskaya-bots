@@ -179,6 +179,24 @@ class Price(Harness):
                                          text_resp("Уточню и вернусь к Вам"), says(comes_back=True))
         self.assertTrue(session["paused"])
 
+    async def test_client_hears_that_somebody_looks_into_it(self):
+        """Позвала человека, а клиенту отказала: он не знал, что ответа надо ждать (сравнение 2026-12-26)."""
+        self.course()
+        call = tool_resp("call_person", {"why": "other", "reason": "другие условия"})
+        event, session = await self.run_turn("спросите у начальства", call, text_resp("Изменить условия не получится"), says(),
+                                             text_resp("Уточню и вернусь к Вам с ответом"), says(comes_back=True))
+        self.assertEqual(event.sent, ["Уточню и вернусь к Вам с ответом"])
+        self.assertTrue(session["paused"])
+        self.course()
+        event, _ = await self.run_turn("спросите у начальства", call, text_resp("Не получится"), says(), text_resp("Передала вопрос"), says())
+        self.assertEqual(event.sent, ["Передала вопрос"], "второй раз из-за этого не задерживаем")
+
+    async def test_unpaid_order_is_not_in_progress(self):
+        self.course()
+        event, _ = await self.run_turn("только курсовую", text_resp("Курсовая остаётся в работе"), says(payment_noted=True),
+                                       text_resp("Хорошо, оставляем курсовую"), says())
+        self.assertEqual(event.sent, ["Хорошо, оставляем курсовую"])
+
     async def test_guess_is_not_no_originality(self):
         """«Поставьте обычную» записалось как «без требований»: цена 6000 вместо 7000 (сравнение 2026-12-26)."""
         self.order("A", {k: v for k, v in COURSE.items() if k != "originality"}, "collecting", focus="A")

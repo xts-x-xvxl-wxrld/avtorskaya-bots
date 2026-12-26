@@ -80,6 +80,25 @@ class Guidelines(Files):
         self.assertEqual(self.of("A"), ["metod.docx"])
         self.assertIn("объём: 50 страниц", self.now(1))
 
+    async def test_file_against_the_clients_words_is_asked_about(self):
+        """Клиент назвал 30 страниц, в методичке 45: она записала 45 сама (сравнение 2026-12-26)."""
+        self.order("A", {**COURSE, "page_count": "30"}, "quoted", focus="A", price=7000)
+        save = act("save_details", "вот методичка", page_count="45")
+        _, session = await self.send("вот методичка", [self.docx()], describe(page_min=45, page_max=45), save,
+                                     text_resp("Вы называли 30 страниц, а в методичке 45. Какой объём верный?"), says())
+        self.assertEqual(str(session["collected"]["page_count"]), "30")
+        self.assertIn("клиент называл 30", self.results(session)[0][1]["error"])
+        _, session = await self.run_turn("как в методичке", act("save_details", "как в методичке", page_count="45"), text_resp("Учла"), says())
+        self.assertEqual(str(session["collected"]["page_count"]), "45")
+
+    async def test_client_who_already_chose_the_file_is_not_asked(self):
+        for words in ("ориентируйтесь как в методичке", "там 45 страниц"):
+            with self.subTest(words):
+                self.order("A", {**COURSE, "page_count": "30"}, "quoted", focus="A", price=7000)
+                _, session = await self.send(words, [self.docx()], describe(page_min=45, page_max=45),
+                                             act("save_details", words, page_count="45"), text_resp("Учла"), says())
+                self.assertEqual(str(session["collected"]["page_count"]), "45")
+
     async def test_description_stays_in_the_conversation(self):
         self.order("A", COURSE, "collecting", focus="A")
         await self.send("вот", [self.docx()], describe(page_min=50, page_max=50), text_resp("Спасибо, посмотрела"), says())

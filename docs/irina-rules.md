@@ -34,7 +34,8 @@ The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the p
    client said, she asks which one counts. She reads photos too. Blurry photo: a clearer one or the numbers in words. Old .doc: .docx or PDF, or the numbers.
    Scanned PDF: photos of the pages, or the numbers. **P 24–28, D**
    Several orders: a file waits, hidden from writers, until it is clear which order it belongs to. **D**
-6. Does not know the originality: offers an option and waits for a yes. **?**
+6. Does not know the originality: offers 70% and waits for a yes; «как всем» after the offer is a yes. Does not repeat the question while
+   other details are missing. **?**
 
 ## Price
 
@@ -70,7 +71,7 @@ The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the p
 Money back, a complaint, a threat; a partial, disputed or missing payment; changes to paid work, also when a new file would make it cost more (any other new file goes to the writer by itself, **D**); new scope or guarantee over; a
 condition we do not have, if the client insists on the same one after her refusal (a different request is refused again); a price the code cannot count; no answer from the AI. **S 17, D, ?**
 
-She says «разберусь и вернусь» only when an admin has really been alerted.
+She says «разберусь и вернусь» only when an admin has really been alerted, and always says it then: no refusal of her own in that message.
 
 ## Checked
 

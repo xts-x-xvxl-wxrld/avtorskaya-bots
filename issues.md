@@ -4763,9 +4763,15 @@ score did not see, the originality above. After the fixes: 4 of 4 readings of th
 (50 pages instead of 45), because 45 pages cost the same as 40. 
 **Full rerun on 73d7c22, 2026-12-26** (47 chats once, `$0.07`): 46 of 47; chat 32 was first cut off by the script's own spending cap and passed when
 repeated. The miss: chat 4, «а если без оригинальности будет дешевле?» went to an admin; three repeats were right. Found by reading, not
-counted by the score, OPEN: in chat 44 an admin was called, but the client read a plain refusal and no promise of an answer; in chat 45
+counted by the score: in chat 44 an admin was called, but the client read a plain refusal and no promise of an answer; in chat 45
 an unpaid order was called «в работе»; in chat 17 the 70% question was asked five turns in a row. In chat 52 the client
 said 30 pages, the guidelines 45: she took 45 and said so, but did not ask which one counts (rule 5).
+
+**All five FIXED 2026-12-26** (offline tests 1124/1124, not deployed). By instruction: the originality question is not repeated while other
+details are missing, «как всем» after the offer of 70% is a yes, "cheaper without originality?" is answered by herself. By code: details from
+a new file that contradict the client's words are not saved until the client chooses (`_file_differs`); a reply after `call_person` that does
+not promise an answer is sent back once (`NO_PROMISE`); "stays in progress" counts as a claim that the order is paid. Real models, `$0.02`:
+chats 4, 44, 45, 52 twice and 17, 33, 36, 41 once, all 12 right by the score and by reading. The other 39 chats were not repeated.
 
 **Known limit.** A file that comes while the chat is paused is not sent to the writer if an admin answers the client by hand.
 
