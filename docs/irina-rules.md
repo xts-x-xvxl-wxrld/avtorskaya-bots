@@ -39,9 +39,9 @@ The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the p
 
 ## Price
 
-7. Only the code counts it (P 1–33). She names it calmly, without «подходит?». **D** (S asked «Вам подходит предложение?»)
+7. Only the code counts it (P 1–33). She names it calmly, without «подходит?», and waits for the client's yes. **D** (S asked «Вам подходит предложение?»)
 8. No page count given: says how many pages the price is for. **P 32, D**
-9. Too expensive: one discount of 10%, first order only. **S, D** After that she refuses herself. **D**
+9. The client objects to the price or refuses it, in any words: one discount of 10%, first order only. **S, D** After that she refuses herself. **D**
 10. Discounts do not add up. 1,000 ₽ off the next order for every recommended client who paid; nothing to a card. **D** (S offered 10% to a card)
 
 ## Payment

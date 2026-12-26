@@ -4921,6 +4921,9 @@ Replay with real models: ten conversations, some several times, about $0.06; no 
 asked again; "the money came" was blocked for money an admin had confirmed; the same essay opened twice; notes for work not yet taken were put
 off until delivery; the final-payment surcharge was read as "paying later"; a check pushed her to call a free correction paid.
 
+**Added the same day (owner):** she names the price and waits; any objection to it or a refusal ("нет", "не подходит"), not only "дорого", gets the one
+discount, if the client is entitled to it. Tests and four replays with real models. The referral reward stays 1,000 ₽ off the next order.
+
 **Open:** prices of an article, a practice report and a реферат over 80% (from the customer; until then a question each time). Not verified: Telegram itself.
 The price of a new chapter for a finished work: the price list took «глава к курсовой» for a whole coursework (7,000 ₽ for 10 pages), so the team is asked.
 #110 and the scheduler's fixed texts: step 4 of #113.

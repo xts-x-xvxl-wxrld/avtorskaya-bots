@@ -242,6 +242,15 @@ class Price(Harness):
         _, session = await self.run_turn("всё равно дорого", act("offer_discount", "дорого"), text_resp("Дешевле не получится, цена 6300 ₽"), says())
         self.assertEqual((session["price"], session["paused"]), (6300, 0))
 
+    async def test_any_objection_to_the_price_gets_the_discount(self):
+        """Решение владельца 2026-12-26: назвать цену, ждать согласия, на возражение — скидка, а не только на «дорого»."""
+        for words in ("нет", "не подходит", "нашёл дешевле"):
+            with self.subTest(words):
+                self.course(history=[])
+                with mock.patch.object(agent, "calculate_price", return_value={"price": 6300, "discount_type": "decline_offer"}):
+                    event, session = await self.run_turn(words, act("offer_discount", words), text_resp("Для Вас 6300 ₽"), says(discount=True))
+                self.assertEqual((event.sent, session["status"], session["price"]), (["Для Вас 6300 ₽"], "discount_offered", 6300))
+
     async def test_counted_price_must_be_told(self):
         self.order("A", COURSE, "collecting", focus="A")
         event, _ = await self.run_turn("сколько?", act("count_price"), text_resp("Всё посчитала"), says(), text_resp("Стоимость 7000 ₽"), says())
