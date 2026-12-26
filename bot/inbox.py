@@ -136,12 +136,14 @@ async def catch_up(client, persona_key: str) -> None:
                 break
             missed.append(message)
         # До очереди сообщения записывал прежний код: уже сохранённое второй раз не берём
-        known = [] if db.has_events(persona_key, dialog.id) else [
-            str(m.get("content") or "") for m in db.get_session(persona_key, dialog.id)["messages"] if m.get("role") == "user"]
+        before = {} if db.has_events(persona_key, dialog.id) else db.get_session(persona_key, dialog.id)
+        known = [str(m.get("content") or "") for m in before.get("messages") or [] if m.get("role") == "user"]
+        handled = before.get("last_activity_at")        # у файла без подписи сравнить нечего, кроме времени
+        handled = datetime.strptime(handled, "%Y-%m-%d %H:%M:%S").astimezone() if handled else None
         for message in reversed(missed):
             raw = (message.raw_text or "").strip()
             event = SimpleNamespace(chat_id=dialog.id, raw_text=raw, message=message, get_sender=message.get_sender)
-            if raw and any(raw in text for text in known) or await agent._is_non_client_sender(event):
+            if (any(raw in text for text in known) if raw else handled and message.date <= handled) or await agent._is_non_client_sender(event):
                 continue
             await receive(persona_key, event)
             logger.info("inbox caught up persona=%s chat=%s message=%s", persona_key, dialog.id, message.id)
@@ -261,7 +263,12 @@ def _question_news(question: dict, labels: dict[str, str]) -> str:
         if decision == "yes" and one_loop.has_change(order, question["payload"]):
             return (f"Исполнитель успевает, изменения записаны ({name}): {about}." + (
                 f" Доплата {extra} ₽ — вместе с остатком, когда работа будет готова." if extra else "") + " Сообщи клиенту.")
-        return f"Исполнитель не успевает к новому сроку ({name}). Срок прежний: {agent._human_date((order.get('collected') or {}).get('deadline'))}, доплаты нет. Сообщи клиенту мягко."
+        same = f"Исполнитель не успевает к новому сроку ({name}). Срок прежний: {agent._human_date((order.get('collected') or {}).get('deadline'))}, доплаты за срочность нет. Сообщи клиенту мягко."
+        rest = {k: v for k, v in question["payload"]["fields"].items() if k != "deadline" and str((order.get("collected") or {}).get(k) or "") != str(v)}
+        if rest:        # отказ — только о сроке: остальное клиенту по-прежнему нужно (issues.md #118)
+            same += (f" Вместе со сроком он просил и другое, это пока не записано: {one_loop._change_text({}, rest)}. Вызови save_details без нового "
+                     "срока и в том же ответе скажи, что это сделать можно и сколько доплатить; доплаты нет — что записала.")
+        return same
     if question["kind"] == "payment":
         return (f"Деньги, о которых писал клиент, пришли, хотя заказ «{name}» оплаты не ждал. Узнай, чего он хочет: продолжить этот заказ или вернуть "
                 "деньги." if decision == "yes" else f"Перевод, о котором писал клиент ({name}), не нашёлся. Скажи спокойно, без обвинений, и попроси чек.")
@@ -381,6 +388,9 @@ async def tick(client, persona_key: str, persona_name: str) -> list[asyncio.Task
 
 
 async def run_loop(client, persona_key: str, persona_name: str) -> None:
+    if agent.ONE_LOOP != "on":
+        logger.warning("ONE_LOOP=%s: %s клиентам отвечает прежний код (issues.md #118)", agent.ONE_LOOP,
+                       "всем" if agent.ONE_LOOP == "off" else "не всем, остальным")
     if agent.ONE_LOOP == "off":
         return
     db.prune_events()

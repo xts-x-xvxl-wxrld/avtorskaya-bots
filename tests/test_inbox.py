@@ -165,6 +165,29 @@ class NothingIsLost(Queue):
         await inbox.catch_up(client, "irina")
         self.assertEqual([e["payload"]["text"] for e in db.open_events("irina", CHAT)], ["сколько?", "ау"])
 
+    async def test_file_the_old_code_has_already_taken_is_not_taken_again(self):
+        """При переходе на один путь событий ещё нет: файл без подписи узнаём по времени."""
+        self.course()
+        session = db.get_session("irina", CHAT)
+        session["last_activity_at"] = agent._now()
+        db.persist_session("irina", CHAT, session)
+        now = datetime.now(timezone.utc)
+
+        def photo(number, date):
+            event = self.message("", number)
+            return SimpleNamespace(id=number, raw_text="", out=False, date=date, file=None, contact=None, reply_to_msg_id=None,
+                                   get_sender=event.get_sender)
+        old, new = photo(7, now - timedelta(minutes=5)), photo(8, now + timedelta(minutes=5))
+
+        async def dialogs(limit):
+            yield SimpleNamespace(id=CHAT, is_user=True, message=new)
+
+        async def history(chat_id, limit):
+            for message in (new, old):
+                yield message
+        await inbox.catch_up(SimpleNamespace(iter_dialogs=dialogs, iter_messages=history), "irina")
+        self.assertEqual([e["tg_id"] for e in db.open_events("irina", CHAT)], [8])
+
     async def test_other_chats_keep_the_old_way(self):
         with mock.patch.object(agent, "ONE_LOOP", "off"), mock.patch.object(agent, "DEBOUNCE_SECONDS", 999):
             await self.write("привет")
@@ -359,7 +382,8 @@ class Money(Queue):
         self.assertEqual(self.sent, [])
 
     async def test_writers_never_hear_about_money(self):
-        self.order("B", ESSAY, "in_progress", price=1000, prepaid_amount=500, claimed_by=77)
+        # created_at: иначе, если между заказами сменилась секунда, номер 1 достаётся ему
+        self.order("B", ESSAY, "in_progress", price=1000, prepaid_amount=500, claimed_by=77, created_at="2099-01-01 00:00:00")
         await self.claimed()
         await control_bot._notify_money(self.bot)
         self.assertNotIn(77, [to for to, _ in self.cards()])

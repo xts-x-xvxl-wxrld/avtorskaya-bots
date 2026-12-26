@@ -65,6 +65,7 @@ The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the p
     - more pages, slides or originality: price again by P, the difference is paid with the final payment. **P 15–19, D**
     - another topic: free while no writer has taken the order, otherwise it is a new order. **S** («смена темы… выполняются отдельно»), **D**
     - an earlier deadline: +30% if it is now shorter than the normal time, and only after the writer says they can make it. **P 21–22, D**
+      They cannot: only the date stays as it was; anything else asked for with it is offered again at its own price. **D**
     - less than was paid for: the team decides about the money. **?**
     After delivery a new chapter, topic or volume is a new order with its own price. **S, D** The price of a chapter is in no rule: she asks. **?**
     Something to show the supervisor before the final payment: the whole work goes first, so no separate preview. **S, D** Free corrections do not

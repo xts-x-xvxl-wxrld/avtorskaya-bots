@@ -9,7 +9,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from telethon import Button, TelegramClient, events
-from telethon.errors import InputUserDeactivatedError, PeerIdInvalidError, UserIsBlockedError
+from telethon.errors import InputUserDeactivatedError, MessageNotModifiedError, PeerIdInvalidError, UserIsBlockedError
 
 # .env — до импорта модулей бота: переключатели agent (COLLECT_HANDLER и др.) читаются при импорте (issues.md #61)
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
@@ -33,11 +33,13 @@ DELIVERABLES_DIR = Path(__file__).resolve().parent.parent / "data" / "deliverabl
 # прежних 15 (см. также bot/scheduler.py — та же логика на стороне персоны).
 SCHEDULER_INTERVAL_SECONDS = 60
 
-FIELD_ORDER = ["work_type", "topic", "deadline", "originality", "methodics", "wishes", "referral"]
+FIELD_ORDER = ["work_type", "topic", "page_count", "slide_count", "deadline", "originality", "methodics", "wishes", "referral"]
 
 FIELD_ICONS = {
     "work_type": "📚",
     "topic": "📝",
+    "page_count": "📄",
+    "slide_count": "📄",
     "deadline": "⏰",
     "originality": "🎓",
     "methodics": "📎",
@@ -4734,7 +4736,10 @@ def run_control_bot() -> None:
             stamp = await _ask_decide(client, question_id, action.rstrip("!"), sender_id)
             await event.answer(stamp[:200])
             text = _ask_card(db.get_question(question_id))[0]
-            await event.edit(text if q["audience"] == "admin" else f"{text}\n\n{stamp}", buttons=menu or None)
+            try:
+                await event.edit(text if q["audience"] == "admin" else f"{text}\n\n{stamp}", buttons=menu or None)
+            except MessageNotModifiedError:     # эту карточку уже обновил _ask_decide
+                pass
             return
         if action == "mute":
             db.update_question(question_id, muted=1)

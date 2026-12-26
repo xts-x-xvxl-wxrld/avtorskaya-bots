@@ -14,6 +14,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from telethon.errors import MessageNotModifiedError  # noqa: E402
+
 from bot import agent, control_bot, db, one_loop, scheduler  # noqa: E402
 from test_inbox import ADMIN, Queue  # noqa: E402
 from test_multi_order_agent import CHAT, COURSE  # noqa: E402
@@ -112,6 +114,18 @@ class Questions(Team):
         self.assertEqual(self.asked(), ["money_back"])
         self.assertIn("верните деньги / так что с деньгами", db.open_questions()[0]["words"])
 
+    async def test_answer_is_passed_on_once(self):
+        """#118: отказ в возврате повторялся в каждом ответе."""
+        await self.asked_for_money()
+        await self.tap("text")
+        await self.type("не вернём, половина уже написана")
+        self.seen_messages.clear()
+        await self.news(text_resp("Вернуть не получится, половина написана"), says())
+        self.assertNotIn("Клиент это уже знает", self.state_text(0))
+        self.seen_messages.clear()
+        await self.client_writes("ладно. а срок какой?", text_resp("Как договорились"), says())
+        self.assertIn("Ответ: не вернём, половина уже написана. Клиент это уже знает", self.state_text(0))
+
     async def test_refund_closes_the_order_only_after_the_second_tap(self):
         await self.asked_for_money()
         first = await self.tap("refunded")
@@ -178,6 +192,21 @@ class Questions(Team):
 
 
 class PriceByAdmin(Team):
+    async def test_card_shows_the_details_written_in_the_same_turn(self):
+        seen = []
+        add = db.add_question
+
+        def spy(*args, **kwargs):
+            seen.append(control_bot._ask_card({**db.get_question(add(*args, **kwargs))})[0])
+            return db.chat_questions("irina", CHAT)[-1]["id"]
+        self.work(created_at="2026-01-01 00:00:00")
+        words = "нужна научная статья про выгорание, 10 страниц"
+        with mock.patch.object(db, "add_question", spy):
+            await self.client_writes(words, tool_resp("open_order", {"client_words": words, "work_type": "научная статья",
+                                                                        "topic": "выгорание", "page_count": 10, "deadline": FAR, "originality": "80%"}),
+                                     act("count_price", order=2), text_resp("Узнаю цену и напишу"), says(comes_back=True))
+        self.assertIn("80%", seen[0], "этого в словах клиента нет: только из заказа")
+
     async def test_price_is_named_and_never_counted_again(self):
         self.order("A", {**COURSE, "work_type": "научная статья"}, "collecting", focus="A")
         await self.client_writes("сколько?", act("count_price"), text_resp("Узнаю цену и напишу"), says(comes_back=True))
@@ -286,6 +315,68 @@ class PaidWork(Team):
         self.assertEqual(to, WRITER)
         for hidden in ("₽", "client", "2100"):
             self.assertNotIn(hidden, text)
+
+    async def test_facts_say_what_is_paid_and_what_is_left(self):
+        """#118: «Вы уже оплатили 4500» при оплаченных 2250 — модель видела только цену."""
+        cases = (({"status": "in_progress"}, "Оплачено 3500 ₽, осталось 3500 ₽: клиент платит их, когда получит"),
+                 ({"status": "in_progress", "price": 8000}, "Оплачено 3500 ₽, осталось 4500 ₽"),
+                 ({"status": "awaiting_final_payment", "owes_balance": True}, "Оплачено 3500 ₽, осталось 3500 ₽. Сейчас к оплате: 3500"),
+                 ({"status": "revision_in_progress", "owes_balance": True}, "Оплачено 3500 ₽, осталось 3500 ₽"),
+                 ({"status": "revision_in_progress"}, "Оплачен полностью"), ({"status": "completed"}, "Оплачен полностью"))
+        for fields, expected in cases:
+            with self.subTest(fields):
+                self.work(**fields)
+                self.seen_messages.clear()
+                await self.client_writes("сколько платить?", text_resp("Напишу"), says())
+                self.assertIn(expected, self.state_text(0))
+
+    async def test_wrong_paid_or_left_sum_is_noticed(self):
+        self.work()
+        await self.client_writes("я всё оплатила?", text_resp("Да, 7000 ₽ уже оплачены"), says(paid_sum=7000),
+                                 text_resp("Оплачено 3500 ₽, осталось 3500 ₽"), says(paid_sum=3500, left_sum=3500))
+        self.assertEqual(self.sent, ["Оплачено 3500 ₽, осталось 3500 ₽"])
+        self.assertIn("уже оплачено 7000 ₽", self.state_text(2))
+        await self.client_writes("а сколько ещё?", text_resp("Осталось 7000 ₽"), says(left_sum=7000), text_resp("Осталось 3500 ₽"), says(left_sum=3500))
+        self.assertEqual(self.sent, ["Осталось 3500 ₽"])
+
+    async def test_extra_is_explained_and_remembered(self):
+        """#118: на «почему так много?» она объясняла другую сумму и забывала предложение."""
+        self.work()
+        await self.client_writes("50 страниц и раньше", act("save_details", "50 страниц и раньше", page_count=50, deadline=SOON),
+                                 text_resp("Плюс 3400 ₽, согласны?"), says())
+        offer = self.result()
+        self.assertEqual((offer["extra"], offer["made_of"]), (3400, {"объём (страниц)": 1000, "срочность": 2400}))
+        self.seen_messages.clear()
+        await self.client_writes("почему так много?", text_resp("1000 ₽ за страницы и 2400 ₽ за срочность"), says())
+        self.assertEqual(self.sent, ["1000 ₽ за страницы и 2400 ₽ за срочность"])
+        self.assertIn("с доплатой 3400 ₽ (объём (страниц): 1000 ₽, срочность: 2400 ₽)", self.state_text(0))
+        await self.client_writes("ок", act("save_details", "ок", page_count=50, deadline=SOON, agreed=True), text_resp("Узнаю"), says(comes_back=True))
+        self.seen_messages.clear()
+        await self.client_writes("ну что?", text_resp("Ещё узнаю"), says(comes_back=True))
+        self.assertNotIn("с доплатой", self.state_text(0), "предложение принято")
+
+    async def test_refused_deadline_keeps_the_rest_of_the_change(self):
+        """#118: «Не успею» касалось срока, а пропали и страницы."""
+        self.work()
+        await self.client_writes("50 страниц и раньше", act("save_details", "50 страниц и раньше", page_count=50, deadline=SOON), text_resp("Плюс 3400 ₽, согласны?"), says())
+        await self.client_writes("согласна", act("save_details", "согласна", page_count=50, deadline=SOON, agreed=True), text_resp("Узнаю"), says(comes_back=True))
+        await self.tap("no", WRITER)
+        self.seen_messages.clear()
+        await self.news(act("save_details", "50 страниц", page_count=50), text_resp("Раньше не успеем. 50 страниц можно, плюс 1000 ₽, делаем?"), says())
+        self.assertIn("объём (страниц): 50. Вызови save_details без нового срока", " ".join(str(m["content"]) for m in self.seen_messages[0]))
+        self.assertEqual((db.get_order("A")["price"], len(self.sent)), (7000, 1))
+        await self.client_writes("да", act("save_details", "да", page_count=50, agreed=True), text_resp("Записала"), says(order_changed=True))
+        order = db.get_order("A")
+        self.assertEqual((order["price"], str(order["collected"]["page_count"]), order["collected"]["deadline"]), (8000, "50", FAR))
+
+    async def test_writer_who_is_an_admin_too(self):
+        """Карточку уже обновил _ask_decide: повторная правка тем же текстом — не ошибка."""
+        await self.sooner()
+        builder, handler = self.bot.handler("_cb_ask")
+        event = FakeCallbackEvent(builder, f"ask:no:{db.open_questions()[-1]['id']}", WRITER)
+        event.edit = mock.AsyncMock(side_effect=MessageNotModifiedError(None))
+        await handler(event)
+        event.edit.assert_awaited_once()
 
     async def test_earlier_deadline_when_the_writer_can(self):
         await self.sooner()
@@ -438,6 +529,32 @@ class FilesFirst(Team):
         self.work(delivered_at=agent._now(), deliverable_paths=["/x/work.docx"])
         card = control_bot._deliverable_review_card(db.get_order("A"))[0]
         self.assertIn("реквизиты второй части, 3500 ₽", card)
+
+
+class OnlyTheNewLoop(Team):
+    """При ONE_LOOP=on прежние пути не отвечают ни на что (#118)."""
+    async def test_no_stage_reaches_the_old_code(self):
+        old = [mock.patch.object(agent, name, side_effect=AssertionError(name)) for name in (
+            "_debounced_process", "_collect_turn", "_collect_loop_turn", "_loop_turn", "_state_block", "_static_system_prompt", "_payment_after_resume")]
+        for patcher in old:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for status in ("collecting", "quoted", "discount_offered", "awaiting_prepayment", "in_progress", "awaiting_final_payment",
+                       "awaiting_final_release", "revision_requested", "revision_in_progress", "completed", "cancelled", "declined"):
+            with self.subTest(status):
+                self.work(status)
+                await self.client_writes("ну что там?", text_resp("Всё идёт по плану"), says())
+                self.assertEqual(self.sent, ["Всё идёт по плану"])
+        for source in (None, "manual"):
+            with self.subTest(pause=source):
+                self.work()
+                control_bot._apply_pause_chat("irina", CHAT)
+                await self.client_writes("ау")
+                self.assertEqual(self.sent, [])
+                await control_bot._apply_resume_generic(self.client, "irina", CHAT)
+                await self.news(text_resp("Я здесь"), says())
+                await scheduler.check_resumed_chats(self.client, "irina", "Ирина")
+                self.assertEqual(self.sent, ["Я здесь"])
 
 
 class Rules(Team):

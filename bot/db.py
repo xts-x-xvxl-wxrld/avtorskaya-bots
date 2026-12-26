@@ -207,6 +207,7 @@ _ORDER_COLUMNS = {
 # одной таблицы — на него ссылаются комментарии в control_bot.py.
 _SESSION_EXTRA_COLUMNS = {**_CHAT_COLUMNS, **_ORDER_COLUMNS}
 _ROW_BOOKKEEPING = {"row_version", "row_written_by", "row_written_at"}
+_BOOKKEEPING_COLUMNS = _ROW_BOOKKEEPING | {"persona", "chat_id", "order_id"}
 
 # PRAGMA user_version: 1 — заказы вынесены из sessions в active_orders (issues.md #36).
 _SCHEMA_VERSION = 1
@@ -584,11 +585,44 @@ def _chat_fields(conn: sqlite3.Connection, persona: str, chat_id: int) -> dict:
     result = {"messages": json.loads(row[0]), "greeted": bool(row[1]), "done": bool(row[2])}
     for n, raw in zip(names, row[3:]):
         result[n] = _decode(_CHAT_COLUMNS[n], raw)
+    result[_BASE_CHAT] = _chat_values(result)
     return result
 
 
+# Какими строки были при чтении: сохранение пишет только то, что этот процесс изменил, остальное берёт из базы (issues.md #118)
+_BASE_CHAT, _BASE_ORDER = "_base_chat", "_base_order"
+
+
+def _chat_values(session: dict) -> dict:
+    """Поля чата так, как они лежат в базе: {колонка: значение}."""
+    values = {_chat_col(n): _encode(spec, session.get(n)) for n, spec in _CHAT_COLUMNS.items()}
+    return {**values, "messages": json.dumps(session["messages"], ensure_ascii=False),
+            "greeted": 1 if session["greeted"] else 0, "done": 1 if session["done"] else 0}
+
+
+def _order_values(order: dict) -> dict:
+    values = {n: _encode(spec, order.get(n)) for n, spec in _ORDER_COLUMNS.items()}
+    return {**values, "order_id": order["order_id"], "collected": json.dumps(order.get("collected") or {}, ensure_ascii=False)}
+
+
+def _keep_theirs(base: dict | None, db_row: dict | None, columns: list[str], values: list) -> tuple[list[str], list[str]]:
+    """Чего мы не меняли, а в базе с тех пор изменили, — оставить как в базе (правит values). Возвращает (оставлено, изменено обоими)."""
+    kept, both = [], []
+    if not base or db_row is None:
+        return kept, both
+    for i, column in enumerate(columns):
+        if column in _BOOKKEEPING_COLUMNS or column not in base or db_row[column] in (base[column], values[i]):
+            continue
+        if values[i] == base[column]:
+            values[i] = db_row[column]
+            kept.append(column)
+        else:
+            both.append(column)
+    return kept, both
+
+
 def _default_order_fields() -> dict:
-    result = {"order_id": None, "collected": {}}
+    result = {"order_id": None, "collected": {}, _BASE_ORDER: None}
     result.update({n: _default(spec) for n, spec in _ORDER_COLUMNS.items()})
     return result
 
@@ -612,6 +646,7 @@ def _order_fields(conn: sqlite3.Connection, order_id: str | None) -> dict | None
     result = {"order_id": order_id, "persona": row[0], "chat_id": row[1], "collected": json.loads(row[2] or "{}")}
     for n, raw in zip(names, row[3:]):
         result[n] = _decode(_ORDER_COLUMNS[n], raw)
+    result[_BASE_ORDER] = _order_values(result)
     return result
 
 
@@ -674,8 +709,10 @@ def _writer_name() -> str:
 
 
 def _log_suspected_lost_update(persona: str, chat_id: int, loaded_version: int, db_row: dict,
-                                columns: list[str], values: list, row_kind: str = "order") -> None:
-    """В БД к моменту сохранения уже другая версия строки, чем та, с которой сессию
+                                columns: list[str], values: list, row_kind: str = "order", only: list[str] | None = None) -> None:
+    """only — поля, которые изменили обе стороны: наши значения победили, чужие пропали. None — прежний снимок неизвестен.
+
+    В БД к моменту сохранения уже другая версия строки, чем та, с которой сессию
     считали: между чтением и записью строку изменил кто-то ещё (другой процесс или
     другой поток), и это сохранение молча затрёт его изменения значениями из устаревшего
     снимка. Ничего не меняем и не блокируем — только пишем в лог и в
@@ -687,7 +724,7 @@ def _log_suspected_lost_update(persona: str, chat_id: int, loaded_version: int, 
     try:
         changed: dict = {}
         for column, ours in zip(columns, values):
-            if column in ("persona", "chat_id", "order_id", "row_version", "row_written_by", "row_written_at"):
+            if column in _BOOKKEEPING_COLUMNS or only is not None and column not in only:
                 continue
             theirs = db_row[column]
             if theirs == ours:
@@ -740,13 +777,15 @@ def _has_order_data(collected: dict, extra: dict) -> bool:
 
 
 def _save(persona: str, chat_id: int, messages: list, collected: dict, greeted: bool, done: bool,
-          extra: dict) -> dict:
+          extra: dict, base_chat: dict | None = None, base_order: dict | None = None) -> dict:
     unknown = set(extra) - set(_SESSION_EXTRA_COLUMNS) - {"order_id"}
     if unknown:
         raise TypeError(f"save_session() got unknown session field(s): {unknown}")
 
     conn = _connect()
     suspected: list = []
+    theirs: dict = {}           # поля, которые мы не меняли, а в базе они уже другие
+    written_order = None
     now = time.strftime("%Y-%m-%d %H:%M:%S")
     try:
         # Чтение текущих версий и запись — в одной транзакции с блокировкой записи, иначе
@@ -765,7 +804,8 @@ def _save(persona: str, chat_id: int, messages: list, collected: dict, greeted: 
             ).fetchone() is not None
 
         db_focus = chat_db["focus_order_id"] if chat_db else None
-        focus = extra["focus_order_id"] if "focus_order_id" in extra else db_focus
+        focus_moved = not base_chat or extra.get("focus_order_id") != base_chat["focus_order_id"]
+        focus = extra["focus_order_id"] if "focus_order_id" in extra and focus_moved else db_focus
 
         # В какой заказ писать: явно названный order_id, иначе заказ в фокусе; если ни того,
         # ни другого, а данные заказа есть — новый заказ.
@@ -800,8 +840,12 @@ def _save(persona: str, chat_id: int, messages: list, collected: dict, greeted: 
                 else:
                     values.append(_encode(_ORDER_COLUMNS[name], extra.get(name)))
             loaded = extra.get("row_version")
-            if order_db is not None and loaded is not None and order_db["row_version"] != loaded:
-                suspected.append((loaded, order_db, order_columns, values, "order"))
+            base = base_order if base_order and base_order["order_id"] == order_id else None
+            kept, both = _keep_theirs(base, order_db, order_columns, values)
+            theirs.update({n: json.loads(order_db[n]) if n == "collected" else _decode(_ORDER_COLUMNS[n], order_db[n]) for n in kept})
+            written_order = dict(zip(order_columns, values))
+            if order_db is not None and loaded is not None and order_db["row_version"] != loaded and (both or base is None):
+                suspected.append((loaded, order_db, order_columns, values, "order", None if base is None else both))
             update_clause = ", ".join(f"{c}=excluded.{c}" for c in order_columns if c != "order_id")
             conn.execute(
                 f"INSERT INTO active_orders ({', '.join(order_columns)}) VALUES ({', '.join('?' for _ in order_columns)}) "
@@ -810,7 +854,8 @@ def _save(persona: str, chat_id: int, messages: list, collected: dict, greeted: 
             )
 
         # Фокус: если его нет или он указывает на заказ, которого уже нет, — на этот заказ.
-        focus_set_at = extra["focus_set_at"] if "focus_set_at" in extra else (chat_db["focus_set_at"] if chat_db else None)
+        focus_set = "focus_set_at" in extra and (not base_chat or extra["focus_set_at"] != base_chat["focus_set_at"])
+        focus_set_at = extra["focus_set_at"] if focus_set else (chat_db["focus_set_at"] if chat_db else None)
         if order_id and (not focus or (focus != order_id and not order_exists(focus))):
             focus, focus_set_at = order_id, now
         elif focus and not order_exists(focus):
@@ -832,8 +877,17 @@ def _save(persona: str, chat_id: int, messages: list, collected: dict, greeted: 
             else:
                 chat_values.append(_encode(_CHAT_COLUMNS[name], extra.get(name)))
         loaded = extra.get("chat_row_version")
-        if chat_db is not None and loaded is not None and chat_db["row_version"] != loaded:
-            suspected.append((loaded, chat_db, chat_columns, chat_values, "chat"))
+        # фокус решён выше
+        base = {k: v for k, v in (base_chat or {}).items() if k not in ("focus_order_id", "focus_set_at")}
+        kept, both = _keep_theirs(base, chat_db, chat_columns, chat_values)
+        by_column = {_chat_col(n): n for n in chat_names}
+        for column in kept:
+            theirs[by_column.get(column, column)] = (
+                json.loads(chat_db[column]) if column == "messages" else bool(chat_db[column]) if column in ("greeted", "done")
+                else _decode(_CHAT_COLUMNS[by_column[column]], chat_db[column]))
+        written_chat = dict(zip(chat_columns, chat_values))
+        if chat_db is not None and loaded is not None and chat_db["row_version"] != loaded and (both or not base_chat):
+            suspected.append((loaded, chat_db, chat_columns, chat_values, "chat", both if base_chat else None))
         update_clause = ", ".join(f"{c}=excluded.{c}" for c in chat_columns if c not in ("persona", "chat_id"))
         conn.execute(
             f"INSERT INTO sessions ({', '.join(chat_columns)}) VALUES ({', '.join('?' for _ in chat_columns)}) "
@@ -846,9 +900,9 @@ def _save(persona: str, chat_id: int, messages: list, collected: dict, greeted: 
 
     # Логируем уже после commit: вывод в stderr/файл под блокировкой записи SQLite
     # остановил бы все три процесса, если запись в лог вдруг зависнет.
-    for loaded, db_row, columns, values, kind in suspected:
-        _log_suspected_lost_update(persona, chat_id, loaded, db_row, columns, values, kind)
-    result = {"chat_row_version": chat_version, "focus_order_id": focus, "focus_set_at": focus_set_at,
+    for loaded, db_row, columns, values, kind, only in suspected:
+        _log_suspected_lost_update(persona, chat_id, loaded, db_row, columns, values, kind, only)
+    result = {**theirs, _BASE_CHAT: written_chat, _BASE_ORDER: written_order, "chat_row_version": chat_version, "focus_order_id": focus, "focus_set_at": focus_set_at,
               "order_id": order_id}
     if order_version is not None:
         result["row_version"] = order_version
@@ -872,13 +926,13 @@ def save_session(persona: str, chat_id: int, messages: list, collected: dict,
     return result.get("row_version", result["chat_row_version"])
 
 
-_CORE_KEYS = {"messages", "collected", "greeted", "done", "persona", "chat_id"}
+_CORE_KEYS = {"messages", "collected", "greeted", "done", "persona", "chat_id", _BASE_CHAT, _BASE_ORDER}
 
 
 def persist_session(persona: str, chat_id: int, session: dict, *, messages: list | None = None,
                     greeted: bool | None = None, done: bool | None = None) -> None:
-    """Сохраняет dict от get_session/get_order целиком (все поля, кроме persona/chat_id) и
-    кладёт обратно новые версии строк, order_id (если заказ только что заведён) и фокус —
+    """Сохраняет dict от get_session/get_order: всё, что в нём изменили после чтения; остальное остаётся как в
+    базе — его мог тем временем изменить другой процесс (issues.md #118). Кладёт в dict эти чужие изменения и новые версии строк, order_id (если заказ только что заведён) и фокус —
     чтобы повторное сохранение того же dict'а не выглядело как lost update."""
     extra = {k: v for k, v in session.items() if k not in _CORE_KEYS}
     result = _save(
@@ -887,8 +941,10 @@ def persist_session(persona: str, chat_id: int, session: dict, *, messages: list
         session.get("collected") or {},
         session.get("greeted", False) if greeted is None else greeted,
         session.get("done", False) if done is None else done,
-        extra,
+        extra, session.get(_BASE_CHAT), session.get(_BASE_ORDER),
     )
+    if "messages" in result:        # список тот же: на него держит ссылку ход
+        session["messages"][:] = result.pop("messages")
     session.update(result)
 
 
@@ -922,7 +978,7 @@ def save_order_state(order_id: str, **fields) -> bool:
         conn.close()
 
 
-CHAT_FIELDS = frozenset(_CHAT_COLUMNS) | {"messages", "greeted", "done"}
+CHAT_FIELDS = frozenset(_CHAT_COLUMNS) | {"messages", "greeted", "done", _BASE_CHAT}
 
 
 def create_order(persona: str, chat_id: int) -> str:

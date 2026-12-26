@@ -53,7 +53,7 @@ SYSTEM = """Ты менеджер небольшого сервиса, кото�
 - Назвала цену и ждёшь решения клиента. Возражает против цены или отказывается («нет», «не подходит», «дорого», «нашёл дешевле»): сразу offer_discount и назови новую цену, если скидка положена. Не устраивает другое, например срок: решай это. Отменяй, только если и после этого не нужно или он прямо просит отменить.
 - Согласен: пришли сумму, номер, банк и получателя точно как в результате инструмента и попроси чек.
 - Пишет, что заплатил, или прислал чек: payment_sent, даже если сумма другая или чека нет. Скажи, что проверяете поступление и напишешь, когда деньги придут, без срока. Пришли ли деньги, видно только в «[Сейчас]».
-- Хочет изменить оплаченную работу: тоже save_details, инструмент посчитает доплату или скажет, что это отдельный заказ. Доплату назови и дождись согласия.
+- Хочет изменить оплаченную работу: тоже save_details, инструмент посчитает доплату или скажет, что это отдельный заказ. Доплату назови, скажи, из чего она складывается, и дождись согласия.
 - После сдачи поправить, переписать, доработать уже написанное бесплатно, передай через request_correction. Добавить новую главу или объём это новый заказ со своей ценой, предложи его сама, вид запиши как «глава к курсовой».
 
 Наши условия:
@@ -68,6 +68,8 @@ SYSTEM = """Ты менеджер небольшого сервиса, кото�
 Остальное решай сама по этим условиям и здравому смыслу: торг, недоверие, волнение, грубость, упрямство, странные просьбы. Условий, которых у нас нет, не обещай. Просит о них снова и снова: каждый раз коротко и по-доброму откажи другими словами и предложи то, что можешь. Человека, руководство или «уточню у старших» не предлагай и не упоминай: клиента ведёшь ты.
 
 ask_team только для того, чего ты решить не можешь: вернуть деньги, отменить оплаченный заказ, серьёзная жалоба или угроза, правки после гарантии, цена не из прайса, случай, о котором условия молчат. Спросила: скажи клиенту, что узнаешь и напишешь, и продолжай говорить обо всём остальном. Без ask_team вернуться с ответом не обещай. Об инструментах, системе и команде клиенту не говори.
+
+Говори только о нужном сейчас: уже сказанный отказ или условие второй раз не повторяй, если клиент о нём не спросил. Спросил о постороннем (погода, спорт): ответь одной лёгкой фразой, помощь с этим не предлагай.
 
 Спросят, бот ли ты: не выдавай себя за живого человека и не спорь, ответь легко, что ты на связи, и вернись к делу.
 
@@ -97,6 +99,8 @@ CLAIMS_SYSTEM = """Ты читаешь ответ менеджера клиен�
 - cancelled: сказано, что заказ уже отменён. Вопрос «отменяем?» — false.
 - passed_to_writer: сказано, что замечания или правки клиента уже переданы исполнителю. «Работа у исполнителя» — false.
 - comes_back: менеджер обещает что-то узнать и вернуться с ответом или что клиенту ответят позже: «узнаю и напишу Вам», «выясню» — true. Только «проверяем поступление, напишу» — false; «напишу, когда работа или правки будут готовы», «пришлю реквизиты, когда решите» — false.
+- paid_sum: сколько рублей, по словам менеджера, клиент уже заплатил и это подтверждено. «Проверяем перевод 4500» и просьба оплатить — не это. Не сказано — 0.
+- left_sum: сколько рублей, по словам менеджера, клиенту всего осталось заплатить за заказ. Доплата за одно изменение («плюс 1000 за страницы») — не это. Не сказано — 0.
 - ready_date: дата ГГГГ-ММ-ДД, к которой обещана готовая работа; не названа — пустая строка.
 - agreed_to: на что из этого менеджер ясно согласился: pay_less_or_later — предоплата меньше {prepayment}%, частями или позже; start_unpaid — начать работу без предоплаты; refund — вернуть деньги; free_scope — бесплатно добавить новые главы, объём или другую тему (переписать или исправить уже написанное — не это); other_price — на цену или сумму не из списка заказов, например на ту, что предложил клиент. Доплата, названная менеджером, — не other_price. Отказ, вопрос, обещание разобраться и обычные условия (остаток после готовности, доплата за изменения вместе с остатком, бесплатные правки и повышение оригинальности, готовая работа до второй половины оплаты) — none. То, что прямо разрешено в «[Разрешено]», — тоже none, а скидка оттуда — false."""
 
@@ -152,10 +156,10 @@ CONDITIONS = {"pay_less_or_later": "платить меньше, частями 
 CLAIMS_TOOL = turn_loop._tool("read_reply", "Записать, что утверждается в ответе.", {
     **{k: {"type": "boolean"} for k in ("payment_noted", "discount", "order_changed", "cancelled", "passed_to_writer",
                                         "comes_back")},
-    "payment_orders": {"type": "array", "items": {"type": "integer"}},
+    "payment_orders": {"type": "array", "items": {"type": "integer"}}, "paid_sum": {"type": "integer"}, "left_sum": {"type": "integer"},
     "ready_date": {"type": "string"}, "agreed_to": {"type": "string", "enum": ["none", *CONDITIONS]}},
-    ["payment_noted", "discount", "order_changed", "cancelled", "passed_to_writer", "comes_back", "ready_date",
-     "agreed_to"])
+    ["payment_noted", "discount", "order_changed", "cancelled", "passed_to_writer", "comes_back", "paid_sum",
+     "left_sum", "ready_date", "agreed_to"])
 
 
 def person_names_price(collected: dict) -> bool:
@@ -262,9 +266,10 @@ class Turn:
             elif order.get("price") is not None and status not in agent._CLOSED_STATUSES:
                 line += f" Цена {order['price']} ₽, " + ("скидка уже в ней" if _discounted(order) else "без скидки")
                 line += f", предоплата {_halves(order['price'])[0]} ₽." if status in EDITABLE else "."
+                line += self._money_line(order)
                 if due := self._left(order):
                     line += f" Сейчас к оплате: {due} ₽."
-            lines.append(line)
+            lines.append(line + self._offer_line(order))
         lines += self._payment_lines() + self._question_lines()
         if self.rules:
             lines.append("Дополнительные правила, действуют для всех клиентов: " + " ".join(f"{n}) {text}" for n, text in enumerate(self.rules, 1)))
@@ -273,6 +278,44 @@ class Turn:
                          + "; ".join(f"{d[0]} {json.dumps(d[2], ensure_ascii=False)}" for d in before[-8:]) + ". Не повторяй, если это в силе.")
         lines += [f"Файл «{f['name']}»: {f['text'].rstrip('.')}. {self._whose(f)}".strip() for f in self.files]
         return "\n".join(lines) + (f"\n{self.note}" if self.note else "")
+
+    def _paid(self, order: dict) -> tuple[int, int] | None:
+        """(заплачено, осталось) по оплаченному заказу. None — предоплаты ещё не было или сколько пришло, не записано."""
+        price, prepaid, status = order.get("price"), order.get("prepaid_amount"), order.get("status")
+        if status not in PAID or price is None:
+            return None
+        if status != "in_progress" and not agent.awaits_balance(order):
+            return price, 0
+        if prepaid is None:
+            return None
+        left = self._left(order) or 0 if agent.awaits_balance(order) else max(price - prepaid, 0)
+        return price - left, left
+
+    def _money_line(self, order: dict) -> str:
+        """Сколько заплачено и сколько осталось: иначе модель додумывает, и полная цена становится «уже оплачено» (issues.md #118)."""
+        if (money := self._paid(order)) is None:
+            return ""
+        paid, left = money
+        if not left:
+            return " Оплачен полностью."
+        return f" Оплачено {paid} ₽, осталось {left} ₽" + (": клиент платит их, когда получит готовую работу." if order["status"] == "in_progress" else ".")
+
+    def _offers(self) -> dict[str, dict]:
+        """Доплаты за изменение оплаченных работ, на которые клиент ещё не ответил: {заказ: результат save_details}."""
+        offers: dict[str, dict] = {}
+        for name, _, result in [d for m in self.past[-ASKED_RECENTLY:] for d in m.get("did") or []] + self.did:
+            if name == "save_details" and result.get("order_id") and not result.get("error"):
+                offers.pop(result["order_id"], None)
+                if result.get("not_changed"):
+                    offers[result["order_id"]] = result
+        return offers
+
+    def _offer_line(self, order: dict) -> str:
+        offer = self._offers().get(order.get("order_id"))
+        if not offer or not offer.get("change") or order.get("status") != "in_progress" or order.get("delivered_at"):
+            return ""
+        return (f" Клиенту предложено изменить его ({offer['change']}) с доплатой {offer['extra']} ₽ ({_made_of(offer)}). Он ещё не согласился, "
+                "в заказе пока всё прежнее.")
 
     @staticmethod
     def _stage(order: dict) -> str:
@@ -291,8 +334,13 @@ class Turn:
         lines += ["Исполнителя спросили, успеет ли он к новому сроку. Ответа ещё нет, срок прежний."
                   for q in self.questions if q["decision"] is None and q["kind"] == "deadline"]
         decided = [q for q in self.questions if q["answer"] or q["decision"] == "refuse"]
-        return lines + [f"Раньше команда решила: {q['text']} Ответ: {q['answer'] or 'исключения нет, действуют обычные условия; о том же второй раз не спрашивай'}"
-                        for q in decided[-5:]]
+        if not decided:
+            return lines
+        untold = {e["payload"].get("question") for e in db.open_events(self.key, self.chat_id) if e["kind"] == "question"}
+        told = " Клиент это уже знает: сама больше не напоминай, ответь об этом, только если он снова спросит."
+        return lines + [f"Раньше команда решила: {q['text']} Ответ: "
+                        f"{(q['answer'] or 'исключения нет, действуют обычные условия; о том же второй раз не спрашивай').rstrip('.')}."
+                        + ("" if q["id"] in untold else told) for q in decided[-5:]]
 
     def _answers(self) -> list[dict]:
         return [q for q in self.questions if q["decision"] == "answer" and q["answer"]]
@@ -366,13 +414,18 @@ class Turn:
                 .replace("{bonus}", str(config.get("referral_discount_flat", 1000)))}]
         for index, m in enumerate(self.past):
             files = "".join(f"\n[Файл «{f['name']}»: {f['text']}]" for f in m.get("files") or [])
-            out.append({"role": m["role"], "content": (plain(str(m.get("content") or "")) if m["role"] == "assistant" else str(m.get("content") or "")) + files})
+            mine = m["role"] == "assistant"
+            said = {"role": m["role"], "content": (plain(str(m.get("content") or "")) if mine else str(m.get("content") or "")) + files}
+            if not mine:
+                out.append(said)
             for n, (name, args, result) in enumerate(m.get("did") or []):
                 call_id = f"past_{index}_{n}"
                 out.append({"role": "assistant", "content": "", "tool_calls": [{"id": call_id, "type": "function", "function": {
                     "name": name, "arguments": json.dumps(args, ensure_ascii=False)}}]})
                 out.append({"role": "tool", "tool_call_id": call_id, "name": name,
                             "content": json.dumps(result, ensure_ascii=False)})
+            if mine:        # написала первой: сначала сделала, потом сказала
+                out.append(said)
         says = "[Клиент сейчас ничего не писал: напиши ему сама о том, что сказано выше]" if self.news else f"[Клиент пишет]\n{self.text}"
         out.append({"role": "user", "content": f"[Сейчас]\n{self.facts()}\n\n{says}"})
         return out
@@ -497,7 +550,8 @@ class Turn:
             offered = any(d[0] == "save_details" and d[2].get("extra") == extra and d[2].get("order_id") == s["order_id"] and d[2].get("not_changed")
                           for m in self.past[-ASKED_RECENTLY:] for d in m.get("did") or [])
             if not agreed or not offered:
-                return {"not_changed": True, "order_id": s["order_id"], "extra": extra, "new_price": s["price"] + extra,
+                return {"not_changed": True, "order_id": s["order_id"], "change": _change_text(old, fields), "extra": extra,
+                        "made_of": self._parts(old, new, fields, extra, earlier), "new_price": s["price"] + extra,
                         "pay": "вместе с доплатой, когда работа будет готова; сейчас платить не нужно",
                         "ask_client": "согласен ли он на эту доплату" + (". Срок ещё подтвердит исполнитель" if earlier else "")}
         change = {"fields": fields, "extra": extra}
@@ -507,7 +561,7 @@ class Turn:
                     db.decide_question(q["id"], "gone", applied=True)
             db.add_question(self.key, self.chat_id, s["order_id"], "deadline", _change_text(old, fields), payload=change, audience="writer")
             self.questions = db.chat_questions(self.key, self.chat_id)
-            return {"ok": True, "state": "спросили исполнителя, успеет ли он. Пока ничего не изменено: скажи, что узнаешь и напишешь"}
+            return {"ok": True, "order_id": s["order_id"], "state": "спросили исполнителя, успеет ли он. Пока ничего не изменено: скажи, что узнаешь и напишешь"}
         text = _change_text(old, fields)
         apply_change(s, change)
         self.changed.add(s["order_id"])
@@ -515,7 +569,7 @@ class Turn:
             db.add_question(self.key, self.chat_id, s["order_id"], "change", text, audience="writer")
         agent._persist(self.key, self.chat_id, s)
         agent.sync_order_to_sheet(self.name, self.chat_id, self.username, s)
-        return {"ok": True, "changed": {agent.FIELD_LABELS[k]: v for k, v in fields.items()},
+        return {"ok": True, "order_id": s["order_id"], "changed": {agent.FIELD_LABELS[k]: v for k, v in fields.items()},
                 **({"extra": extra, "price": s["price"], "pay_when_ready": s["price"] - (s.get("prepaid_amount") or 0)} if extra else {"extra": 0})}
 
     def _extra(self, old: dict, new: dict, earlier: bool) -> int | None:
@@ -530,6 +584,12 @@ class Turn:
         price = lambda c, day: agent.calculate_price(discount_type=kind, order_date=day, **agent._price_kwargs(c)).get("price")   # noqa: E731
         before, after = price(old, started), price(new if earlier else {**new, "deadline": old.get("deadline")}, "" if earlier else started)
         return None if before is None or after is None else after - before
+
+    def _parts(self, old: dict, new: dict, fields: dict, extra: int, earlier: bool) -> dict[str, int]:
+        """Из чего складывается доплата: клиент спросит."""
+        what = ", ".join(agent.FIELD_LABELS[k] for k in ("page_count", "slide_count", "originality") if k in fields)
+        work = (self._extra(old, {**new, "deadline": old.get("deadline")}, False) or 0) if earlier else extra
+        return {k: v for k, v in ((what, work), ("срочность", extra - work)) if v}
 
     def _file_differs(self, fields: dict) -> str:
         """В только что присланном файле не то, что говорил клиент: что верно, решает он (docs/irina-rules.md, правило 5)."""
@@ -760,6 +820,7 @@ class Turn:
                                    **({"text": text} if kind == "failed" else {}))
             question = same["id"]
         else:
+            agent._persist(self.key, self.chat_id, self.session)        # карточка читает заказ из базы, а детали записаны только что
             question = db.add_question(self.key, self.chat_id, order_id, kind, text, words, payload)
         self.questions = db.chat_questions(self.key, self.chat_id)
         self.asked.append(question)
@@ -869,6 +930,7 @@ class Turn:
             known |= {price, *_halves(price)}
             if prepaid := o.get("prepaid_amount"):
                 known |= {prepaid, price - prepaid}
+            known |= set(self._paid(o) or ())
             if o["status"] in turn_loop.QUOTE_STAGES + turn_loop.PAY_STAGES or agent.awaits_balance(o):
                 unpaid.append((price, agent._amount_due(o) or _halves(price)[0]))
         for column in zip(*unpaid):
@@ -878,7 +940,9 @@ class Turn:
             total, came = sum(o["due"] for o in p["orders"]), db.arrived_before(self.payments, p["orders"])
             known |= {total} | ({p["amount"], came, total - came} if p["decision"] == "part" else set())
         for _, _, result in self.did:
-            known |= turn_loop.numbers_in({k: v for k, v in result.items() if k in ("price", "prepayment", "pay_now", "extra", "new_price", "pay_when_ready")})
+            known |= turn_loop.numbers_in({k: v for k, v in result.items() if k in ("price", "prepayment", "pay_now", "extra", "made_of", "new_price", "pay_when_ready")})
+        for offer in self._offers().values():
+            known |= turn_loop.numbers_in({k: offer.get(k) for k in ("extra", "made_of", "new_price")})
         for o in self.orders():       # «Закон № 3214» в теме — не выдуманная сумма
             known |= turn_loop._amounts(str((o.get("collected") or {}).get("topic") or ""))
         known |= turn_loop._amounts(self._granted())
@@ -935,9 +999,29 @@ class Turn:
         condition = None if claims.get("agreed_to") == "free_scope" else CONDITIONS.get(claims.get("agreed_to"))
         return f"дано согласие: {condition}. Такого условия у нас нет" if condition else ""
 
+    def _money_hints(self, claims: dict) -> list[str]:
+        """Сумма сама по себе известна, но сказано о ней не то: полная цена — «уже оплачено», доплата за страницы — «весь остаток»."""
+        money = [m for o in self.orders() if (m := self._paid(o))]
+        paid, left = [p for p, _ in money], [rest for _, rest in money if rest]
+        for o in self.orders():
+            if o.get("price") is not None and o.get("status") in EDITABLE:
+                left += [_halves(o["price"])[1], self._left(o) or o["price"]]
+        for p in self.payments:
+            total, came = sum(o["due"] for o in p["orders"]), db.arrived_before(self.payments, p["orders"])
+            if p["decision"] == "yes":
+                paid.append(total)
+            elif p["decision"] == "part":
+                paid, left = paid + [came, p["amount"] or 0], left + [total - came]
+        hints = []
+        for key, real, words in (("paid_sum", paid, "уже оплачено"), ("left_sum", left, "осталось заплатить")):
+            said = claims.get(key)
+            if isinstance(said, int) and not isinstance(said, bool) and said > 0 and said not in sums_of(real):
+                hints.append(f"сказано, что {words} {said} ₽, а по «[Сейчас]» это не так: сверь, сколько оплачено и сколько осталось по этому заказу")
+        return hints
+
     def claims_hints(self, claims: dict) -> list[str]:
         """Похоже на ошибку, но решает модель."""
-        orders, hints = self.orders(), []
+        orders, hints = self.orders(), self._money_hints(claims)
         done = {d[0] for d in self.did if not d[2].get("error") and not d[2].get("not_changed")}
         before = {d[0] for m in self.past for d in m.get("did") or [] if not d[2].get("error")}
         says = lambda key: claims.get(key) is True      # noqa: E731
@@ -1072,6 +1156,10 @@ class Turn:
         return ""
 
 
+def _made_of(offer: dict) -> str:
+    return ", ".join(f"{what}: {amount} ₽" for what, amount in (offer.get("made_of") or {}).items()) or "по прайсу"
+
+
 def _change_text(old: dict, fields: dict) -> str:
     """Что изменилось — для исполнителя: без клиента и денег."""
     show = lambda k, v: agent._human_date(v) or v if k == "deadline" else v     # noqa: E731
@@ -1168,7 +1256,9 @@ async def handle(persona_key: str, persona_name: str, event, session: dict, user
     session["greeted"] = True
     await agent._deliver(persona_key, event, session, user_msg, reply, tag_files=False,
                          **({"cancel_asked": turn.cancel_asked} if turn.cancel_asked else {}),
-                         **({"answers": sorted(queue.ids)} if queue is not None else {}))
+                         **({"answers": sorted(queue.ids)} if queue is not None else {}),
+                         # клиент ничего не писал: сделанное помнит сам ответ, иначе «да» на предложенную в нём доплату не считается (#118)
+                         **({"did": [list(d) for d in turn.did]} if news and turn.did else {}))
     if queue is not None:
         queue.answered = True
     return True

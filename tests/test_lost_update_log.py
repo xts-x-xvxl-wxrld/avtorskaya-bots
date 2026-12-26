@@ -2,8 +2,8 @@
 
 Три процесса пишут в одну строку сессии целиком по снимку, считанному в начале хода. Если
 между чтением и записью строку изменил кто-то другой (здесь — db.claim_order, как это делает
-control_bot), save_session должен это заметить и записать в лог и в lost_updates.jsonl, а
-обычные последовательные сохранения — не шуметь.
+control_bot), его изменения остаются (issues.md #118); то же самое поле изменили оба — это видно в логе
+и в lost_updates.jsonl, а обычные последовательные сохранения — не шумят.
 
 Запуск:  python -m unittest discover -s tests -v
 """
@@ -40,11 +40,44 @@ class LostUpdateDetection(unittest.TestCase):
             return []
         return [json.loads(line) for line in self.log_path.read_text(encoding="utf-8").splitlines()]
 
-    def test_stale_save_after_claim_is_logged(self):
+    def test_changes_of_another_process_survive(self):
+        self._quoted_session()
+        stale = db.get_session("irina", 1)
+        messages = stale["messages"]
+        messages.append({"role": "user", "content": "привет"})
+        self.assertTrue(db.claim_order("o1", 42))
+        control = db.get_order("o1")                 # бот команды сохраняет заказ целиком, пока у персоны идёт ход
+        control.update(deliverable_review_notified=True, escalation_notify_count=2)
+        db.persist_session("irina", 1, control)
+        stale["status"] = "awaiting_prepayment"
+
+        with self.assertNoLogs("bot.db", "WARNING"):
+            agent._persist("irina", 1, stale)
+            self.assertEqual((stale["claimed_by"], stale["deliverable_review_notified"]), (42, True), "ход видит чужие изменения")
+            stale["price"] = 500
+            agent._persist("irina", 1, stale)        # и второе сохранение их не откатывает
+        saved = db.get_session("irina", 1)
+        self.assertEqual((saved["status"], saved["price"], saved["claimed_by"], saved["deliverable_review_notified"],
+                          saved["escalation_notify_count"], len(saved["messages"])), ("awaiting_prepayment", 500, 42, True, 2, 1))
+        self.assertEqual(self._entries(), [])
+
+    def test_messages_of_another_save_survive_in_the_same_list(self):
+        self._quoted_session()
+        stale = db.get_session("irina", 1)
+        kept = stale["messages"]
+        other = db.get_session("irina", 1)
+        other["messages"].append({"role": "assistant", "content": "готово"})
+        agent._persist("irina", 1, other)
+        db.persist_session("irina", 1, stale)
+        self.assertIs(stale["messages"], kept)
+        self.assertEqual(kept[-1]["content"], "готово")
+        self.assertEqual(db.get_session("irina", 1)["messages"], kept)
+
+    def test_same_field_changed_by_both_is_logged(self):
         self._quoted_session()
         stale = db.get_session("irina", 1)           # снимок, как в начале хода персоны
         self.assertTrue(db.claim_order("o1", 42))    # control_bot: /claim между чтением и записью
-        stale["status"] = "awaiting_prepayment"
+        stale.update(status="awaiting_prepayment", claimed_by=7)
 
         with self.assertLogs("bot.db", "WARNING") as logs:
             agent._persist("irina", 1, stale)
@@ -53,8 +86,7 @@ class LostUpdateDetection(unittest.TestCase):
         (entry,) = self._entries()
         self.assertEqual((entry["persona"], entry["chat_id"], entry["order_id"]), ("irina", 1, "o1"))
         self.assertEqual((entry["loaded_version"], entry["db_version"]), (1, 2))
-        self.assertEqual(entry["changed"]["claimed_by"], ["42", "None"])   # чужая запись затёрта
-        self.assertIn("status", entry["changed"])
+        self.assertEqual(entry["changed"], {"claimed_by": ["42", "7"]})   # чужая запись затёрта; status менял только ход
         self.assertTrue(entry["overwritten_writer"])
 
     def test_sequential_saves_do_not_log(self):
@@ -76,6 +108,7 @@ class LostUpdateDetection(unittest.TestCase):
         self._quoted_session()
         stale = db.get_session("irina", 1)
         db.claim_order("o1", 42)
+        stale["claimed_by"] = 7
         self.log_path.mkdir()                          # открыть как файл нельзя — запись лога упадёт
 
         with self.assertLogs("bot.db", "ERROR"):

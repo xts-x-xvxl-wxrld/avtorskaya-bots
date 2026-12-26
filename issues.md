@@ -4973,7 +4973,7 @@ model thinks and at least as long as the reply would take (8 characters a second
 
 ---
 
-## 118. Live test of #113-#117: wrong sums about paid money, an old refusal repeated — OPEN
+## 118. Live test of #113-#117: wrong sums about paid money, an old refusal repeated — FIXED 2026-12-26 (offline tests, not deployed)
 
 Found 2026-12-26 19:07-19:45 MSK in the test chat (one order from the first message to `completed`, 40 pages instead of 15, a correction before the
 second half was paid, a refund demand, an article cancelled). What worked: files with payment details in one message, `owes_balance` through the
@@ -4982,7 +4982,7 @@ correction, partial payment, the price named by an admin, the rule list, an edit
 1. **She says money is paid when it is not.** «Вы уже оплатили 4500 ₽» with 2250 ₽ paid, confirmed again when asked, and «останется доплатить 2250 ₽»
    with 4500 ₽ left. `Turn.facts()` gives a paid order's price, but not what is paid and what is left; `_known_amounts` lets the sums through,
    because the full price and the earlier sums are known.
-2. **The refused refund is repeated in 7 replies**, until the client complains. `_question_lines` keeps «Раньше команда решила» in every turn and
+2. **The refused refund is repeated in 6 more replies**, also after the client complained. `_question_lines` keeps «Раньше команда решила» in every turn and
    nothing says that the client already knows.
 3. **An extra cost is not explained.** 4275 ₽ was 2250 ₽ for pages and 30% for urgency; `_change_paid` returns only the total. Asked why, she
    explained another number and dropped the offer.
@@ -4992,6 +4992,26 @@ correction, partial payment, the price named by an admin, the rule list, an edit
    (`LOST_UPDATE_SUSPECTED`). A second review card could follow; it did not here, the work was approved first.
 7. Small: `MessageNotModifiedError` in `_cb_ask` when the writer is also an admin (the card is already right); an offer to tell the weather; the
    price card shows no details of the order until it is answered.
+
+**Fixed:**
+1. `Turn.facts()` says what is paid and what is left for every paid order. The reply reader also returns `paid_sum` and `left_sum`; a sum that does
+   not match the orders is pointed out once (`_money_hints`). The model has the last word, as with the other hints.
+2. A decision whose event is closed is marked «Клиент это уже знает»; the general rule is in SYSTEM.
+3. `save_details` returns `made_of` (pages or originality, urgency). An offer the client has not answered stays in the facts (`_offers`), also when she
+   made it in a message she wrote first: that message now keeps its `did`. Without it the client's «да» did not count as agreement.
+4. After «Не успею» she is told what else was asked for, and offers it at its own price.
+5. `FIELD_ORDER` has pages and slides, for admins and writers.
+6. `db._save` writes only the fields changed since the session was read (`_keep_theirs`); the rest stays as another process left it. When both changed
+   the same field, ours wins as before and `LOST_UPDATE_SUSPECTED` is logged. This closes the overwriting from #20.
+7. The error is caught; the question is asked after the order is saved; one light sentence about things outside the work, no offer to help.
+
+**Everything through the new loop** (the owner's decision 2026-12-26: the old code stays as a fallback and is not removed). `ONE_LOOP=on` in
+`.env` sends every client message to `bot/one_loop.py`; `test_no_stage_reaches_the_old_code` checks every order stage and both kinds of pause. At start the
+log warns when the old code still answers somebody. At the switch, a file without a caption that the old code has already taken is not taken again
+(`catch_up`). Shared and unchanged: prices, payment details, files, the sheet, the fixed messages of `bot/scheduler.py`, and `answer_after_resume` for
+pauses that began before the queue.
+
+**Open:** not tried with the real model or on Telegram. On the server `ONE_LOOP` is still `test`.
 
 ---
 
@@ -5087,3 +5107,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #117 built 2026-12-26 (offline tests, not deployed): online, read marks and typing.
 #113-#117 deployed 2026-12-26 19:04 MSK at the owner's request (branch code-decides 00a238b, not master; 9 files in bot/ and the tone guide; both bots restarted; ONE_LOOP=test for one test chat; tests 1221/1221 locally and in a server staging copy; new tables events, payments, questions, rules and order columns added on start, 12 orders unchanged; backup /root/predeploy-117-20261226). The plainer fixed messages of the scheduler reach every chat. Not yet tried on live Telegram.
 #113-#117 tried on live Telegram 2026-12-26 19:07-19:45 MSK (one test chat, no failed turns). Found #118.
+#118 fixed 2026-12-26 (offline tests 1233/1233, not deployed): the live-test findings; `ONE_LOOP=on` is the recommended setting, the old code is a fallback.

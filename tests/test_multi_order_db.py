@@ -170,8 +170,10 @@ class TwoOrdersInOneChat(Base):
         db.save_session("irina", 5, messages=[], collected={}, greeted=True, done=False, order_id="B",
                         status="quoted", claimed_by=7, row_version=stale_b["row_version"],
                         chat_row_version=stale_b["chat_row_version"])
+        stale_b["claimed_by"] = 8
         with self.assertLogs("bot.db", "WARNING") as logs:
             db.persist_session("irina", 5, stale_b)
+        self.assertEqual(db.get_order("B")["status"], "quoted", "этого мы не меняли")
         self.assertIn("row=order", logs.output[0])
         self.assertIn("order=B", logs.output[0])
 
