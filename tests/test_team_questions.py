@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from telethon.errors import MessageNotModifiedError  # noqa: E402
 
-from bot import agent, control_bot, db, one_loop, scheduler  # noqa: E402
+from bot import agent, control_bot, db, one_loop, outcomes, scheduler  # noqa: E402
 from test_inbox import ADMIN, Queue  # noqa: E402
 from test_multi_order_agent import CHAT, COURSE  # noqa: E402
 from test_one_loop import PAY, act, says  # noqa: E402
@@ -121,10 +121,11 @@ class Questions(Team):
         await self.type("не вернём, половина уже написана")
         self.seen_messages.clear()
         await self.news(text_resp("Вернуть не получится, половина написана"), says())
-        self.assertNotIn("Клиент это уже знает", self.state_text(0))
+        self.assertNotIn("клиент это знает", self.state_text(0))
         self.seen_messages.clear()
         await self.client_writes("ладно. а срок какой?", text_resp("Как договорились"), says())
-        self.assertIn("Ответ: не вернём, половина уже написана. Клиент это уже знает", self.state_text(0))
+        self.assertIn("клиент это знает. Сама не напоминай", self.state_text(0))
+        self.assertIn("(курсовая) есть ответ: не вернём, половина уже написана.", self.state_text(0))
 
     async def test_refund_closes_the_order_only_after_the_second_tap(self):
         await self.asked_for_money()
@@ -146,7 +147,7 @@ class Questions(Team):
         self.assertIn("исключения нет", self.state_text(-2))
         self.assertEqual(len(self.sent), 1)
         await self.client_writes("алло", text_resp("Я на связи"), says())
-        self.assertIn("о том же второй раз не спрашивай", self.state_text(-2))
+        self.assertIn("О том же второй раз не спрашивай", self.state_text(-2))
 
     async def test_admin_writes_himself(self):
         await self.asked_for_money()
@@ -376,11 +377,10 @@ class PaidWork(Team):
         self.seen_messages.clear()
         await self.news(text_resp("Раньше не успеем, срок прежний"), says())
         self.assertIn("прямо и мягко, что к ", self.state_text(0))
-        self.assertNotIn("Исполнитель уже ответил", self.state_text(0), "об этом она сейчас и пишет")
+        self.assertNotIn("Уже было", self.state_text(0), "об этом она сейчас и пишет")
         self.seen_messages.clear()
         await self.client_writes("так что там со сроком?", text_resp("Раньше не успеем"), says())
-        self.assertIn("Исполнитель уже ответил: к ", self.state_text(0))
-        self.assertIn("не успеет (курсовая), срок прежний", self.state_text(0))
+        self.assertIn(f"Исполнитель ответил: к {agent._human_date(SOON)} не успеет (курсовая). Срок тогда не изменился", self.state_text(0))
         self.assertNotIn("Ответа ещё нет", self.state_text(0))
 
     async def left_in_notes(self, happened=None, **order) -> str:
@@ -402,7 +402,7 @@ class PaidWork(Team):
         stage = {"guarantee": {"status": "completed", "delivered_at": old}, "payment": {"status": "quoted", "claimed_by": None},
                  "price": {"status": "collecting", "claimed_by": None, "price": None}}
         kinds = {*one_loop.WHY, *one_loop.WHY_BY_CODE, *control_bot.ASK_YES_NO}
-        quiet = {"self", "gone", "told"}       # ответит человек, уже не нужно, сказано исполнителю
+        quiet = set(outcomes.SILENT) | {"self"}        # о «self» — test_kind_nobody_described: сообщать клиенту нечего
         for kind in sorted(kinds):
             buttons = [d for d, label in zip(("yes", "no"), control_bot.ASK_YES_NO.get(kind, ())) if label]
             texts = [] if kind == "deadline" else [d for d in control_bot.ASK_DECIDED if d not in quiet]
@@ -419,6 +419,38 @@ class PaidWork(Team):
                     before = await self.left_in_notes(**stage.get(kind, {}))
                     self.assertNotEqual(await self.left_in_notes(happened, **stage.get(kind, {})), before)
 
+    async def test_kind_nobody_described(self):
+        """#121: вид вопроса и кнопка, о которых код ничего не знает, всё равно и сообщаются, и остаются в памяти."""
+        self.work()
+
+        def decide(kind, decision):
+            db.add_question("irina", CHAT, "A", kind, "Можно ли прислать главы на бумаге?")
+            db.decide_question(db.open_questions()[-1]["id"], decision, ADMIN)
+        for kind, decision in (("выдуманный", "yes"), ("other", "выдуманная кнопка"), ("other", "self")):
+            with self.subTest(kind=kind, decision=decision):
+                notes = await self.left_in_notes(lambda: decide(kind, decision))
+                self.assertIn("Уже было", notes)
+                self.assertIn("прислать главы на бумаге» (курсовая)", notes.split("Уже было")[1])
+
+    async def test_news_and_memory_are_the_same_words(self):
+        """#121: второго текста, который можно забыть, нет."""
+        self.work()
+        for kind, decision, answer in (("other", "answer", "можно"), ("other", "refuse", None), ("guarantee", "yes", None), ("money_back", "refunded", None)):
+            db.add_question("irina", CHAT, "A", kind, "Суть.")
+            db.decide_question(db.open_questions()[-1]["id"], decision, ADMIN, answer)
+        db.add_payment("irina", CHAT, [{"order_id": "A", "due": 3500, "final": False}], "", [], "")
+        db.decide_payment(db.open_payments()[-1]["id"], "part", ADMIN, 1000)
+        orders, payments, questions = [db.get_order("A")], db.chat_payments("irina", CHAT), db.chat_questions("irina", CHAT)
+        told = outcomes.news(payments, questions, orders, payments)
+        kept = "\n".join(outcomes.history(payments, questions, orders))
+        self.assertEqual(len(told), 5)
+        for outcome in [outcomes.of_payment(p, orders, payments) for p in payments] + [outcomes.of_question(q, orders) for q in questions]:
+            self.assertIn(outcome.fact, "\n".join(told))
+            self.assertIn(outcome.fact, kept)
+        self.assertNotIn("Узнай", kept)
+        with self.assertRaises(ValueError):
+            outcomes.Outcome("")
+
     async def test_money_that_nobody_waited_for_is_not_asked_twice(self):
         def came(decision):
             def go():
@@ -432,7 +464,7 @@ class PaidWork(Team):
         def back():
             db.add_question("irina", CHAT, "A", "money_back", "Возврат")
             db.decide_question(db.open_questions()[-1]["id"], "refunded", ADMIN)
-        self.assertIn("Деньги за него клиенту вернули переводом", await self.left_in_notes(back))
+        self.assertIn("Деньги клиенту вернули переводом, заказ закрыт", await self.left_in_notes(back))
         self.assertIn("Гарантия вышла", await self.left_in_notes(status="completed", delivered_at="2026-01-01 00:00:00"))
         self.assertIn("Гарантия до ", await self.left_in_notes(status="completed", delivered_at=agent._now()))
         self.assertIn("Переданные правки: исправить введение.", await self.left_in_notes(status="revision_in_progress", correction_text="исправить введение"))
@@ -447,8 +479,8 @@ class PaidWork(Team):
             for payment in db.open_payments():
                 db.decide_payment(payment["id"], "no", ADMIN)
         notes = await self.left_in_notes(happened, status="awaiting_prepayment", claimed_by=None)
-        self.assertIn("Перевод 3500 ₽ за заказ 1 проверили", notes)
-        self.assertIn("Перевод 1000 ₽ за заказ 2 проверили", notes)
+        self.assertIn("Перевод 3500 ₽ (курсовая: Маркетинг в соцсетях, заказ 1) проверили и не нашли", notes)
+        self.assertIn("Перевод 1000 ₽ (курсовая: Вторая, заказ 2) проверили и не нашли", notes)
         db.save_order_state("B", status="in_progress")
         db.add_question("irina", CHAT, "B", "deadline", "срок", payload={"fields": {"deadline": SOON}, "extra": 0}, audience="writer")
         db.add_question("irina", CHAT, "A", "money_back", "Просит возврат.")
@@ -496,7 +528,7 @@ class PaidWork(Team):
         await self.news(text_resp("К этому сроку не успеем, остаётся прежний"), says())
         order = db.get_order("A")
         self.assertEqual((order["collected"]["deadline"], order["price"], len(self.sent)), (FAR, 7000, 1))
-        self.assertIn("не успевает", self.state_text(-2))
+        self.assertIn("не успеет", self.state_text(-2))
 
     async def test_price_does_not_grow_because_time_has_passed(self):
         """Срочность считается со дня заказа: иначе лишние страницы за неделю до срока стоили бы ещё и 30%."""

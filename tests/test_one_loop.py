@@ -397,7 +397,7 @@ class Payment(Harness):
         rest = PAY.replace("3500", "2500")
         event, _ = await self.run_turn("куда остальное?", act("send_requisites"), text_resp(rest), says())
         self.assertEqual(event.sent, [rest])
-        self.assertIn("пришло 1000 ₽ из 3500 ₽, не хватает 2500 ₽", str(self.seen_messages[-3]))
+        self.assertIn("Пришло 1000 ₽ из 3500 ₽ (курсовая), не хватает 2500 ₽", str(self.seen_messages[-3]))
 
     async def test_requisites_only_from_the_action_and_exact(self):
         self.course()

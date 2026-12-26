@@ -20,7 +20,7 @@ import time
 import unicodedata
 from datetime import datetime, timedelta
 
-from . import agent, client_files, collect, db, methodics, pricing, turn_loop, usage
+from . import agent, client_files, collect, db, methodics, outcomes, pricing, turn_loop, usage
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +31,6 @@ NOBODY_ANSWERS = "обещано узнать и вернуться с отве�
 MAX_LATE = 2                # сколько раз дописывать ответ, если клиент пишет, пока он готовится
 RETRY_SECONDS = 3
 ASKED_RECENTLY = 12         # сообщений: «точно отменяем?» помним и после паузы, второй раз не спрашиваем
-REMEMBERED = 15             # решений команды в «[Сейчас]»
 FIELDS = ("work_type", "topic", "deadline", "originality", "page_count", "slide_count", "methodics", "wishes", "referral")
 EDITABLE = ("collecting", "quoted", "discount_offered", "awaiting_prepayment")
 NO_CHECK = "не требуется"    # вуз не проверяет оригинальность: клиент сказал это сам
@@ -276,7 +275,7 @@ class Turn:
             if self._cancel_waits(order):
                 line += " Ты спросила, точно ли его отменить. Клиент ещё не подтвердил, заказ НЕ отменён."
             lines.append(line + self._offer_line(order) + self._after_line(order))
-        lines += self._payment_lines() + self._question_lines()
+        lines += self._waiting() + self._history()
         if self.rules:
             lines.append("Дополнительные правила, действуют для всех клиентов: " + " ".join(f"{n}) {text}" for n, text in enumerate(self.rules, 1)))
         if before := self.user_msg.get("did_before"):
@@ -339,61 +338,33 @@ class Turn:
         return ("готовая работа уже у клиента, ждём вторую половину оплаты" if status == "awaiting_final_payment" else
                 f"готовая работа у клиента, {agent._STATUS_HUMAN[status]}; вторая половина ещё не оплачена")
 
-    def _question_lines(self) -> list[str]:
-        """Что у команды спросили и что она решила: второй раз не спрашивать, решённое помнить."""
-        lines = [f"Команда уже решает{self._about(q)}: {q['text']} Ответа ещё нет, второй раз не спрашивай; торопят — скажи, что ещё узнаёшь."
-                 for q in self.questions if q["decision"] is None and q["audience"] == "admin" and q["kind"] != "failed"]
-        for q in self.questions:
-            if q["decision"] is None and q["kind"] == "deadline":
-                asked = q["payload"].get("fields", {}).get("deadline")
-                lines.append(f"Исполнителя спросили, успеет ли он к новому сроку{f' {agent._human_date(asked) or asked}' if asked else ''}{self._about(q)}. "
-                             "Ответа ещё нет, срок прежний.")
-        untold = {e["payload"].get("question") for e in db.open_events(self.key, self.chat_id) if e["kind"] == "question"}
-        lines += self._refused_dates(untold) + self._yes_no_lines(untold)
-        decided = [q for q in self.questions if q["answer"] or q["decision"] == "refuse"]
-        if not decided:
-            return lines
-        told = " Клиент это уже знает: сама больше не напоминай, ответь об этом, только если он снова спросит."
-        return lines + [f"Раньше команда решила{self._about(q)}: {q['text']} Ответ: "
-                        f"{(q['answer'] or 'исключения нет, действуют обычные условия; о том же второй раз не спрашивай').rstrip('.')}."
-                        + ("" if q["id"] in untold else told) for q in decided[-REMEMBERED:]]
-
-    def _about(self, question: dict) -> str:
-        """О каком заказе вопрос: у трети клиентов их несколько."""
+    def _waiting(self) -> list[str]:
+        """Чего ещё ждём от людей: второй раз не спрашивать."""
         numbers = {o["order_id"]: n for n, o in enumerate(self.orders(), 1)}
-        number = numbers.get(question["order_id"])
-        return f" (заказ {number})" if number and len(numbers) > 1 else ""
-
-    def _yes_no_lines(self, untold: set) -> list[str]:
-        """Решения одной кнопкой, без текста: стадия заказа о них не говорит (issues.md #120)."""
-        orders, last = {o["order_id"]: o for o in self.orders()}, {}
-        for q in self.questions:
-            if q["kind"] in ("payment", "guarantee") and q["decision"] in ("yes", "no"):
-                last[q["kind"], q["order_id"]] = q
+        about = lambda order_id: f" (заказ {numbers[order_id]})" if order_id in numbers and len(numbers) > 1 else ""     # noqa: E731
         lines = []
-        for (kind, order_id), q in last.items():
-            order = orders.get(order_id)
-            if q["id"] in untold or not order or order["status"] in agent._CLOSED_STATUSES:
+        for p in self.payments:
+            if p["decision"] is None:
+                which = ", ".join(str(numbers[o["order_id"]]) for o in p["orders"] if o["order_id"] in numbers)
+                lines.append(f"Клиент сообщил о переводе {sum(o['due'] for o in p['orders'])} ₽ за заказ {which}: поступление проверяют, деньги ещё не подтверждены.")
+        for q in self.questions:
+            if q["decision"] is not None or q["kind"] in ("failed", "change"):      # сбой и весть исполнителю клиента не касаются
                 continue
-            if kind == "guarantee":
-                if q["decision"] == "yes" and order_id in agent._guarantee_expired([order]):
-                    lines.append(f"Гарантия вышла, но исправить бесплатно разрешили{self._about(q)}: request_correction.")
-            elif any(p["decision"] == "yes" and (p["decided_at"] or "") >= q["decided_at"] and order_id in {i["order_id"] for i in p["orders"]}
-                     for p in self.payments):
-                continue        # потом оплатили обычным путём
-            elif q["decision"] == "yes":
-                lines.append(f"Деньги, о которых клиент писал{self._about(q)}, пришли, хотя заказ оплаты не ждал. Они у нас: второй раз платить не проси. "
-                             "Хочет продолжить заказ — ask_team, other; вернуть — money_back.")
+            if q["kind"] == "deadline":
+                asked = q["payload"].get("fields", {}).get("deadline")
+                lines.append(f"Исполнителя спросили, успеет ли он к новому сроку{f' {agent._human_date(asked) or asked}' if asked else ''}{about(q['order_id'])}. "
+                             "Ответа ещё нет, срок прежний.")
             else:
-                lines.append(f"Перевод, о котором клиент писал{self._about(q)}, проверили и не нашли. Настаивает или прислал чек — payment_sent, "
-                             "проверят ещё раз.")
+                lines.append(f"Команда уже решает{about(q['order_id'])}: {q['text']} Ответа ещё нет, второй раз не спрашивай; торопят — скажи, что ещё узнаёшь.")
         return lines
 
+    def _history(self) -> list[str]:
+        """Что люди уже решили. Слова — из того же места, откуда взята новость для клиента (bot/outcomes.py)."""
+        past = outcomes.history(self.payments, self.questions, self.orders(), self.note)
+        return ["Уже было, клиент это знает. Сама не напоминай, отвечай об этом, только если он спросит:", *past] if past else []
+
     def _after_line(self, order: dict) -> str:
-        """Чем заказ кончился: в стадии этого нет, а из переписки оно уходит (issues.md #120)."""
-        if order.get("status") == "cancelled":
-            back = next((q for q in reversed(self.questions) if q["order_id"] == order["order_id"] and q["decision"] == "refunded"), None)
-            return f" Деньги за него клиенту вернули переводом {agent._human_date(back['decided_at'][:10])}." if back else ""
+        """Правки в работе и гарантия: в стадии этого не видно (issues.md #120)."""
         if order.get("status") in ("revision_requested", "revision_in_progress"):
             return f" Переданные правки: {str(order['correction_text'])[:300].rstrip('.')}." if order.get("correction_text") else ""
         if (order.get("status") == "completed" or order.get("owes_balance")) and order.get("delivered_at"):
@@ -401,21 +372,6 @@ class Turn:
             over = order["order_id"] in agent._guarantee_expired([order])
             return f" Гарантия {'вышла' if over else 'до'} {agent._human_date(until.strftime('%Y-%m-%d'))}."
         return ""
-
-    def _refused_dates(self, untold: set) -> list[str]:
-        """«Не успею» исполнителя: без этого она говорит, что ответа ещё нет (issues.md #119)."""
-        refused = {}
-        for q in self.questions:
-            if q["kind"] == "deadline":
-                refused[q["order_id"]] = q
-        lines, orders = [], {o["order_id"]: o for o in self.orders()}
-        labels = agent._order_labels(list(orders.values()))
-        for order_id, q in refused.items():
-            asked, order = q["payload"].get("fields", {}).get("deadline"), orders.get(order_id)
-            if q["decision"] == "no" and q["id"] not in untold and asked and order and order["status"] == "in_progress" and (order.get("collected") or {}).get("deadline") != asked:
-                lines.append(f"Исполнитель уже ответил: к {agent._human_date(asked) or asked} не успеет ({labels[order_id]}), срок прежний. "
-                             "Спросит об этом сроке, так и скажи; сама не напоминай.")
-        return lines
 
     def _answers(self) -> list[dict]:
         return [q for q in self.questions if q["decision"] == "answer" and q["answer"]]
@@ -437,23 +393,10 @@ class Turn:
         """Перевод за этот заказ, который сейчас проверяют."""
         return next((p for p in self.payments if p["decision"] is None and db.same_due(p["orders"], [self._due_item(order)])), None)
 
-    def _payment_lines(self) -> list[str]:
-        numbers = {o["order_id"]: n for n, o in enumerate(self.orders(), 1) if agent._amount_due(o)}
-        lines = []
-        for p in self.payments:
-            waiting = [o for o in self.orders() if o["order_id"] in numbers and db.same_due(p["orders"], [self._due_item(o)])]
-            if not waiting:
-                continue
-            who, total = ", ".join(str(numbers[o["order_id"]]) for o in waiting), sum(o["due"] for o in p["orders"])
-            if p["decision"] is None:
-                lines.append(f"Клиент сообщил о переводе {total} ₽ за заказ {who}: поступление проверяют, деньги ещё не подтверждены.")
-            elif p["decision"] == "no" and p is [q for q in self.payments if db.same_due(q["orders"], p["orders"])][-1]:
-                lines.append(f"Перевод {total} ₽ за заказ {who} проверили и не нашли. Клиент настаивает, что платил, или прислал чек — "
-                             "payment_sent, проверят ещё раз.")
-            elif p["decision"] == "part" and p is next(q for q in reversed(self.payments) if q["decision"] == "part" and db.same_due(q["orders"], p["orders"])):
-                came = db.arrived_before(self.payments, p["orders"])
-                lines.append(f"За заказ {who} пришло {came} ₽ из {total} ₽, не хватает {total - came} ₽.")
-        return lines
+    def _money_checked(self) -> bool:
+        """Перевод за заказ, который ещё ждёт денег, проверяют или уже проверили."""
+        due = [self._due_item(o) for o in self.orders() if agent._amount_due(o)]
+        return any(p["decision"] != "yes" and db.same_due(p["orders"], due) for p in self.payments)
 
     def _whose(self, entry: dict) -> str:
         if entry.get("receipt"):
@@ -914,7 +857,7 @@ class Turn:
                 self.payments = db.chat_payments(self.key, self.chat_id)
             return {"error": "поступление денег уже проверяют и слова клиента видят. Ответь сама: проверяете, напишешь, когда деньги придут. "
                              "Просит вернуть деньги — money_back"}
-        if why == "complaint" and self._payment_lines():
+        if why == "complaint" and self._money_checked():
             return {"error": "оплату уже проверили, итог в «[Сейчас]»: скажи его клиенту сама. Настаивает, что заплатил, — payment_sent, "
                              "проверят ещё раз. Просит вернуть деньги — money_back"}
         if why == "money_back" and not self.payments and not any(o["status"] in PAID for o in self.orders()):
@@ -1024,7 +967,7 @@ class Turn:
             known |= turn_loop.numbers_in({k: offer.get(k) for k in ("extra", "made_of", "new_price")})
         for o in self.orders():       # «Закон № 3214» в теме — не выдуманная сумма
             known |= turn_loop._amounts(str((o.get("collected") or {}).get("topic") or ""))
-        known |= turn_loop._amounts(self._granted())
+        known |= turn_loop._amounts("\n".join([self._granted(), *self._history()]))
         for m in [*self.past, {"role": "user", "content": self.text}]:      # свои суммы клиент знает; согласие на них ловит other_price
             if m.get("role") == "user":
                 known |= turn_loop._amounts(str(m.get("content") or ""))

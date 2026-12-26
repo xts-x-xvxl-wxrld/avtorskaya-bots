@@ -5054,6 +5054,22 @@ known only from the chat. Open: when money came for an order that was only quote
 
 ---
 
+## 121. One description of every decision, for the news and for the memory — FIXED 2026-12-26 (offline tests, not deployed)
+
+#119 and #120 fixed cases. The cause was left: a decision had two hand-written texts in two files, the news for the client (`inbox.py`) and the note she
+keeps (`one_loop.py`), and the second was easy to forget. The owner asked to replace the notes with a fix of the cause.
+
+- `bot/outcomes.py` describes each decision of a person (money, team, writer) once: what happened, what to do now, what to keep in mind later. The news is
+  made of it, and so is the list «Уже было» in the facts, with dates and order numbers, last 15. The hand-written notes of #119 and #120 are gone.
+- A decision without its own words is told and kept in general words. `test_kind_nobody_described` makes up a kind and a button and finds both in the facts.
+- A decision is left out of «Уже было» only while the same words are in the news of this turn. No new columns; old decisions in the database show up too.
+- Kept from #119 and #120, because their cause is different: the sums (`sums_of`, the total owed), `about_orders` in the check of the reply, the
+  unconfirmed cancel, the guarantee date, passed corrections and the refused discount (these are read from the order).
+
+Not covered: an order changed past `payments` and `questions` leaves only its new stage; a clear fact can still be misread by the model.
+
+---
+
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
 confirmed via live testing on both 2026-09-25 (bug reproduced, two
 insufficient fix attempts) and 2026-09-26 (final fix verified live against
@@ -5150,3 +5166,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #118 deployed 2026-12-26 21:11 MSK at the owner's request (branch code-decides 403777f, not master; 4 files in bot/; both bots restarted; ONE_LOOP=on for all chats; 1233 tests passed on the server).
 #119 fixed 2026-12-26 (offline tests 1236/1236, not deployed): found by the live test of #118.
 #120 fixed 2026-12-26 (offline tests 1241/1241, not deployed): the root cause of #119 checked for every event.
+#121 fixed 2026-12-26 (offline tests 1243/1243, not deployed): one description of every decision replaces the notes of #119 and #120.

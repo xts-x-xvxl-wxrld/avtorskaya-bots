@@ -14,7 +14,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-from . import agent, client_files, db, one_loop, presence
+from . import agent, client_files, db, one_loop, outcomes, presence
 
 logger = logging.getLogger(__name__)
 
@@ -192,25 +192,6 @@ async def apply_payment(persona_key: str, persona_name: str, payment: dict) -> N
         db.payment_applied(payment, tell)
 
 
-def _news(payment: dict, labels: dict[str, str]) -> str:
-    """Решение админа — словами для модели."""
-    names = ", ".join(labels.get(o["order_id"], "заказ") for o in payment["orders"])
-    total = sum(o["due"] for o in payment["orders"])
-    if payment["decision"] == "yes":
-        waits = {o["order_id"] for o in payment["orders"] if (db.get_order(o["order_id"]) or {}).get("status") == "awaiting_final_release"}
-        after = [f"{labels.get(o['order_id'], 'заказ')}: " + (
-            "работа передана исполнителю" if not o["final"] else "файлы придут отдельным сообщением" if o["order_id"] in waits
-            else "оплачено полностью, работа уже у клиента") for o in payment["orders"]]
-        thanks = " Поблагодари и коротко напомни о скидке за приведённых клиентов." if any(o["final"] for o in payment["orders"]) else ""
-        return f"Деньги пришли: {total} ₽ ({names}). {'; '.join(after)}. Сообщи это клиенту.{thanks}"
-    if payment["decision"] == "no":
-        return (f"Перевод {total} ₽ ({names}) не нашёлся. Скажи об этом клиенту спокойно, без обвинений, и попроси чек, где видны "
-                "сумма и получатель, или проверить, ушёл ли перевод.")
-    came = payment["amount"] or 0
-    left = total - came - db.arrived_before(db.chat_payments(payment["persona"], payment["chat_id"]), payment["orders"], payment["id"])
-    return f"Пришло {came} ₽, а нужно было {total} ₽ ({names}). Не хватает {left} ₽: скажи об этом клиенту и попроси доперевести."
-
-
 # ---- ответы команды и исполнителя ------------------------------------------------------------------
 async def apply_question(persona_key: str, persona_name: str, question: dict) -> None:
     """Выполнить решение по вопросу и сказать о нём клиенту (issues.md #114)."""
@@ -230,6 +211,7 @@ async def apply_question(persona_key: str, persona_name: str, question: dict) ->
         elif question["kind"] == "deadline" and decision == "yes" and order["status"] == "in_progress" and not order.get("delivered_at"):
             one_loop.apply_change(order, question["payload"])
             fields = {k: order[k] for k in ("collected", "price", "deadline_reminder_stage")}
+            db.update_question(question["id"], payload={**question["payload"], "written": True})
         if fields:
             db.save_order_state(order["order_id"], **fields)
             await asyncio.to_thread(agent.sync_order_to_sheet, persona_name, chat_id, order.get("client_username"), {**order, **fields})
@@ -254,39 +236,6 @@ def _set_price(persona_key: str, order: dict, question: dict) -> dict:
     return {}
 
 
-def _question_news(question: dict, labels: dict[str, str]) -> str:
-    """Ответ — словами для модели."""
-    order, decision, about = db.get_order(question["order_id"]) or {}, question["decision"], question["text"].rstrip(".?")
-    name = labels.get(question["order_id"], "заказ")
-    if question["kind"] == "deadline":
-        extra = question["payload"].get("extra")
-        if decision == "yes" and one_loop.has_change(order, question["payload"]):
-            return (f"Исполнитель успевает, изменения записаны ({name}): {about}." + (
-                f" Доплата {extra} ₽ — вместе с остатком, когда работа будет готова." if extra else "") + " Сообщи клиенту.")
-        same = f"Исполнитель не успевает к новому сроку ({name}). Срок прежний: {agent._human_date((order.get('collected') or {}).get('deadline'))}, доплаты за срочность нет. Скажи клиенту прямо и мягко, что к {agent._human_date(question['payload']['fields'].get('deadline')) or 'этой дате'} не успеть."
-        rest = {k: v for k, v in question["payload"]["fields"].items() if k != "deadline" and str((order.get("collected") or {}).get(k) or "") != str(v)}
-        if rest:        # отказ — только о сроке: остальное клиенту по-прежнему нужно (issues.md #118)
-            same += (f" Вместе со сроком он просил и другое, это пока не записано: {one_loop._change_text({}, rest)}. Вызови save_details без нового "
-                     "срока (в client_words его прежние слова, где он об этом просил) и в том же ответе скажи, что это сделать можно и сколько доплатить; доплаты нет — что записала.")
-        return same
-    if question["kind"] == "payment":
-        return (f"Деньги, о которых писал клиент, пришли, хотя заказ «{name}» оплаты не ждал. Узнай, чего он хочет: продолжить этот заказ или вернуть "
-                "деньги." if decision == "yes" else f"Перевод, о котором писал клиент ({name}), не нашёлся. Скажи спокойно, без обвинений, и попроси чек.")
-    if question["kind"] == "guarantee" and decision == "yes":
-        return f"Правки после гарантии ({name}) сделаем бесплатно: передай их через request_correction и скажи об этом клиенту."
-    if decision == "price":
-        price = question["amount"]
-        if order.get("status") in one_loop.PAID and order.get("price") == price:
-            return f"Полная цена работы «{name}» теперь {price} ₽, доплатить, когда будет готова: {price - (order.get('prepaid_amount') or 0)} ₽. Сообщи клиенту."
-        half = one_loop._halves(price)[0]
-        return f"Цена есть ({about}): {price} ₽, предоплата {half} ₽. Назови её клиенту и предложи начать; оплатить он сможет, когда согласится."
-    if decision == "refunded":
-        return f"Деньги клиенту вернули переводом, заказ «{name}» закрыт. Сообщи ему об этом."
-    if decision == "refuse":
-        return f"По вопросу «{about}» решили: исключения нет, действуют обычные условия. Скажи это клиенту мягко, без слова «решили»."
-    return f"На вопрос «{about}» есть ответ: {question['answer']}. Передай его клиенту своими словами."
-
-
 # ---- ходы ------------------------------------------------------------------------------------------
 async def _messages(client, persona_key: str, persona_name: str, chat_id: int, events: list[dict], taken: Taken, note: str = "") -> None:
     first = _ordered(events)
@@ -309,10 +258,9 @@ async def _answer(client, persona_key: str, persona_name: str, chat_id: int, aga
         if unseen := [e for e in messages if not e["seen"]]:
             await _messages(client, persona_key, persona_name, chat_id, unseen, Taken(persona_key, chat_id, unseen))
         return ""
-    labels = agent._order_labels(agent._chat_orders(persona_key, chat_id, session))
-    news = [_news(p, labels) for e in events if e["kind"] == "payment" and (p := db.get_payment(e["payload"]["payment"]))]
+    payments = [p for e in events if e["kind"] == "payment" and (p := db.get_payment(e["payload"]["payment"]))]
     questions = [q for e in events if e["kind"] == "question" and (q := db.get_question(e["payload"]["question"]))]
-    news += [_question_news(q, labels) for q in questions]
+    news = outcomes.news(payments, questions, agent._chat_orders(persona_key, chat_id, session), db.chat_payments(persona_key, chat_id))
     if session.get("escalation_source") == agent.RESUMED:       # пауза, начатая до #114
         news.append(one_loop.RETURNED)
     taken, note = Taken(persona_key, chat_id, events), "\n".join(news)

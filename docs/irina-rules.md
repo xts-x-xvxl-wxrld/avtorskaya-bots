@@ -1,6 +1,6 @@
 # What Irina does: one page of rules (agreed 2026-12-26)
 
-The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the page first, then the loop. Not live yet. Files: #99, `bot/client_files.py`. Where a rule comes from:
+The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the page first, then the loop. Files: #99, `bot/client_files.py`. What people decided, for the news and for her memory: #121, `bot/outcomes.py`. Where a rule comes from:
 
 - **S**: the sales script (Telegram message from the customer)
 - **P**: the 34 price rules (Telegram, 27.09.2026)

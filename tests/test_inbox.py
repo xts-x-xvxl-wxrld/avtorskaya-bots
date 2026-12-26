@@ -284,7 +284,7 @@ class Money(Queue):
             files.assert_not_called()
 
     async def test_not_found_and_another_amount(self):
-        for decision, amount, news in (("no", None, "не нашёлся"), ("part", 1000, "Не хватает 2500 ₽")):
+        for decision, amount, news in (("no", None, "проверили и не нашли"), ("part", 1000, "не хватает 2500 ₽")):
             with self.subTest(decision):
                 payment = await self.claimed()
                 await control_bot._money_decide(self.bot, payment, decision, ADMIN, amount)
