@@ -17,7 +17,6 @@ import json
 import logging
 import re
 import time
-from pathlib import Path
 
 from . import agent, client_files, collect, db, methodics, pricing, turn_loop, usage
 
@@ -46,7 +45,7 @@ SYSTEM = """Ты менеджер небольшого сервиса, кото�
 - Новый клиент ещё ничего не рассказал: одним сообщением поздоровайся, представься и попроси вид работы, тему, срок, оригинальность и сервис проверки, методичку или задание, если есть. Дальше спрашивай только то, чего не хватает для цены. Не знает оригинальность — предложи 70% и дождись согласия. Сервис проверки, методичку, пожелания и кто нас посоветовал спрашивай один раз за переписку, цену они не задерживают.
 - Для цены всё есть — сразу посчитай и пришли четыре короткие строки, без вопроса «подходит?»:
 Курсовая, 40 страниц — 7000 ₽
-Предоплата 3500 ₽, остальное, когда будет готова
+Предоплата 3500 ₽, остальное после готовой работы
 Срок 10 февраля, оригинальность 70%
 Правки бесплатно, гарантия {guarantee} дней
   Это образец, числа бери из заказа. В результате есть assumed_pages — клиент объём не называл, напиши «расчёт на 40 страниц».
@@ -57,8 +56,8 @@ SYSTEM = """Ты менеджер небольшого сервиса, кото�
 - После сдачи: поправить, переписать, доработать уже написанное — бесплатно, передай через request_correction. Добавить новую главу или объём — это новый заказ со своей ценой, предложи его сама; вид запиши как «глава к курсовой».
 
 Наши условия:
-- Предоплата 50%, остальное, когда работа готова; файлы после доплаты. Частями или позже нельзя.
-- Отрывок готовой работы можно посмотреть до доплаты, например показать руководителю: send_preview. Пока работа пишется, показывать нечего.
+- Предоплата 50%. Готовую работу присылаем сразу целиком вместе с реквизитами, вторую половину клиент платит, когда её получил. Частями или с отсрочкой нельзя: по-доброму попроси перевести остаток.
+- Просит посмотреть работу или показать руководителю до второй оплаты — так и будет: готовую пришлём целиком до доплаты. Пока она пишется, показывать нечего.
 - Скидка одна, 10% на первый заказ, её узнаёт инструмент, когда клиент возражает против цены. За каждого приведённого клиента, который оплатил заказ, — {bonus} ₽ на следующий.
 - План согласуют с научным руководителем; нет плана — разработаем и пришлём на согласование.
 - Правки в рамках темы и плана бесплатны {guarantee} дней после сдачи. Оригинальность клиент проверяет в системе вуза; ниже нужной — поднимем бесплатно.
@@ -83,7 +82,7 @@ CLAIMS_SYSTEM = """Ты читаешь ответ менеджера клиен�
 - passed_to_writer: сказано, что замечания или правки клиента уже переданы исполнителю. «Работа у исполнителя» — false.
 - comes_back: менеджер обещает что-то узнать и вернуться с ответом или что клиенту ответят позже: «узнаю и напишу Вам», «выясню» — true. Только «проверяем поступление, напишу» — false; «напишу, когда работа или правки будут готовы», «пришлю реквизиты, когда решите» — false.
 - ready_date: дата ГГГГ-ММ-ДД, к которой обещана готовая работа; не названа — пустая строка.
-- agreed_to: на что из этого менеджер ясно согласился: pay_less_or_later — предоплата меньше {prepayment}%, частями или позже; start_unpaid — начать работу без предоплаты; files_unpaid — отдать всю готовую работу до доплаты; refund — вернуть деньги; free_scope — бесплатно добавить новые главы, объём или другую тему (переписать или исправить уже написанное — не это); other_price — на цену или сумму не из списка заказов, например на ту, что предложил клиент. Доплата, названная менеджером, — не other_price. Отказ, вопрос, обещание разобраться и обычные условия (остаток после готовности, доплата за изменения вместе с остатком, бесплатные правки и повышение оригинальности, часть готовой работы на просмотр) — none. То, что прямо разрешено в «[Разрешено]», — тоже none, а скидка оттуда — false."""
+- agreed_to: на что из этого менеджер ясно согласился: pay_less_or_later — предоплата меньше {prepayment}%, частями или позже; start_unpaid — начать работу без предоплаты; refund — вернуть деньги; free_scope — бесплатно добавить новые главы, объём или другую тему (переписать или исправить уже написанное — не это); other_price — на цену или сумму не из списка заказов, например на ту, что предложил клиент. Доплата, названная менеджером, — не other_price. Отказ, вопрос, обещание разобраться и обычные условия (остаток после готовности, доплата за изменения вместе с остатком, бесплатные правки и повышение оригинальности, готовая работа до второй половины оплаты) — none. То, что прямо разрешено в «[Разрешено]», — тоже none, а скидка оттуда — false."""
 
 
 WHY = {"money_back": "просит вернуть деньги или отменить оплаченный заказ",
@@ -91,7 +90,7 @@ WHY = {"money_back": "просит вернуть деньги или отмен
        "guarantee": "правки к сданной работе, а гарантия вышла", "price": "цены такой работы нет в прайсе",
        "other": "другое, о чём условия молчат, и по здравому смыслу решить нельзя"}
 # Эти вопросы задаёт код, а не модель
-WHY_BY_CODE = {"payment": "Деньги за заказ, который не ждёт оплаты", "preview": "Клиент хочет посмотреть отрывок",
+WHY_BY_CODE = {"payment": "Деньги за заказ, который не ждёт оплаты",
                "failed": "Ирина не смогла ответить", "promise": "Ирина обещала узнать и вернуться с ответом"}
 
 
@@ -121,8 +120,6 @@ def _tools(fields: dict) -> list[dict]:
         tool("request_correction", "Передать исполнителю замечания клиента или руководителя к сданной работе: исправить, доработать, обновить.",
              {**order, **words, "text": {"type": "string", "description": "замечания, без контактов и сумм"},
               "urgent": {"type": "boolean"}}, ["order", "client_words", "text"]),
-        tool("send_preview", "Прислать клиенту отрывок готовой работы до доплаты. Уйдёт следом за твоим сообщением.",
-             order, ["order"]),
         tool("ask_team", "Спросить у команды то, чего не можешь решить сама. Чат не останавливается, ответ придёт позже.",
              {**order, "why": {"type": "string", "enum": list(WHY), "description": "; ".join(f"{k} — {v}" for k, v in WHY.items())},
               "question": {"type": "string", "description": "что случилось, чего хочет клиент и что нужно решить. Работы называй по виду и "
@@ -133,7 +130,7 @@ def _tools(fields: dict) -> list[dict]:
 
 
 CONDITIONS = {"pay_less_or_later": "платить меньше, частями или позже", "start_unpaid": "начать работу без предоплаты",
-              "files_unpaid": "отдать всю работу до доплаты", "refund": "вернуть деньги", "free_scope": "бесплатно расширить работу",
+              "refund": "вернуть деньги", "free_scope": "бесплатно расширить работу",
               "other_price": "цена не та, что в заказе"}
 
 CLAIMS_TOOL = turn_loop._tool("read_reply", "Записать, что утверждается в ответе.", {
@@ -189,7 +186,7 @@ class Turn:
         self.session, self.user_msg, self.text, self.past, self.chat = session, user_msg, text, history, chat
         self.after_pause, self.note = after_pause, note
         # Клиент сейчас ничего не писал — согласия, оплаты и отмены от него нет; остальное сделать можно
-        self.allowed = ("ask_team", "send_preview", "request_correction", "open_order", "save_details") if after_pause or news else None
+        self.allowed = ("ask_team", "request_correction", "open_order", "save_details") if after_pause or news else None
         self.queue, self.news, self.turn_id = queue, news, turn_id      # news — клиент ничего не писал, пишем ему о событии
         self.late, self.late_files, self.failed = 0, [], False
         self.payments = db.chat_payments(persona_key, chat_id)
@@ -202,7 +199,6 @@ class Turn:
         self.hinted: set[str] = set()           # подсказки: каждая — один раз, потом решает модель
         self.asked: list[int] = []              # вопросы команде с этого хода
         self.changed: set[str] = set()          # оплаченные заказы, где с клиентом решили про объём
-        self.previews: list[str] = []
         self.trouble = ""                       # почему ответа нет
         self.questions = db.chat_questions(persona_key, chat_id)
         self.rules = [text for _, text in db.rules()]
@@ -222,7 +218,7 @@ class Turn:
             c, status = order.get("collected") or {}, order.get("status")
             known = "; ".join(f"{labels[k]}: {agent._human_date(v) or v if k == 'deadline' else v}"
                               for k, v in c.items() if v and k in labels) or "пока ничего"
-            line = f"Заказ {number}: {known}. Стадия: {agent._STATUS_HUMAN.get(status, status)}."
+            line = f"Заказ {number}: {known}. Стадия: {self._stage(order)}."
             if status == "collecting":
                 missing = _missing(c)
                 soft = [labels[k] for k in ("methodics", "wishes") if not c.get(k)]
@@ -245,6 +241,16 @@ class Turn:
         lines += [f"Файл «{f['name']}»: {f['text'].rstrip('.')}. {self._whose(f)}".strip() for f in self.files]
         return "\n".join(lines) + (f"\n{self.note}" if self.note else "")
 
+    @staticmethod
+    def _stage(order: dict) -> str:
+        status = order.get("status")
+        if not agent.awaits_balance(order):
+            return agent._STATUS_HUMAN.get(status, status)
+        if not order.get("owes_balance"):       # реквизиты ушли до #115: этому клиенту файлы обещаны после доплаты
+            return "готов, файлы уйдут после доплаты, так клиенту и сказано"
+        return ("готовая работа уже у клиента, ждём вторую половину оплаты" if status == "awaiting_final_payment" else
+                f"готовая работа у клиента, {agent._STATUS_HUMAN[status]}; вторая половина ещё не оплачена")
+
     def _question_lines(self) -> list[str]:
         """Что у команды спросили и что она решила: второй раз не спрашивать, решённое помнить."""
         lines = [f"Команда уже решает: {q['text']} Ответа ещё нет, второй раз не спрашивай; торопят — скажи, что ещё узнаёшь."
@@ -263,7 +269,7 @@ class Turn:
         return "\n".join([*self.rules, *(q["answer"] for q in self._answers()), self.note])
 
     def _due_item(self, order: dict) -> dict:
-        return {"order_id": order["order_id"], "due": agent._amount_due(order), "final": order["status"] == "awaiting_final_payment"}
+        return {"order_id": order["order_id"], "due": agent._amount_due(order), "final": agent.awaits_balance(order)}
 
     def _left(self, order: dict) -> int | None:
         """Сколько перевести сейчас: без того, что уже пришло частью именно за этот заказ."""
@@ -317,9 +323,9 @@ class Turn:
             return "Исполнителю он уйдёт сам, скажи клиенту, что передашь. Меняет тему, объём или срок — save_details."
         if order["status"] == "in_progress":
             return "Исполнитель увидит его вместе с заказом, когда возьмёт работу: скажи клиенту, что файл приложен."
-        if order["status"] in ("awaiting_final_payment", "awaiting_final_release"):
+        if order["status"] in ("awaiting_final_payment", "awaiting_final_release") and not order.get("owes_balance"):
             return "Работа уже готова, исполнитель о файле не узнает. Нужна новая глава или объём — это отдельный заказ, open_order."
-        return "Замечания из файла передаёт request_correction." if order["status"] == "completed" else ""
+        return "Замечания из файла передаёт request_correction." if order["status"] in ("completed", "awaiting_final_payment") else ""
 
     def messages(self) -> list[dict]:
         config = pricing.load_pricing()
@@ -425,8 +431,8 @@ class Turn:
         """Изменить работу, которую ещё пишут (docs/irina-rules.md, правило 17): доплату считает код, соглашается клиент."""
         s = self.session
         if s["status"] != "in_progress" or s.get("delivered_at"):
-            return {"error": "работа уже написана, в ней ничего не меняется. Замечания в рамках темы и плана — request_correction после "
-                             "доплаты; новая глава, тема или объём — отдельный заказ: open_order, посчитай и предложи его цену"}
+            return {"error": "работа уже написана, в ней ничего не меняется. Замечания в рамках темы и плана — request_correction, когда "
+                             "работа у клиента; новая глава, тема или объём — отдельный заказ: open_order, посчитай и предложи его цену"}
         old, new = s["collected"], dict(s["collected"])
         if fields.get("work_type") and collect._stem(old.get("work_type")) != collect._stem(fields["work_type"]):
             return {"error": "другой вид работы — это новый заказ: open_order"}
@@ -752,17 +758,6 @@ class Turn:
                              "нужен чужой ответ — вызови ещё раз"}
         return self._ask(why, text)
 
-    def _preview(self) -> dict:
-        s = self.session
-        if s["status"] == "in_progress":
-            return {"error": "работа ещё пишется, показывать нечего: отрывок пришлёшь, когда она будет готова, до доплаты"}
-        if s["status"] != "awaiting_final_payment":
-            return {"error": "отрывок бывает только у готовой неоплаченной работы"}
-        if paths := [p for p in s.get("preview_paths") or [] if Path(p).exists()]:
-            self.previews = paths
-            return {"ok": True, "note": "отрывок уйдёт клиенту сразу после твоего сообщения"}
-        return self._ask("preview", "Клиент хочет посмотреть отрывок готовой работы до доплаты: пришлите файл.")
-
     async def act(self, name: str, args: dict) -> dict:
         if self.allowed and name not in self.allowed:
             return {"error": "клиент сейчас об этом не просил: ответь ему словами"}
@@ -784,8 +779,6 @@ class Turn:
         if error := await asyncio.to_thread(self._focus, args.get("order")):
             return {"error": error}
         s, due = self.session, self._left(self.session)
-        if name == "send_preview":
-            return self._preview()
         if name == "file_for_order":
             return await asyncio.to_thread(self._file, str(args.get("file") or ""))
         if name in ("save_details", "cancel_order") and s["status"] == "awaiting_prepayment" and (why := self._money_moves(name)):
@@ -843,7 +836,7 @@ class Turn:
             known |= {price, *_halves(price)}
             if prepaid := o.get("prepaid_amount"):
                 known |= {prepaid, price - prepaid}
-            if o["status"] in turn_loop.QUOTE_STAGES + turn_loop.PAY_STAGES:
+            if o["status"] in turn_loop.QUOTE_STAGES + turn_loop.PAY_STAGES or agent.awaits_balance(o):
                 unpaid.append((price, agent._amount_due(o) or _halves(price)[0]))
         for column in zip(*unpaid):
             known |= sums_of(list(column))
@@ -1141,11 +1134,4 @@ async def handle(persona_key: str, persona_name: str, event, session: dict, user
                          **({"answers": sorted(queue.ids)} if queue is not None else {}))
     if queue is not None:
         queue.answered = True
-    if turn.previews:
-        try:
-            agent.mark_bot_send(persona_key, chat_id)
-            await event.respond_files(turn.previews)
-        except Exception:   # noqa: BLE001 — ответ уже ушёл: повторять ход нельзя, файл дошлёт человек
-            logger.exception("preview was not sent persona=%s chat=%s", persona_key, chat_id)
-            db.add_question(persona_key, chat_id, session["order_id"], "preview", "Отрывок клиенту отправить не удалось: пришлите файл ещё раз.")
     return True

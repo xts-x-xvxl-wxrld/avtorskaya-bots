@@ -35,6 +35,8 @@ DEFAULT_COMPLETION_TEXT = (
     "Работа готова, отправляю! Спасибо за заказ. Если порекомендуете нас знакомым — "
     "на ваш следующий заказ будет действовать скидка."
 )
+READY_TEXT = "Работа готова, отправляю!"
+PAID_TEXT = "Спасибо, оплата получена! Если порекомендуете нас знакомым — на ваш следующий заказ будет действовать скидка."
 # Подпись к сданной работе для клиента — всегда этот текст. deliverable_note
 # (комментарий исполнителя при сдаче) — внутренний, для админа, клиенту не
 # уходит никогда (issues.md #23). Ответ на правки (worker_reply_text), наоборот,
@@ -43,6 +45,17 @@ DEFAULT_REVISION_REPLY_TEXT = "Правки внесены."
 # Предел текста админа клиенту (issues.md #29): длинный текст и так уйдёт отдельным
 # сообщением (tg_limits), а предел держит карточку проверки и сообщение в разумных рамках.
 CLIENT_DELIVERY_TEXT_LIMIT = 3000
+
+
+def files_first(session: dict) -> bool:
+    """Готовая работа уходит клиенту сразу, вторая часть оплаты — после неё (решение владельца 2026-12-26, issues.md #115)."""
+    return agent._one_loop_enabled(session["chat_id"])
+
+
+def ready_text(session: dict) -> str:
+    """Начало сообщения с готовой работой, вторая часть которой ещё не оплачена."""
+    custom = (session.get("client_delivery_text") or "").strip()
+    return (f"{custom}\n\n" if custom else "") + READY_TEXT
 
 
 def completion_text(session: dict) -> str:
@@ -268,24 +281,29 @@ async def check_deliveries(client: TelegramClient, persona_key: str, persona_nam
             logger.exception("Missing payment requisites env vars for persona=%s", persona_key)
             continue
 
+        details = f"{requisites['phone']}\n{requisites['recipient']}\n{requisites['bank']}\n\n"
+        first = files_first(session)
         text = _named(
-            f"Работа готова! Для получения файлов нужно доплатить {remaining} ₽ по реквизитам:\n"
-            f"{requisites['phone']}\n{requisites['recipient']}\n{requisites['bank']}\n\n"
+            f"{ready_text(session)}\n\nОжидаю вторую часть оплаты, {remaining} ₽, по реквизитам:\n{details}"
+            "Не забудьте, пожалуйста, выслать чек. Если будут замечания, напишите мне" if first else
+            f"Работа готова! Для получения файлов нужно доплатить {remaining} ₽ по реквизитам:\n{details}"
             "Пришлите, пожалуйста, чек/скриншот перевода.",
             label,
         )
         agent.mark_bot_send(persona_key, chat_id)
         try:
-            sent = await send_long_message(client, chat_id, text)
+            sent = (await send_files_with_text(client, chat_id, session["deliverable_paths"], text) if first
+                    else await send_long_message(client, chat_id, text))
         except Exception as exc:
             # Раньше статус всё равно уходил в 'awaiting_final_payment': клиент не видел
             # реквизитов, а через 20 ч check_silence спрашивал, получилось ли оплатить
             # (issues.md #26). Остаёмся в 'in_progress' — повторим на следующем тике.
             logger.exception("Failed to send final payment requisites persona=%s chat=%s", persona_key, chat_id)
-            _send_failed(persona_key, session, "реквизиты доплаты", exc)
+            _send_failed(persona_key, session, "сданная работа и реквизиты" if first else "реквизиты доплаты", exc)
             continue
         _send_succeeded(session)
         session["status"] = "awaiting_final_payment"
+        session["owes_balance"] = first
         # Новое окно ожидания оплаты — не тащим скриншот предоплаты в карточку
         # проверки доплаты (см. agent._capture_payment_proof_images, issues.md #11).
         session["payment_proof_paths"] = []
@@ -310,8 +328,9 @@ async def check_final_release(client: TelegramClient, persona_key: str, persona_
                 session["paused"] and not db.final_payment_confirmed(session)):
             continue
         chat_id = session["chat_id"]
-        paths = session["deliverable_paths"]
-        note = _named(completion_text(session), _work_label(persona_key, session))
+        # Работа уже у клиента: файлы второй раз не шлём (#115)
+        paths = [] if session["owes_balance"] else session["deliverable_paths"]
+        note = _named(PAID_TEXT if session["owes_balance"] else completion_text(session), _work_label(persona_key, session))
         agent.mark_bot_send(persona_key, chat_id)
         try:
             sent = await send_files_with_text(client, chat_id, paths, note)
@@ -322,6 +341,7 @@ async def check_final_release(client: TelegramClient, persona_key: str, persona_
         _send_succeeded(session)
         _record_outbound(session, note, sent)
         session["status"] = "completed"
+        session["owes_balance"] = False
         agent.sync_order_to_sheet(persona_name, chat_id, None, session)
         _persist(persona_key, session)
 
@@ -364,7 +384,7 @@ async def check_correction_replies(client: TelegramClient, persona_key: str, per
             session["status"] = "revision_requested"
             session["correction_notified"] = False
         else:
-            session["status"] = "completed"
+            session["status"] = "awaiting_final_payment" if session["owes_balance"] else "completed"
         agent.sync_order_to_sheet(persona_name, chat_id, None, session)
         _persist(persona_key, session)
 

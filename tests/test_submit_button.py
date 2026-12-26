@@ -145,7 +145,7 @@ class WorkSubmissionFlow(SubmitButtonBase):
         self.seed()
         error, view = await control_bot._submit_start(WRITER, "w", ORDER)
         self.assertIsNone(error)
-        self.assertEqual(_button_data(view[1]), [f"sub:ok:{ORDER}".encode(), f"sub:pre:{ORDER}".encode(), f"sub:no:{ORDER}".encode()])
+        self.assertEqual(_button_data(view[1]), [f"sub:ok:{ORDER}".encode(), f"sub:no:{ORDER}".encode()])
         self.assertEqual(db.get_pending_admin_input(WRITER)["kind"], "submit_work")
 
         event = FakeEvent()
@@ -472,7 +472,7 @@ class HandlerWiring(SubmitButtonBase):
         self.assertEqual(start.answers, [(None, False)])
         self.assertIn("пришлите файл", start.responses[0][0].lower())
         self.assertEqual(_button_data(start.responses[0][1]),
-                         [f"sub:ok:{ORDER}".encode(), f"sub:pre:{ORDER}".encode(), f"sub:no:{ORDER}".encode()])
+                         [f"sub:ok:{ORDER}".encode(), f"sub:no:{ORDER}".encode()])
 
         msg_event = FakeNewMessageEvent(FakeMessage("work.docx"), raw_text="Готово")
         await self.catch(msg_event)
@@ -487,22 +487,6 @@ class HandlerWiring(SubmitButtonBase):
         again = await self.tap(f"sub:ok:{ORDER}")
         self.assertTrue(again.answers[0][1], "повторное «Отправить» — алерт, а не вторая сдача")
         self.assertEqual(again.edits, [])
-
-    async def test_preview_is_kept_apart_from_the_work(self):
-        """Отрывок для клиента (issues.md #114): файл после кнопки «👀», остальные — сама работа."""
-        self.seed()
-        await self.tap(f"sub:w:{ORDER}")
-        await self.catch(FakeNewMessageEvent(FakeMessage("work.docx")))
-        await self.tap(f"sub:pre:{ORDER}")
-        await self.catch(FakeNewMessageEvent(FakeMessage("part.pdf")))
-        await self.catch(FakeNewMessageEvent(FakeMessage("report.pdf")))
-        await self.tap(f"sub:ok:{ORDER}")
-        order = db.get_order(ORDER)
-        self.assertEqual([Path(p).name for p in order["deliverable_paths"]], ["work.docx", "report.pdf"])
-        self.assertEqual([Path(p).name for p in order["preview_paths"]], ["part.pdf"])
-        text, _, files = control_bot._deliverable_review_card(order)
-        self.assertIn("Отрывок до доплаты: есть", text)
-        self.assertEqual(len(files), 3, "админ видит и отрывок")
 
     async def test_stale_or_foreign_taps_get_an_alert(self):
         self.seed()

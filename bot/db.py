@@ -125,8 +125,8 @@ _ORDER_COLUMNS = {
     "payment_resume_client_pending": ("INTEGER NOT NULL DEFAULT 0", "bool", False),
     # цену назвал админ кнопкой (issues.md #114): код её не пересчитывает
     "admin_price": ("INTEGER", "int", None),
-    # отрывок готовой работы, который клиенту можно показать до доплаты (issues.md #114)
-    "preview_paths": ("TEXT NOT NULL DEFAULT '[]'", "json", []),
+    # готовая работа уже у клиента, а вторая часть не оплачена (issues.md #115). Держится и пока идут правки
+    "owes_balance": ("INTEGER NOT NULL DEFAULT 0", "bool", False),
     # какая скидка (если есть) сейчас применена к заказу: decline_offer (за сомнение, только первый
     # заказ — reserve_decline_discount), referral_credit (кредит рекомендателю, issues.md #63) или
     # referral (прежняя скидка новому клиенту — остаётся только у заказов, рассчитанных до #63)

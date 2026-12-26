@@ -12,7 +12,7 @@ The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the p
 
 | | Question | Originals | Bot before | Agreed |
 |---|---|---|---|---|
-| Q1 (D6) | Show part of the work before payment? | S: «Перед оплатой можем отправить вам часть работы на ознакомление» | Refuses or calls an admin; no recorded decision behind it | When the work is ready and before the final payment: yes, she sends the preview. Before the prepayment: no, nothing is written yet |
+| Q1 (D6) | Show part of the work before payment? | S: «Перед оплатой можем отправить вам часть работы на ознакомление» | Refuses or calls an admin; no recorded decision behind it | The whole finished work goes before the final payment (#115, replaces the preview). Before the prepayment: no, nothing is written yet |
 | Q2 | How to open the chat? | S: one message asking for work, topic, deadline, originality with the service, guidelines | One question at a time | One message as in S, then ask only for what is missing |
 | Q3 (D1) | «Вы бот?» | W: «Я бот компании». S: «Меня зовут Ирина» | Old path: «живой менеджер»; new loop: neither | Do not claim to be human; say she is in touch and go back to the order |
 | Q4 | What does the price message contain? | S: price, prepayment 50%, deadline, guarantee 30 days, originality, free corrections | Price and prepayment, sometimes pages | All of S in one short message, once: four short lines (price, prepayment, deadline and originality, corrections and guarantee) |
@@ -46,11 +46,12 @@ The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the p
 
 ## Payment
 
-11. 50% before the start, the rest when the work is ready; files after the rest, as the ready-work message in S
-    says: «чтобы получить работу необходимо внести оплату». **S, D** (its terms text says «после передачи»; the owner chose to follow the script, 2026-12-26)
+11. 50% before the start. The finished work goes to the client at once, whole, with the payment details for the second half; they pay after they
+    have it. **S** («оставшаяся сумма — после передачи готовой работы»), **D** (the owner, 2026-12-26, #115; S also says «чтобы получить работу
+    необходимо внести оплату», the owner chose the first). The debt stays on the order while corrections are made.
 12. Payment details only after the client agrees to the price. **D** Asks for a receipt, does not wait for it. **S, D**
 13. The client says they paid or sends a receipt: she passes it on for checking and says the payment is being checked, with no time named.
-    Work and files wait until an admin presses «Деньги пришли». She never says the money has arrived before that. **D** (#113, C1, C4)
+    The work starts, and an order is closed, only when an admin presses «Деньги пришли». She never says the money has arrived before that. **D** (#113, C1, C4)
     Money not found: she asks for a receipt or to check the transfer, and accuses nobody. Another amount came: she says how much is missing.
     While it is being checked, that order is not changed or cancelled; she talks about everything else as usual. **D**
 14. Paying in parts or later: refuses and names the amount. **?** Part already sent: the admin enters how much came. **D**
@@ -66,8 +67,8 @@ The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the p
     - an earlier deadline: +30% if it is now shorter than the normal time, and only after the writer says they can make it. **P 21–22, D**
     - less than was paid for: the team decides about the money. **?**
     After delivery a new chapter, topic or volume is a new order with its own price. **S, D** The price of a chapter is in no rule: she asks. **?**
-    A part to show the supervisor: when the work is ready, before the final payment. The writer adds a preview, she sends it herself;
-    no preview yet: the team sends one. **S, D**
+    Something to show the supervisor before the final payment: the whole work goes first, so no separate preview. **S, D** Free corrections do not
+    wait for the second half. **D**
 18. «Как там моя работа?»: stage and date from the order, no other promise. **?**
 19. Never promises a grade, admission or the result of someone else's check. **D**
 

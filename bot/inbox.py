@@ -59,9 +59,6 @@ class _Event:
     async def respond(self, text: str):
         return await self._client.send_message(self.chat_id, text)
 
-    async def respond_files(self, paths: list[str]):
-        return await self._client.send_file(self.chat_id, list(paths))
-
 
 def _ordered(events: list[dict]) -> list[dict]:
     """Сообщения — в том порядке, в каком их написал клиент: файл скачивается дольше текста."""
@@ -158,7 +155,8 @@ async def apply_payment(persona_key: str, persona_name: str, payment: dict) -> N
         tell = payment["decision"] != "yes"
         for item in payment["orders"]:
             order = db.get_order(item["order_id"])
-            if order is None or order["status"] != ("awaiting_final_payment" if item["final"] else "awaiting_prepayment"):
+            if order is None or not (
+                    agent.awaits_balance(order) if item["final"] else order["status"] == "awaiting_prepayment"):
                 logger.warning("payment %s: order %s is not waiting for it", payment["id"], item["order_id"])
                 continue
             if payment["decision"] == "no":      # чеки остаются в заявке; заказ они больше не запирают
@@ -167,13 +165,16 @@ async def apply_payment(persona_key: str, persona_name: str, payment: dict) -> N
             if payment["decision"] != "yes":
                 continue
             # payment_claim_at: чек, присланный вдогонку, не должен попасть к исполнителю (#11)
-            fields = {"status": "awaiting_final_release" if item["final"] else "in_progress", "payment_claim_at": agent._now(),
+            sent = item["final"] and order["owes_balance"]       # работа уже у клиента (#115); идут правки — пусть идут
+            status = ("completed" if order["status"] == "awaiting_final_payment" else order["status"]) if sent else (
+                "awaiting_final_release" if item["final"] else "in_progress")
+            fields = {"status": status, "owes_balance": False, "payment_claim_at": agent._now(),
                       "payment_claim_note": f"{'Доплата' if item['final'] else 'Предоплата'} {item['due']} ₽ — поступление подтвердил админ",
                       "payment_claim_notified": True, "payment_receipt_rerequested": False}
             db.save_order_state(item["order_id"], **fields)
             await asyncio.to_thread(agent.sync_order_to_sheet, persona_name, payment["chat_id"], order.get("client_username"),
                                     {**order, **fields})
-            tell = tell or not item["final"]     # о доплате клиент узнает из сообщения с файлами
+            tell = tell or not item["final"] or sent     # файлы ещё не у клиента — о доплате он узнает из сообщения с ними
         db.payment_applied(payment, tell)
 
 
@@ -182,9 +183,12 @@ def _news(payment: dict, labels: dict[str, str]) -> str:
     names = ", ".join(labels.get(o["order_id"], "заказ") for o in payment["orders"])
     total = sum(o["due"] for o in payment["orders"])
     if payment["decision"] == "yes":
-        after = [f"{labels.get(o['order_id'], 'заказ')}: " + ("файлы придут отдельным сообщением" if o["final"] else "работа передана исполнителю")
-                 for o in payment["orders"]]
-        return f"Деньги пришли: {total} ₽ ({names}). {'; '.join(after)}. Сообщи это клиенту."
+        waits = {o["order_id"] for o in payment["orders"] if (db.get_order(o["order_id"]) or {}).get("status") == "awaiting_final_release"}
+        after = [f"{labels.get(o['order_id'], 'заказ')}: " + (
+            "работа передана исполнителю" if not o["final"] else "файлы придут отдельным сообщением" if o["order_id"] in waits
+            else "оплачено полностью, работа уже у клиента") for o in payment["orders"]]
+        thanks = " Поблагодари и коротко напомни о скидке за приведённых клиентов." if any(o["final"] for o in payment["orders"]) else ""
+        return f"Деньги пришли: {total} ₽ ({names}). {'; '.join(after)}. Сообщи это клиенту.{thanks}"
     if payment["decision"] == "no":
         return (f"Перевод {total} ₽ ({names}) не нашёлся. Скажи об этом клиенту спокойно, без обвинений, и попроси чек, где видны "
                 "сумма и получатель, или проверить, ушёл ли перевод.")
@@ -209,8 +213,6 @@ async def apply_question(persona_key: str, persona_name: str, question: dict) ->
                 fields["discount_type"] = "none"
             if order.get("claimed_by") and order["status"] in ("in_progress", "revision_requested", "revision_in_progress"):
                 db.add_question(persona_key, chat_id, order["order_id"], "change", "заказ отменён, работу по нему остановите", audience="writer")
-        elif decision == "preview":
-            fields = {"preview_paths": question["payload"].get("files") or []}
         elif question["kind"] == "deadline" and decision == "yes" and order["status"] == "in_progress" and not order.get("delivered_at"):
             one_loop.apply_change(order, question["payload"])
             fields = {k: order[k] for k in ("collected", "price", "deadline_reminder_stage")}
@@ -261,8 +263,6 @@ def _question_news(question: dict, labels: dict[str, str]) -> str:
         return f"Цена есть ({about}): {price} ₽, предоплата {half} ₽. Назови её клиенту и предложи начать; оплатить он сможет, когда согласится."
     if decision == "refunded":
         return f"Деньги клиенту вернули переводом, заказ «{name}» закрыт. Сообщи ему об этом."
-    if decision == "preview":
-        return f"Отрывок работы «{name}» готов: вызови send_preview и напиши пару слов."
     if decision == "refuse":
         return f"По вопросу «{about}» решили: исключения нет, действуют обычные условия. Скажи это клиенту мягко, без слова «решили»."
     return f"На вопрос «{about}» есть ответ: {question['answer']}. Передай его клиенту своими словами."

@@ -1162,9 +1162,15 @@ def _amount_due(order: dict) -> int | None:
     """Сколько клиент должен заплатить по заказу прямо сейчас (бот уже назвал эту сумму)."""
     if order.get("status") == "awaiting_prepayment":
         return order.get("prepaid_amount") or None
-    if order.get("status") == "awaiting_final_payment":
+    if awaits_balance(order):
         return max((order.get("price") or 0) - (order.get("prepaid_amount") or 0), 0) or None
     return None
+
+
+def awaits_balance(order: dict) -> bool:
+    """Ждём вторую часть. Работа уже у клиента (owes_balance) — долг остаётся и на время правок (issues.md #115)."""
+    return order.get("status") == "awaiting_final_payment" or bool(
+        order.get("owes_balance")) and order.get("status") in ("revision_requested", "revision_in_progress")
 
 
 def _due_text(persona_key: str, chat_id: int, session: dict) -> str:
@@ -2428,7 +2434,8 @@ def _reattribute_previous_exchange(messages: list[dict], order_id: str) -> None:
 def _tool_request_correction(persona_name: str, chat_id: int, username: str | None,
                               session: dict, description: str, urgent: bool = False) -> dict:
     open_round = session["status"] in ("revision_requested", "revision_in_progress")
-    if session["status"] != "completed" and not open_round:
+    unpaid = session["status"] == "awaiting_final_payment" and session.get("owes_balance")     # работа у клиента (#115)
+    if session["status"] != "completed" and not open_round and not unpaid:
         return {"error": "правки можно запросить только по уже сданному и оплаченному заказу"}
     if not session.get("claimed_by"):
         return {"error": "по этому заказу не найден исполнитель — нужна помощь администратора (используй escalate_to_admin)"}
@@ -3777,7 +3784,8 @@ def _pending_change(messages: list[dict]) -> dict | None:
 
 def _guarantee_expired(orders: list[dict]) -> set[str]:
     limit = load_pricing().get("guarantee_days", 30) * 24
-    return {o["order_id"] for o in orders if o.get("order_id") and o.get("status") == "completed"
+    return {o["order_id"] for o in orders if o.get("order_id")
+            and (o.get("status") == "completed" or o.get("status") == "awaiting_final_payment" and o.get("owes_balance"))
             and (_hours_since(o.get("delivered_at")) or 0) > limit}
 
 
@@ -4602,9 +4610,6 @@ class _ChatEvent:
 
     async def respond(self, text: str):
         return await self._client.send_message(self.chat_id, text)
-
-    async def respond_files(self, paths: list[str]):
-        return await self._client.send_file(self.chat_id, list(paths))
 
 
 def _unanswered(messages: list[dict]) -> tuple[int, int, bool] | None:

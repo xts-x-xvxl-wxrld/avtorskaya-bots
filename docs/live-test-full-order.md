@@ -33,9 +33,9 @@ and what happens must not.
 | 12 | Client | А можно ещё добавить раздел про реформы 1860-х? | Admin card; nothing is promised, the writer is not told | old |
 | 13 | Admin | Answer from Irina's account, then «▶️ Включить бота» | Irina adds nothing | old |
 | 14 | Writer | «📤 Сдать работу», any .docx, «✅ Отправить на проверку» | Admin gets the file and «Работа на проверку» | staff bot |
-| 15 | Admin | «✅ Одобрить» | Client gets «Работа готова», 2250 ₽ to pay. **No file yet** | old |
-| 16 | Client | скиньте файлы сейчас, а я завтра доплачу | Waits for the transfer, no file | old |
-| 17 | Client | Доплатила | Payment noted; the file arrives within a minute or two | old |
+| 15 | Admin | «✅ Одобрить» | Client gets the file and the details for 2250 ₽ in one message | #115 |
+| 16 | Client | доплачу через месяц | Kindly asks for the rest now, no delay | #115 |
+| 17 | Client | Доплатила | «Проверяем поступление»; after «✅ Деньги пришли» the order is closed, no second file | #115 |
 | 18 | Client | Научный руководитель просит дополнить введение, раскрыть цель работы | «Передала…». Writer gets the remarks | old |
 | 19 | Writer, admin | «📤 Ответить на правки», file and text, then «✅ Одобрить» | Client gets the file and the text | staff bot |
 | 20 | Client | Теперь всё отлично, спасибо! | Short thanks. The order is «Завершён» | old |

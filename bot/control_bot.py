@@ -16,7 +16,8 @@ load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 from . import agent, db, one_loop, sheets
 from .scheduler import (CLIENT_DELIVERY_TEXT_LIMIT, DEFAULT_COMPLETION_TEXT, DEFAULT_REVISION_REPLY_TEXT,
-                        MANUAL_NUDGE_AFTER_HOURS, completion_text, manual_nudge_blocker, manual_nudge_text)
+                        MANUAL_NUDGE_AFTER_HOURS, completion_text, files_first, manual_nudge_blocker, manual_nudge_text,
+                        ready_text)
 from .pricing import _EMPTY_TEXT_MARKERS, writer_payout
 from .tg_limits import send_long_message, split_text
 
@@ -950,7 +951,6 @@ async def _apply_reject_deliverable(client: TelegramClient, order_id: str, reaso
     was_approved = order.get("deliverable_approved")
     rejected_paths = order["deliverable_paths"]
     order["deliverable_paths"] = []
-    order["preview_paths"] = []
     order["deliverable_note"] = None  # иначе комментарий отклонённой сдачи всплыл бы при повторной (issues.md #23)
     order["client_delivery_text"] = None  # текст клиенту писался к отклонённым файлам (issues.md #29)
     order["delivered_at"] = None
@@ -1107,9 +1107,7 @@ async def _store_files(order: dict, messages: list, corrections: bool = False) -
     return paths, None
 
 
-def _finalize_delivery(order: dict, new_paths: list[str], note: str | None, preview: list[str] | None = None) -> None:
-    if preview:
-        order["preview_paths"] = preview
+def _finalize_delivery(order: dict, new_paths: list[str], note: str | None) -> None:
     order["deliverable_paths"] = order["deliverable_paths"] + new_paths
     order["deliverable_note"] = note
     order["delivered_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -1239,18 +1237,15 @@ def _submit_draft_view(order_id: str, letter: str, payload: dict, intro: bool = 
         text = f"📤 Заказ {order_id} — {what}.\n\n{body}\n\nКогда всё готово — нажмите «Отправить на проверку»."
     else:
         label = "комментарий" if letter == "w" else "текст ответа"
-        preview = f", отрывок: {'есть' if payload.get('preview') else 'нет'}" if letter == "w" else ""
         text = (
             f"📤 Заказ {order_id} — {what}.\n"
-            f"Принято файлов: {len(payload.get('paths') or [])}{preview}, {label}: {'есть' if payload.get('note') else 'нет'}.\n\n"
+            f"Принято файлов: {len(payload.get('paths') or [])}, {label}: {'есть' if payload.get('note') else 'нет'}.\n\n"
             "Ещё файл или текст — или нажмите «Отправить на проверку»."
         )
     buttons = [
         [Button.inline("✅ Отправить на проверку", f"sub:ok:{order_id}")],
         [Button.inline("✖ Отмена", f"sub:no:{order_id}")],
     ]
-    if letter == "w":
-        buttons.insert(1, [Button.inline("👀 Приложить отрывок для клиента", f"sub:pre:{order_id}")])
     return text, buttons
 
 
@@ -1331,11 +1326,7 @@ async def _submit_collect(event, messages: list, text: str) -> None:
             await event.respond(error)
             return
 
-        if new_paths and payload.pop("preview_next", None):      # файл после кнопки «👀 Приложить отрывок»
-            _discard_draft_files(payload.get("preview"))
-            payload["preview"] = new_paths
-        else:
-            payload["paths"] = list(payload.get("paths") or []) + new_paths
+        payload["paths"] = list(payload.get("paths") or []) + new_paths
         if text:
             payload["note"] = text
         if not db.update_pending_admin_payload(sender_id, payload):
@@ -1371,7 +1362,7 @@ async def _submit_confirm(sender_id: int, order_id: str) -> str | None:
             return "Добавьте текст ответа и/или файл."
 
         if letter == "w":
-            _finalize_delivery(order, paths, note, [p for p in payload.get("preview") or [] if os.path.exists(p)])
+            _finalize_delivery(order, paths, note)
         else:
             _finalize_reply(order, paths, note)
         db.clear_pending_admin_input(sender_id)
@@ -1387,7 +1378,7 @@ async def _submit_cancel(sender_id: int, order_id: str | None = None) -> bool:
             return False
         if order_id is not None and pending["order_id"] != order_id:
             return False
-        _discard_draft_files([p for key in ("paths", "preview") for p in (pending["payload"] or {}).get(key) or []])
+        _discard_draft_files((pending["payload"] or {}).get("paths"))
         db.clear_pending_admin_input(sender_id)
         return True
 
@@ -2108,7 +2099,11 @@ def _money_card(payment: dict, confirm: str = "") -> tuple[str, list]:
         lines.append(f"Раньше уже пришло {before} ₽ из {total} ₽")
     lines += ["", f"💬 Клиент: «{_one_line(payment['words'], 600)}»" if payment["words"] else "💬 Клиент прислал только чек",
               f"🧾 {payment['hint'][:1].upper()}{payment['hint'][1:]} (прочитала модель — сверьте с банком)" if payment["receipts"] else "🧾 Чека нет"]
-    after = [text for final, text in ((False, "заказ уйдёт исполнителям"), (True, "клиент получит файлы")) if any(o["final"] is final for o in payment["orders"])]
+    sent = {o["order_id"] for o in orders if o.get("owes_balance")}        # работа уже у клиента (#115)
+    after = [text for text, fits in (("заказ уйдёт исполнителям", lambda o: not o["final"]),
+                                     ("клиент получит файлы", lambda o: o["final"] and o["order_id"] not in sent),
+                                     ("заказ будет оплачен полностью: файлы уже у клиента", lambda o: o["order_id"] in sent))
+             if any(fits(o) for o in payment["orders"])]
     data = lambda action: f"money:{action}:{payment['id']}"      # noqa: E731
     if payment["decision"]:
         return "\n".join([*lines, "", _money_stamp(payment)]), []
@@ -2184,9 +2179,9 @@ def _money_amount(payment: dict, text: str) -> tuple[int | None, str]:
 
 # ── Вопросы персоны команде и исполнителю (issues.md #114) ─────────────────────────
 
-ASK_TEXT_KIND, ASK_PRICE_KIND, ASK_PREVIEW_KIND, ASK_RULE_KIND = "ask_text", "ask_price", "ask_preview", "ask_rule"
+ASK_TEXT_KIND, ASK_PRICE_KIND, ASK_RULE_KIND = "ask_text", "ask_price", "ask_rule"
 ASK_DECIDED = {"answer": "✍️ Ответ", "refuse": "✋ Обычные условия", "price": "💰 Цена", "refunded": "💸 Деньги возвращены, заказ закрыт",
-               "preview": "📎 Отрывок отправлен", "self": "🙋 Клиенту ответит админ", "gone": "☑️ Уже не нужно", "told": "✅ Сообщено"}
+               "self": "🙋 Клиенту ответит админ", "gone": "☑️ Уже не нужно", "told": "✅ Сообщено"}
 ASK_YES_NO = {"payment": ("✅ Деньги пришли", "❌ Не пришли"), "guarantee": ("✅ Исправить бесплатно", None),
               "deadline": ("✅ Успею", "❌ Не успею")}
 ASK_URGENT = ("money_back", "complaint")        # об этих напоминаем и ночью
@@ -2230,8 +2225,6 @@ def _ask_card(q: dict, confirm: bool = False) -> tuple[str, list]:
     buttons = []
     if yes_no := ASK_YES_NO.get(q["kind"]):
         buttons.append([Button.inline(label, data(action)) for label, action in zip(yes_no, ("yes", "no")) if label])
-    if q["kind"] == "preview":
-        buttons.append([Button.inline("📎 Прислать отрывок", data("file"))])
     if order.get("status") and order["status"] not in ("cancelled", "declined") and q["kind"] in ("price", "guarantee", "other", "complaint", "promise"):
         buttons.append([Button.inline("💰 Назвать цену", data("price"))])
     if q["kind"] in ("money_back", "complaint") and order.get("status") not in (None, "cancelled"):
@@ -2351,13 +2344,6 @@ async def _ask_input(client: TelegramClient, event, kind: str, question_id: int,
     if kind == ASK_PRICE_KIND:
         amount, error = _ask_price_error(q, text)
         decision = "price"
-    elif kind == ASK_PREVIEW_KIND:
-        decision, error = "preview", ""
-        order = db.get_order(q["order_id"])
-        paths, error = await _store_files(order, [event.message]) if order else ([], "Заказ не найден.")
-        payload = {**q["payload"], "files": paths}
-        if not paths and not error:
-            error = "Нужен файл с отрывком — не всю работу, она уйдёт после доплаты."
     else:
         decision, answer, error = "answer", text, "" if text else "Нужен текст обычным сообщением."
     if error and not q["decision"]:
@@ -2386,6 +2372,11 @@ async def _refresh_payment_cards(client: TelegramClient, order_id: str) -> None:
             logger.warning("payment card refresh failed order_id=%s chat=%s: %s", order_id, chat_id, exc)
 
 
+def _left_to_pay(order: dict) -> int:
+    """Вторая часть, реквизиты которой уйдут вместе с готовой работой (issues.md #115). 0 — работа уйдёт прежним порядком."""
+    return max((order.get("price") or 0) - (order.get("prepaid_amount") or 0), 0) if files_first(order) else 0
+
+
 def _deliverable_review_card(session: dict, names: dict | None = None,
                              full: bool = False) -> tuple[str, list, list]:
     """Текст, кнопки и файлы карточки проверки сданной работы — общие для
@@ -2395,8 +2386,8 @@ def _deliverable_review_card(session: dict, names: dict | None = None,
         f"{_decision_body(session, names, full)}\n\n"
         f"💬 Комментарий исполнителя (только для команды, клиенту не уходит): "
         f"{session.get('deliverable_note') or '(нет)'}\n\n"
-        f"👀 Отрывок до доплаты: {'есть, уйдёт клиенту, если попросит' if session.get('preview_paths') else 'нет'}\n\n"
-        f"📨 Клиент получит файлы с текстом: «{completion_text(session)}»"
+        f"📨 Клиент получит файлы с текстом: «{ready_text(session) if (left := _left_to_pay(session)) else completion_text(session)}»"
+        + (f"\n💳 В том же сообщении — реквизиты второй части, {left} ₽: работа уходит до доплаты." if left else "")
     )
     if session.get("client_delivery_text"):
         text += ("\n\n✏️ Текст админа добавлен перед стандартным. Поменять его можно только до "
@@ -2412,7 +2403,7 @@ def _deliverable_review_card(session: dict, names: dict | None = None,
     paths = session["deliverable_paths"]
     if paths:
         buttons.append([Button.inline("📎 Файлы", f"m:file:d:{session['order_id']}")])
-    return text, buttons, [*paths, *(session.get("preview_paths") or [])]
+    return text, buttons, paths
 
 
 async def _send_deliverable_review(client: TelegramClient, session: dict, admin_ids: list[int] | None = None) -> int:
@@ -2544,7 +2535,7 @@ def _client_due(order: dict) -> int:
     prepaid = order.get("prepaid_amount") or 0
     if status == "awaiting_prepayment":
         return prepaid
-    if status == "awaiting_final_payment":
+    if agent.awaits_balance(order):
         return max(price - prepaid, 0)
     return 0
 
@@ -2883,7 +2874,7 @@ def _paid_amount(session: dict):
     после доплаты (awaiting_final_release / completed) оплачена вся цена, а не она одна."""
     if session.get("status") in NOTHING_PAID_STATUSES:
         return None
-    if session.get("status") in FULLY_PAID_STATUSES and session.get("price") is not None:
+    if session.get("status") in FULLY_PAID_STATUSES and session.get("price") is not None and not agent.awaits_balance(session):
         return session["price"]
     return session.get("prepaid_amount")
 
@@ -3611,7 +3602,7 @@ _NAV_CALLBACK = re.compile(rb"^m:(cat:\w+:\d+|staff(:\d+(:-?\d+)?)?|noop|home|or
 # сдачи и замены файла своя отмена (sub:no / rpl:no) — они удаляют скачанные файлы.
 CANCELLABLE_KINDS = ("reject_delivery", "reject_reply", CLIENT_TEXT_KIND, "add_writer", "remove_writer",
                      RELEASE_REASON_KIND, RELEASE_KEEP_KIND, MONEY_SUM_KIND, ASK_TEXT_KIND, ASK_PRICE_KIND,
-                     ASK_PREVIEW_KIND, ASK_RULE_KIND)
+                     ASK_RULE_KIND)
 
 
 def _cancel_row(kind: str) -> list:
@@ -3821,7 +3812,7 @@ def run_control_bot() -> None:
             await event.respond(f"Заказ {order_id} возвращён исполнителю на доработку.")
             return
 
-        if kind in (ASK_TEXT_KIND, ASK_PRICE_KIND, ASK_PREVIEW_KIND, ASK_RULE_KIND):
+        if kind in (ASK_TEXT_KIND, ASK_PRICE_KIND, ASK_RULE_KIND):
             await _ask_input(client, event, kind, int(order_id), text)
             return
 
@@ -4479,7 +4470,7 @@ def run_control_bot() -> None:
             reply = await _reply_core(match.group(1), event.sender_id, list(event.messages), text)
             await event.respond(reply)
 
-    @client.on(events.CallbackQuery(pattern=rb"^sub:(w|r|ok|no|pre):(.+)$"))
+    @client.on(events.CallbackQuery(pattern=rb"^sub:(w|r|ok|no):(.+)$"))
     async def _cb_submit(event: events.CallbackQuery.Event) -> None:
         """Кнопки сдачи работы исполнителем: w/r — начать («📤 Сдать работу» /
         «📤 Ответить на правки»), ok — «✅ Отправить на проверку», no — «✖ Отмена».
@@ -4499,18 +4490,6 @@ def run_control_bot() -> None:
                 return
             await event.answer()
             await event.respond(view[0], buttons=view[1])
-            return
-
-        if action == "pre":
-            async with _submit_lock(event.sender_id):
-                pending = db.get_pending_admin_input(event.sender_id)
-                if not pending or pending["kind"] != SUBMIT_KIND_BY_LETTER["w"] or pending["order_id"] != order_id:
-                    await event.answer("Эта сдача уже закрыта.", alert=True)
-                    return
-                db.update_pending_admin_payload(event.sender_id, {**(pending["payload"] or {"paths": [], "note": None}), "preview_next": True})
-            await event.answer()
-            await event.respond("Пришлите следующим сообщением файл с отрывком: несколько страниц готовой работы, без контактов. Клиент сможет "
-                                "показать его руководителю до доплаты.")
             return
 
         if action == "no":
@@ -4743,8 +4722,7 @@ def run_control_bot() -> None:
             await event.answer(f"Уже решено: {_ask_stamp(q)}"[:200], alert=True)
             return
         asks = {"text": (ASK_TEXT_KIND, "Что ответить клиенту? Напишите суть, Ирина передаст своими словами."),
-                "price": (ASK_PRICE_KIND, "Вся цена работы числом, например 5000. Предоплату 50% посчитает бот."),
-                "file": (ASK_PREVIEW_KIND, "Пришлите файл с отрывком — его увидит клиент. Не всю работу: она уйдёт после доплаты.")}
+                "price": (ASK_PRICE_KIND, "Вся цена работы числом, например 5000. Предоплату 50% посчитает бот.")}
         if action in asks:
             kind, prompt = asks[action]
             db.set_pending_admin_input(sender_id, kind, str(question_id))

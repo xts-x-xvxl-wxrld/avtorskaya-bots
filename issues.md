@@ -4912,7 +4912,7 @@ silent. Rules: `docs/irina-rules.md`, 17 and «When she asks the team». Only wh
   added to the final payment. Urgency counts from the order date, for an earlier deadline from today. The writer confirms an earlier deadline with a button
   and hears about every other change, without the client or the money.
 - **A price set by an admin** (`admin_price`) is not recalculated and takes no discount. For a finished order it opens a small new one.
-- **Preview** (`preview_paths`): the writer adds it when handing in, she sends it before the final payment; missing, the team is asked for a file.
+- **Preview**: built, then removed the same day by #115, before any deploy.
 - **Checks**: blocked are wrong sums and payment details, "money came", a discount, refund or other terms nobody approved, inner words. The rest is
   a hint, given once. After three bad drafts she starts afresh, then the queue retries (30 s, after three failures 10 min) and the team is told.
 - The prompt is goals, terms and tone. The rule "insists - call a person" is gone.
@@ -4927,6 +4927,21 @@ discount, if the client is entitled to it. Tests and four replays with real mode
 **Open:** prices of an article, a practice report and a реферат over 80% (from the customer; until then a question each time). Not verified: Telegram itself.
 The price of a new chapter for a finished work: the price list took «глава к курсовой» for a whole coursework (7,000 ₽ for 10 pages), so the team is asked.
 #110 and the scheduler's fixed texts: step 4 of #113.
+
+---
+
+## 115. The finished work goes to the client before the second half is paid — BUILT 2026-12-26 (offline tests and real models, not deployed)
+
+The customer's script says both «после передачи готовой работы» and «чтобы получить работу необходимо внести оплату». The owner chose the first,
+knowing that a client who disappears keeps the work. Only where `ONE_LOOP` runs; other chats, and orders already told to pay first, keep the old order.
+
+- After «✅ Одобрить» one message carries the files, the sum left and the payment details (`scheduler.check_deliveries`).
+- New column `active_orders.owes_balance`: the client has the work, the second half is not paid. It is cleared only by «✅ Деньги пришли», so
+  corrections made before the payment do not turn the order into a fully paid one. Added on start; existing rows get 0.
+- Free corrections do not wait for the second half; the guarantee ends after 30 days for unpaid work too.
+- The preview of #114 is removed: the whole work goes first.
+
+**Open:** the only reminder about the second half is the one existing nudge; after that an admin sees the order among the silent ones.
 
 ---
 
@@ -5017,3 +5032,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #103 and #104 deployed 2026-12-26 ~04:09 MSK at the owner's request (branch code-decides 6748c2b, not master; agent.py, control_bot.py, one_loop.py; both bots restarted; ONE_LOOP=test for one test chat; tests 1135/1135 locally and in a server staging copy; backup /root/predeploy-103-20261226). Not yet repeated on live Telegram.
 #113 steps 1 and 2 built 2026-12-26 (offline tests 1172/1172, not deployed): the saved queue of a chat and payment by an admin's button; fixes #107, #108, #111.
 #114 built 2026-12-26 (offline tests, not deployed): questions to the team instead of pauses, changes to paid work, previews, fewer checks.
+#115 built 2026-12-26 (offline tests, not deployed): the finished work before the second half of the payment.

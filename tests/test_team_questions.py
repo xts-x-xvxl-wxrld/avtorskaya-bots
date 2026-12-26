@@ -1,4 +1,4 @@
-"""Вопросы команде вместо пауз, изменения оплаченной работы, отрывок, правила (issues.md #114).
+"""Вопросы команде вместо пауз, изменения оплаченной работы, правила (issues.md #114), работа до второй оплаты (#115).
 
 Запуск:  python -m unittest discover -s tests -v
 """
@@ -331,33 +331,113 @@ class PaidWork(Team):
         self.assertEqual(len(db.list_chat_orders("irina", CHAT)), 1)
 
 
-class Preview(Team):
-    async def test_ready_preview_goes_after_her_words(self):
-        path = self.tmp / "part.pdf"
-        path.write_bytes(b"x")
-        self.work("awaiting_final_payment", preview_paths=[str(path)])
-        await self.client_writes("можно кусочек для научрука?", act("send_preview"), text_resp("Конечно, вот отрывок"), says())
-        self.assertEqual((self.sent, self.files, self.asked()), (["Конечно, вот отрывок"], [["part.pdf"]], []))
+class FilesFirst(Team):
+    """Готовая работа — сразу, вторая половина — после (решение владельца 2026-12-26, issues.md #115)."""
+    async def deliver(self, **extra):
+        self.work(delivered_at=agent._now(), deliverable_approved=True, deliverable_paths=["/x/work.docx"], **extra)
+        files = []
 
-    async def test_missing_preview_is_asked_for(self):
-        self.work("awaiting_final_payment")
-        await self.client_writes("можно кусочек?", act("send_preview"), text_resp("Подготовлю и пришлю"), says(comes_back=True))
-        path = self.tmp / "part.pdf"
-        path.write_bytes(b"x")
-        await self.tap("file")
-        with mock.patch.object(control_bot, "_store_files", mock.AsyncMock(return_value=([str(path)], None))):
-            await self.type("")
-        await self.news(act("send_preview"), text_resp("Вот отрывок"), says())
-        self.assertEqual((self.sent, self.files, db.get_order("A")["status"]), (["Вот отрывок"], [["part.pdf"]], "awaiting_final_payment"))
+        async def send_file(chat_id, paths, caption=None):
+            files.append((list(paths), caption))
+            return SimpleNamespace(id=1)
+        self.client.send_file = send_file
+        with mock.patch.object(agent, "_payment_requisites", return_value={"phone": "+79990000000", "recipient": "Тест Т.", "bank": "Тестбанк"}):
+            await scheduler.check_deliveries(self.client, "irina", "Ирина")
+            await scheduler.check_deliveries(self.client, "irina", "Ирина")
+        return files
 
-    async def test_failed_sending_is_not_lost(self):
-        path = self.tmp / "part.pdf"
-        path.write_bytes(b"x")
-        self.work("awaiting_final_payment", preview_paths=[str(path)])
+    async def pays(self):
+        await self.client_writes("перевела остаток", act("payment_sent", "перевела остаток"), text_resp("Проверяем поступление"), says())
+        return self.claims()[-1]
+
+    async def test_work_goes_out_with_the_payment_details(self):
+        (paths, text), = await self.deliver()
+        self.assertEqual(paths, ["/x/work.docx"])
+        for part in ("Работа готова, отправляю!", "3500 ₽", "+79990000000", "чек"):
+            self.assertIn(part, text)
+        order = db.get_order("A")
+        self.assertEqual((order["status"], order["owes_balance"], control_bot._paid_amount(order), control_bot._client_due(order)),
+                         ("awaiting_final_payment", True, 3500, 3500))
+        await self.client_writes("а можно позже?", text_resp("Переведите, пожалуйста, остаток 3500 ₽"), says())
+        self.assertIn("готовая работа уже у клиента, ждём вторую половину", self.state_text(-2))
+
+    async def test_money_closes_the_order_and_files_do_not_go_twice(self):
+        files = await self.deliver()
+        payment = await self.pays()
+        self.assertIn("файлы уже у клиента", control_bot._money_card(payment)[0])
+        await control_bot._money_decide(self.bot, payment["id"], "yes", ADMIN)
+        await self.news(text_resp("Деньги пришли, спасибо!"), says(payment_noted=True))
+        await scheduler.check_final_release(self.client, "irina", "Ирина")
+        order = db.get_order("A")
+        self.assertEqual((order["status"], order["owes_balance"], len(files), self.sent), ("completed", False, 1, ["Деньги пришли, спасибо!"]))
+        self.assertIn("работа уже у клиента", self.state_text(-2))
+        self.assertEqual(control_bot._paid_amount(order), 7000)
+
+    async def test_money_not_found_leaves_the_debt(self):
+        await self.deliver()
+        payment = await self.pays()
+        await control_bot._money_decide(self.bot, payment["id"], "no", ADMIN)
+        await self.news(text_resp("Перевод не нашли, пришлите, пожалуйста, чек"), says())
+        self.assertEqual((db.get_order("A")["status"], agent._amount_due(db.get_order("A"))), ("awaiting_final_payment", 3500))
+
+    async def fixes(self):
+        await self.deliver()
+        await self.client_writes("перепишите выводы", act("request_correction", "перепишите выводы", text="переписать выводы"),
+                                 text_resp("Передала"), says(passed_to_writer=True))
+
+    async def reply(self):
+        db.save_order_state("A", worker_reply_text="Готово", worker_replied_at="2099-01-01 10:00:00", worker_reply_approved=True)
+        await scheduler.check_correction_replies(self.client, "irina", "Ирина")
+
+    async def test_corrections_before_the_money_do_not_forgive_the_debt(self):
+        await self.fixes()
+        order = db.get_order("A")
+        self.assertEqual((order["status"], agent._amount_due(order), control_bot._paid_amount(order), control_bot._client_due(order)),
+                         ("revision_requested", 3500, 3500, 3500))
+        await self.reply()
+        self.assertEqual((db.get_order("A")["status"], agent._amount_due(db.get_order("A"))), ("awaiting_final_payment", 3500))
+
+    async def test_money_during_corrections_does_not_stop_them(self):
+        await self.fixes()
+        payment = await self.pays()
+        await control_bot._money_decide(self.bot, payment["id"], "yes", ADMIN)
+        await self.news(text_resp("Деньги пришли, правки делаем"), says(payment_noted=True, passed_to_writer=True))
+        order = db.get_order("A")
+        self.assertEqual((order["status"], agent._amount_due(order), len(self.sent)), ("revision_requested", None, 1))
+        await self.reply()
+        self.assertEqual(db.get_order("A")["status"], "completed")
+
+    async def test_guarantee_ends_for_unpaid_work_too(self):
+        self.work("awaiting_final_payment", owes_balance=True, delivered_at="2020-01-01 10:00:00")
+        self.assertEqual(agent._guarantee_expired([db.get_order("A")]), {"A"})
+
+    async def test_returned_money_leaves_no_debt(self):
+        self.work("awaiting_final_payment", owes_balance=True)
+        db.save_order_state("A", status="cancelled")
+        self.assertIsNone(agent._amount_due(db.get_order("A")))
+
+    async def test_failed_sending_is_tried_again(self):
+        self.work(delivered_at=agent._now(), deliverable_approved=True, deliverable_paths=["/x/work.docx"])
         self.client.send_file = mock.AsyncMock(side_effect=OSError)
-        with self.assertLogs("bot.one_loop", "ERROR"):
-            await self.client_writes("можно кусочек?", act("send_preview"), text_resp("Вот отрывок"), says())
-        self.assertEqual((self.asked(), self.open()), (["preview"], []))
+        with self.assertLogs("bot.scheduler", "ERROR"), mock.patch.object(
+                agent, "_payment_requisites", return_value={"phone": "+7", "recipient": "Т", "bank": "Б"}):
+            await scheduler.check_deliveries(self.client, "irina", "Ирина")
+        self.assertEqual((db.get_order("A")["status"], db.get_order("A")["owes_balance"]), ("in_progress", False))
+
+    async def test_old_chats_and_old_orders_still_pay_first(self):
+        with mock.patch.object(agent, "_one_loop_enabled", return_value=False):
+            self.assertEqual(await self.deliver(), [])
+        self.assertEqual((db.get_order("A")["status"], db.get_order("A")["owes_balance"]), ("awaiting_final_payment", False))
+        payment = await self.pays()
+        self.assertIn("клиент получит файлы", control_bot._money_card(payment)[0])
+        await control_bot._money_decide(self.bot, payment["id"], "yes", ADMIN)
+        await self.tick()
+        self.assertEqual(db.get_order("A")["status"], "awaiting_final_release")
+
+    async def test_admin_sees_that_the_work_goes_before_the_money(self):
+        self.work(delivered_at=agent._now(), deliverable_paths=["/x/work.docx"])
+        card = control_bot._deliverable_review_card(db.get_order("A"))[0]
+        self.assertIn("реквизиты второй части, 3500 ₽", card)
 
 
 class Rules(Team):
@@ -385,12 +465,12 @@ class OldDatabase(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, mock.patch.object(db, "DB_PATH", Path(tmp) / "bot.db"):
             db.save_session("irina", 5, messages=[], collected=COURSE, greeted=True, done=False, order_id="X", status="in_progress", saved=True, price=7000)
             conn = sqlite3.connect(db.DB_PATH)
-            for sql in ("DROP TABLE questions", "DROP TABLE rules", "ALTER TABLE active_orders DROP COLUMN admin_price", "ALTER TABLE active_orders DROP COLUMN preview_paths"):
+            for sql in ("DROP TABLE questions", "DROP TABLE rules", "ALTER TABLE active_orders DROP COLUMN admin_price", "ALTER TABLE active_orders DROP COLUMN owes_balance"):
                 conn.execute(sql)
             conn.commit()
             conn.close()
             order = db.get_order("X")
-            self.assertEqual((order["price"], order["admin_price"], order["preview_paths"]), (7000, None, []))
+            self.assertEqual((order["price"], order["admin_price"], order["owes_balance"]), (7000, None, False))
             self.assertEqual((db.open_questions(), db.rules()), ([], []))
 
 

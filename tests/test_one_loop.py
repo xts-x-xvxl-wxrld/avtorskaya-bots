@@ -168,15 +168,12 @@ class Price(Harness):
         for value in ("не важно", "без требований", "не указана", "любая", "нет", ""):
             self.assertIsNone(pricing._parse_percent(value))
 
-    async def test_nothing_to_show_before_the_work_is_ready(self):
-        """Просьба посмотреть часть до предоплаты ставила чат на паузу (сравнение 2026-12-26)."""
-        self.course()
-        for status, error in (("quoted", "только у готовой"), ("in_progress", "ещё пишется")):
-            with self.subTest(status):
-                self.course(status, prepaid_amount=3500)
-                event, session = await self.run_turn("можно сначала кусочек?", act("send_preview"), text_resp("Когда будет готова, покажу до доплаты"), says())
-                self.assertIn(error, self.results(session)[0][1]["error"])
-                self.assertEqual((len(event.sent), self.asked()), (1, []))
+    async def test_whole_work_before_the_second_half_is_our_rule(self):
+        """Решение владельца 2026-12-26 (#115): готовая работа уходит до второй оплаты. Обещать это можно, отсрочку — нет."""
+        self.assertNotIn("files_unpaid", one_loop.CONDITIONS)
+        self.course("in_progress", prepaid_amount=3500)
+        event, _ = await self.run_turn("можно сначала кусочек?", text_resp("Готовую работу пришлю целиком до второй оплаты"), says())
+        self.assertEqual(len(event.sent), 1)
 
     async def test_insisting_is_not_a_reason_to_ask(self):
         """Решение владельца 2026-12-26: сколько бы клиент ни настаивал, она отказывает сама и никого не предлагает."""
