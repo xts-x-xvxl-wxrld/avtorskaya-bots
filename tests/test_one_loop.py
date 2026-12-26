@@ -333,6 +333,18 @@ class ChangeAndCancel(Harness):
                 _, session = await self.run_turn("да", act("cancel_order", "да"), *extra, text_resp("Отменила"), says(cancelled=True))
                 self.assertEqual(session["status"], "cancelled")
 
+    async def test_unconfirmed_cancel_is_not_a_cancel(self):
+        """#119: на «точно отменяем?» клиент спросил о другом, а она написала «Вы отменили»."""
+        self.order("old", {**COURSE, "topic": "Старая"}, "cancelled")
+        self.course("quoted", history=[])
+        await self.run_turn("отмените", act("cancel_order", "отмените"), text_resp("Точно отменяем?"), says())
+        self.seen_messages.clear()
+        sent, session = await self.run_turn("а вы где находитесь?", text_resp("Онлайн. Заказ Вы отменили"), says(cancelled=True),
+                                            text_resp("Работаем онлайн. Курсовую отменяем?"), says())
+        self.assertIn("Клиент ещё не подтвердил, заказ НЕ отменён", " ".join(str(m["content"]) for m in self.seen_messages[0]))
+        self.assertIn("а он не отменён", " ".join(str(m["content"]) for m in self.seen_messages[-2]))
+        self.assertEqual(session["status"], "quoted")
+
 
 class Payment(Harness):
     def waiting(self, status="awaiting_prepayment"):

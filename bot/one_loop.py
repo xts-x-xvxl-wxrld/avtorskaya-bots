@@ -69,7 +69,7 @@ SYSTEM = """Ты менеджер небольшого сервиса, кото�
 
 ask_team только для того, чего ты решить не можешь: вернуть деньги, отменить оплаченный заказ, серьёзная жалоба или угроза, правки после гарантии, цена не из прайса, случай, о котором условия молчат. Спросила: скажи клиенту, что узнаешь и напишешь, и продолжай говорить обо всём остальном. Без ask_team вернуться с ответом не обещай. Об инструментах, системе и команде клиенту не говори.
 
-Говори только о нужном сейчас: уже сказанный отказ или условие второй раз не повторяй, если клиент о нём не спросил. Спросил о постороннем (погода, спорт): ответь одной лёгкой фразой, помощь с этим не предлагай.
+Говори только о нужном сейчас: уже сказанный отказ или условие второй раз не повторяй, если клиент о нём не спросил. Спросил о постороннем (погода, спорт): ответь одной лёгкой фразой, помощь с этим не предлагай и ничего об этом не уточняй.
 
 Спросят, бот ли ты: не выдавай себя за живого человека и не спорь, ответь легко, что ты на связи, и вернись к делу.
 
@@ -183,8 +183,8 @@ def _halves(price: int) -> tuple[int, int]:
 
 def sums_of(values: list[int]) -> set[int]:
     """Суммы за любые из этих заказов вместе: клиент берёт и оплачивает не обязательно все (issues.md #103)."""
-    values = values[:8]
-    return {sum(c) for n in range(1, len(values) + 1) for c in itertools.combinations(values, n)}
+    few = values[:8]        # сочетаний у постоянного клиента слишком много, а каждую сумму отдельно знать нужно (issues.md #119)
+    return set(values) | ({sum(values)} if values else set()) | {sum(c) for n in range(2, len(few) + 1) for c in itertools.combinations(few, n)}
 
 
 def _names(text: str, amount: int) -> bool:
@@ -269,6 +269,8 @@ class Turn:
                 line += self._money_line(order)
                 if due := self._left(order):
                     line += f" Сейчас к оплате: {due} ₽."
+            if self._cancel_waits(order):
+                line += " Ты спросила, точно ли его отменить. Клиент ещё не подтвердил, заказ НЕ отменён."
             lines.append(line + self._offer_line(order))
         lines += self._payment_lines() + self._question_lines()
         if self.rules:
@@ -299,6 +301,10 @@ class Turn:
         if not left:
             return " Оплачен полностью."
         return f" Оплачено {paid} ₽, осталось {left} ₽" + (": клиент платит их, когда получит готовую работу." if order["status"] == "in_progress" else ".")
+
+    def _cancel_waits(self, order: dict) -> bool:
+        """Отмену уточнили, а клиент заговорил о другом: сама она не случилась (issues.md #119)."""
+        return order.get("status") in EDITABLE and any(order.get("order_id") in (m.get("cancel_asked") or []) for m in self.past[-ASKED_RECENTLY:])
 
     def _offers(self) -> dict[str, dict]:
         """Доплаты за изменение оплаченных работ, на которые клиент ещё не ответил: {заказ: результат save_details}."""
@@ -333,14 +339,30 @@ class Turn:
                  for q in self.questions if q["decision"] is None and q["audience"] == "admin" and q["kind"] != "failed"]
         lines += ["Исполнителя спросили, успеет ли он к новому сроку. Ответа ещё нет, срок прежний."
                   for q in self.questions if q["decision"] is None and q["kind"] == "deadline"]
+        untold = {e["payload"].get("question") for e in db.open_events(self.key, self.chat_id) if e["kind"] == "question"}
+        lines += self._refused_dates(untold)
         decided = [q for q in self.questions if q["answer"] or q["decision"] == "refuse"]
         if not decided:
             return lines
-        untold = {e["payload"].get("question") for e in db.open_events(self.key, self.chat_id) if e["kind"] == "question"}
         told = " Клиент это уже знает: сама больше не напоминай, ответь об этом, только если он снова спросит."
         return lines + [f"Раньше команда решила: {q['text']} Ответ: "
                         f"{(q['answer'] or 'исключения нет, действуют обычные условия; о том же второй раз не спрашивай').rstrip('.')}."
                         + ("" if q["id"] in untold else told) for q in decided[-5:]]
+
+    def _refused_dates(self, untold: set) -> list[str]:
+        """«Не успею» исполнителя: без этого она говорит, что ответа ещё нет (issues.md #119)."""
+        refused = {}
+        for q in self.questions:
+            if q["kind"] == "deadline":
+                refused[q["order_id"]] = q
+        lines, orders = [], {o["order_id"]: o for o in self.orders()}
+        labels = agent._order_labels(list(orders.values()))
+        for order_id, q in refused.items():
+            asked, order = q["payload"].get("fields", {}).get("deadline"), orders.get(order_id)
+            if q["decision"] == "no" and q["id"] not in untold and asked and order and order["status"] == "in_progress" and (order.get("collected") or {}).get("deadline") != asked:
+                lines.append(f"Исполнитель уже ответил: к {agent._human_date(asked) or asked} не успеет ({labels[order_id]}), срок прежний. "
+                             "Спросит об этом сроке, так и скажи; сама не напоминай.")
+        return lines
 
     def _answers(self) -> list[dict]:
         return [q for q in self.questions if q["decision"] == "answer" and q["answer"]]
@@ -923,18 +945,22 @@ class Turn:
 
     # ---- проверка ответа ---------------------------------------------------------------------------
     def _known_amounts(self) -> set[int]:
-        known, unpaid = {pricing.load_pricing().get("referral_discount_flat", 1000)}, []
+        known, unpaid, open_paid = {pricing.load_pricing().get("referral_discount_flat", 1000)}, [], []
         for o in self.orders():
             if (price := o.get("price")) is None:
                 continue
             known |= {price, *_halves(price)}
             if prepaid := o.get("prepaid_amount"):
                 known |= {prepaid, price - prepaid}
-            known |= set(self._paid(o) or ())
+            if money := self._paid(o):
+                known |= set(money)
+                if money[1]:
+                    open_paid.append(money)
             if o["status"] in turn_loop.QUOTE_STAGES + turn_loop.PAY_STAGES or agent.awaits_balance(o):
                 unpaid.append((price, agent._amount_due(o) or _halves(price)[0]))
         for column in zip(*unpaid):
-            known |= sums_of(list(column))
+            known |= sums_of(list(column)) | sums_of([left for _, left in open_paid] + list(column))
+        known |= sums_of([paid for paid, _ in open_paid]) | sums_of([left for _, left in open_paid])     # «сколько я всего должна»
         known |= {n for r in self._receipts() if (n := client_files.amount_on(r))}
         for p in self.payments:
             total, came = sum(o["due"] for o in p["orders"]), db.arrived_before(self.payments, p["orders"])
@@ -1001,7 +1027,7 @@ class Turn:
 
     def _money_hints(self, claims: dict) -> list[str]:
         """Сумма сама по себе известна, но сказано о ней не то: полная цена — «уже оплачено», доплата за страницы — «весь остаток»."""
-        money = [m for o in self.orders() if (m := self._paid(o))]
+        money = sorted((m for o in self.orders() if (m := self._paid(o))), key=lambda m: not m[1])      # сначала неоплаченные до конца
         paid, left = [p for p, _ in money], [rest for _, rest in money if rest]
         for o in self.orders():
             if o.get("price") is not None and o.get("status") in EDITABLE:
@@ -1027,7 +1053,8 @@ class Turn:
         says = lambda key: claims.get(key) is True      # noqa: E731
         if says("order_changed") and any(d[0] == "save_details" for d in self.did) and "save_details" not in done:
             hints.append("сказано, что заказ изменён, а изменение не записано")
-        if says("cancelled") and not (any(o["status"] == "cancelled" for o in orders) or "cancel_order" in before and not self.cancel_asked):
+        gone = any(o["status"] == "cancelled" for o in orders) or "cancel_order" in before and not self.cancel_asked
+        if says("cancelled") and (not gone or any(self._cancel_waits(o) for o in orders)):
             hints.append("сказано, что заказ отменён, а он не отменён")
         if says("passed_to_writer") and "request_correction" not in done and not self._files_reach_writer() and not any(
                 o["status"] in ("in_progress", "revision_requested", "revision_in_progress") for o in orders):

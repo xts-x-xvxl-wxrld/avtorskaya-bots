@@ -369,6 +369,30 @@ class PaidWork(Team):
         order = db.get_order("A")
         self.assertEqual((order["price"], str(order["collected"]["page_count"]), order["collected"]["deadline"]), (8000, "50", FAR))
 
+    async def test_refused_deadline_is_remembered(self):
+        """#119: исполнитель отказался, а она говорила «ответа ещё нет»."""
+        await self.sooner()
+        await self.tap("no", WRITER)
+        self.seen_messages.clear()
+        await self.news(text_resp("Раньше не успеем, срок прежний"), says())
+        self.assertIn("прямо и мягко, что к ", self.state_text(0))
+        self.assertNotIn("Исполнитель уже ответил", self.state_text(0), "об этом она сейчас и пишет")
+        self.seen_messages.clear()
+        await self.client_writes("так что там со сроком?", text_resp("Раньше не успеем"), says())
+        self.assertIn("Исполнитель уже ответил: к ", self.state_text(0))
+        self.assertIn("не успеет (курсовая), срок прежний", self.state_text(0))
+        self.assertNotIn("Ответа ещё нет", self.state_text(0))
+
+    async def test_sums_of_a_regular_client(self):
+        """#119: заказов больше восьми — верное «оплачено 3500» принимали за ошибку, а общий долг не давали назвать."""
+        for n in range(10):
+            self.order(f"old{n}", {**COURSE, "topic": f"тема {n}"}, "completed", price=1000 + n, prepaid_amount=500, created_at=f"2026-01-{n + 1:02d} 00:00:00")
+        self.order("C", {**COURSE, "topic": "Вторая"}, "in_progress", price=1600, prepaid_amount=800, claimed_by=WRITER)
+        self.work()
+        await self.client_writes("сколько я оплатила и сколько должна за всё?", text_resp("Оплачено 3500 ₽, всего осталось 4300 ₽"), says(paid_sum=3500, left_sum=4300))
+        self.assertEqual(self.sent, ["Оплачено 3500 ₽, всего осталось 4300 ₽"])
+        self.assertEqual(one_loop.sums_of([]), set())
+
     async def test_writer_who_is_an_admin_too(self):
         """Карточку уже обновил _ask_decide: повторная правка тем же текстом — не ошибка."""
         await self.sooner()

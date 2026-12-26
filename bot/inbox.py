@@ -263,11 +263,11 @@ def _question_news(question: dict, labels: dict[str, str]) -> str:
         if decision == "yes" and one_loop.has_change(order, question["payload"]):
             return (f"Исполнитель успевает, изменения записаны ({name}): {about}." + (
                 f" Доплата {extra} ₽ — вместе с остатком, когда работа будет готова." if extra else "") + " Сообщи клиенту.")
-        same = f"Исполнитель не успевает к новому сроку ({name}). Срок прежний: {agent._human_date((order.get('collected') or {}).get('deadline'))}, доплаты за срочность нет. Сообщи клиенту мягко."
+        same = f"Исполнитель не успевает к новому сроку ({name}). Срок прежний: {agent._human_date((order.get('collected') or {}).get('deadline'))}, доплаты за срочность нет. Скажи клиенту прямо и мягко, что к {agent._human_date(question['payload']['fields'].get('deadline')) or 'этой дате'} не успеть."
         rest = {k: v for k, v in question["payload"]["fields"].items() if k != "deadline" and str((order.get("collected") or {}).get(k) or "") != str(v)}
         if rest:        # отказ — только о сроке: остальное клиенту по-прежнему нужно (issues.md #118)
             same += (f" Вместе со сроком он просил и другое, это пока не записано: {one_loop._change_text({}, rest)}. Вызови save_details без нового "
-                     "срока и в том же ответе скажи, что это сделать можно и сколько доплатить; доплаты нет — что записала.")
+                     "срока (в client_words его прежние слова, где он об этом просил) и в том же ответе скажи, что это сделать можно и сколько доплатить; доплаты нет — что записала.")
         return same
     if question["kind"] == "payment":
         return (f"Деньги, о которых писал клиент, пришли, хотя заказ «{name}» оплаты не ждал. Узнай, чего он хочет: продолжить этот заказ или вернуть "

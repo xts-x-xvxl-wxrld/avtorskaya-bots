@@ -4973,7 +4973,7 @@ model thinks and at least as long as the reply would take (8 characters a second
 
 ---
 
-## 118. Live test of #113-#117: wrong sums about paid money, an old refusal repeated — FIXED 2026-12-26 (offline tests, not deployed)
+## 118. Live test of #113-#117: wrong sums about paid money, an old refusal repeated — DEPLOYED 2026-12-26
 
 Found 2026-12-26 19:07-19:45 MSK in the test chat (one order from the first message to `completed`, 40 pages instead of 15, a correction before the
 second half was paid, a refund demand, an article cancelled). What worked: files with payment details in one message, `owes_balance` through the
@@ -5011,7 +5011,23 @@ log warns when the old code still answers somebody. At the switch, a file withou
 (`catch_up`). Shared and unchanged: prices, payment details, files, the sheet, the fixed messages of `bot/scheduler.py`, and `answer_after_resume` for
 pauses that began before the queue.
 
-**Open:** not tried with the real model or on Telegram. On the server `ONE_LOOP` is still `test`.
+**Deployed** 2026-12-26 21:11 MSK by the owner's word, `ONE_LOOP=on` for all chats. The live test after it is #119.
+
+---
+
+## 119. Live test of #118 with the new loop on for all chats — FIXED 2026-12-26 (offline tests, not deployed)
+
+17 turns, 21:15-21:36 MSK, in the test chat: paid and left sums, 55 pages with an earlier date, «почему так много», «Не успею», a refund refused once
+and not repeated, an article with an admin price, no discount on it, a payment that did not arrive. No errors, no restarts, $0.021. Only the test chat wrote;
+the other chats run the same code, but nobody wrote there. Found:
+
+1. **«Ответа по 3 января ещё нет» after the writer had refused.** Only admin decisions stayed in the facts. Now the last refused date of an order in work
+   stays there too (`_refused_dates`), and the news tells her to say plainly that the date is impossible.
+2. **«Статью Вы отменили» while the cancel was not confirmed.** She asked «отменяем?», the client changed the subject. The facts now say the order is NOT
+   cancelled, and the check of the reply sees it even if another order was cancelled before. Ask once, then cancel (Q8) stays.
+3. **Right sums taken for wrong ones.** `sums_of` looked at the first 8 orders only, so for a regular client «оплачено 3500» was sent back once; the
+   total owed for several orders in work (6300) was refused three times and she answered without it. Every single sum and the totals are known now.
+4. Small: she asked for the city to tell the weather; a refused date with other changes made her quote words the client never wrote (one spare call).
 
 ---
 
@@ -5108,3 +5124,5 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #113-#117 deployed 2026-12-26 19:04 MSK at the owner's request (branch code-decides 00a238b, not master; 9 files in bot/ and the tone guide; both bots restarted; ONE_LOOP=test for one test chat; tests 1221/1221 locally and in a server staging copy; new tables events, payments, questions, rules and order columns added on start, 12 orders unchanged; backup /root/predeploy-117-20261226). The plainer fixed messages of the scheduler reach every chat. Not yet tried on live Telegram.
 #113-#117 tried on live Telegram 2026-12-26 19:07-19:45 MSK (one test chat, no failed turns). Found #118.
 #118 fixed 2026-12-26 (offline tests 1233/1233, not deployed): the live-test findings; `ONE_LOOP=on` is the recommended setting, the old code is a fallback.
+#118 deployed 2026-12-26 21:11 MSK at the owner's request (branch code-decides 403777f, not master; 4 files in bot/; both bots restarted; ONE_LOOP=on for all chats; 1233 tests passed on the server).
+#119 fixed 2026-12-26 (offline tests 1236/1236, not deployed): found by the live test of #118.
