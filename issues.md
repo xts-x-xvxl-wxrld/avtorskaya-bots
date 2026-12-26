@@ -5015,7 +5015,7 @@ pauses that began before the queue.
 
 ---
 
-## 119. Live test of #118 with the new loop on for all chats — FIXED 2026-12-26 (offline tests, not deployed)
+## 119. Live test of #118 with the new loop on for all chats — DEPLOYED 2026-12-26 (all chats, live test pending)
 
 17 turns, 21:15-21:36 MSK, in the test chat: paid and left sums, 55 pages with an earlier date, «почему так много», «Не успею», a refund refused once
 and not repeated, an article with an admin price, no discount on it, a payment that did not arrive. No errors, no restarts, $0.021. Only the test chat wrote;
@@ -5031,7 +5031,7 @@ the other chats run the same code, but nobody wrote there. Found:
 
 ---
 
-## 120. An outcome told once disappears from what she sees — FIXED 2026-12-26 (offline tests, not deployed)
+## 120. An outcome told once disappears from what she sees — DEPLOYED 2026-12-26 (all chats, live test pending)
 
 The root cause of #119 checked for every event. She knows an outcome from the facts («[Сейчас]») or from the chat, and the chat is cut to the last 20-30
 messages. So every outcome must be in the facts. 28 situations were played offline (event, told to the client, chat wiped, facts read). Lost or wrong:
@@ -5054,7 +5054,7 @@ known only from the chat. Open: when money came for an order that was only quote
 
 ---
 
-## 121. One description of every decision, for the news and for the memory — FIXED 2026-12-26 (offline tests, not deployed)
+## 121. One description of every decision, for the news and for the memory — DEPLOYED 2026-12-26 (all chats, live test pending)
 
 #119 and #120 fixed cases. The cause was left: a decision had two hand-written texts in two files, the news for the client (`inbox.py`) and the note she
 keeps (`one_loop.py`), and the second was easy to forget. The owner asked to replace the notes with a fix of the cause.
@@ -5167,3 +5167,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #119 fixed 2026-12-26 (offline tests 1236/1236, not deployed): found by the live test of #118.
 #120 fixed 2026-12-26 (offline tests 1241/1241, not deployed): the root cause of #119 checked for every event.
 #121 fixed 2026-12-26 (offline tests 1243/1243, not deployed): one description of every decision replaces the notes of #119 and #120.
+#119, #120 and #121 deployed for all chats 2026-12-26 by the owner's order (suite on the server 1243, one clock-dependent test fixed and passed). The live test in Telegram is still to be done.
