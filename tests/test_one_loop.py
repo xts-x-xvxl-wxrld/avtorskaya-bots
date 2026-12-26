@@ -335,9 +335,9 @@ class ChangeAndCancel(Harness):
 
     async def test_unconfirmed_cancel_is_not_a_cancel(self):
         """#119: на «точно отменяем?» клиент спросил о другом, а она написала «Вы отменили»."""
-        self.order("old", {**COURSE, "topic": "Старая"}, "cancelled")
+        self.order("0", {**COURSE, "topic": "Старая"}, "cancelled")       # «0» раньше «A», даже если заведены в одну секунду
         self.course("quoted", history=[])
-        await self.run_turn("отмените", act("cancel_order", "отмените"), text_resp("Точно отменяем?"), says())
+        await self.run_turn("отмените", act("cancel_order", "отмените", order=2), text_resp("Точно отменяем?"), says())
         self.seen_messages.clear()
         sent, session = await self.run_turn("а вы где находитесь?", text_resp("Онлайн. Заказ Вы отменили"), says(cancelled=True),
                                             text_resp("Работаем онлайн. Курсовую отменяем?"), says())
