@@ -46,7 +46,8 @@ The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the p
 
 ## Payment
 
-11. 50% before the start, the rest when the work is ready; files after the rest. **S** (one line of S says «после передачи», the final text says before)
+11. 50% before the start, the rest when the work is ready; files after the rest, as the ready-work message in S
+    says: «чтобы получить работу необходимо внести оплату». **S, D** (its terms text says «после передачи»; the owner chose to follow the script, 2026-12-26)
 12. Payment details only after the client agrees to the price. **D** Asks for a receipt, does not wait for it. **S, D**
 13. The client says they paid or sends a receipt: she passes it on for checking and says the payment is being checked, with no time named.
     Work and files wait until an admin presses «Деньги пришли». She never says the money has arrived before that. **D** (#113, C1, C4)
