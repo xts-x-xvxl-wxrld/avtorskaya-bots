@@ -4959,6 +4959,20 @@ The style measured on the real Irina (`config/tone_guide.md`: 6 words on average
 
 ---
 
+## 117. The account does not look alive: never online, nothing read, no «печатает» — BUILT 2026-12-26 (offline tests, not deployed)
+
+The owner's request. `bot/presence.py`, only where `ONE_LOOP` runs: one turn goes online, reads up to the last message it answers, types while the
+model thinks and at least as long as the reply would take (8 characters a second, 10 seconds at most), and goes offline 25-70 seconds later.
+
+- What the client writes meanwhile is read and answered in the same reply.
+- A chat led by a person is not touched: its messages stay unread for that person.
+- After a failed turn the next tries do not show «печатает» until there is a reply.
+- Telegram refuses or is slow: a line in the log, the reply goes out anyway.
+
+**Open:** not tried on real Telegram. The fixed messages of `bot/scheduler.py` go out without it. She reads after the usual 30 seconds of silence.
+
+---
+
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
 confirmed via live testing on both 2026-09-25 (bug reproduced, two
 insufficient fix attempts) and 2026-09-26 (final fix verified live against
@@ -5048,3 +5062,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #114 built 2026-12-26 (offline tests, not deployed): questions to the team instead of pauses, changes to paid work, previews, fewer checks.
 #115 built 2026-12-26 (offline tests, not deployed): the finished work before the second half of the payment.
 #116 fixed 2026-12-26 (offline tests, not deployed): she writes like a person.
+#117 built 2026-12-26 (offline tests, not deployed): online, read marks and typing.

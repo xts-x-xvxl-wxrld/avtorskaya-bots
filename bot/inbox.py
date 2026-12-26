@@ -14,7 +14,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-from . import agent, client_files, db, one_loop
+from . import agent, client_files, db, one_loop, presence
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +36,7 @@ class Taken:
         self.ids: set[int] = {e["id"] for e in events}
         self.answered = self.failed = False
         self.trouble = ""
+        self.presence: presence.Presence | None = None
 
     def more(self) -> tuple[str, list[str]] | None:
         """Что клиент дописал, пока готовился ответ."""
@@ -43,8 +44,15 @@ class Taken:
         if not new:
             return None
         self.ids |= {e["id"] for e in new}
+        if self.presence:
+            self.presence.see(_last_message(new))
         db.mark_events_seen([e["id"] for e in new])
         return _text(new), _files(new)
+
+    async def typed(self, text: str) -> None:
+        """Ответ готов: «допечатать» его (issues.md #117)."""
+        if self.presence:
+            await self.presence.typed(text)
 
 
 class _Event:
@@ -63,6 +71,10 @@ class _Event:
 def _ordered(events: list[dict]) -> list[dict]:
     """Сообщения — в том порядке, в каком их написал клиент: файл скачивается дольше текста."""
     return sorted(events, key=lambda e: (e["tg_id"] or float("inf"), e["id"]))
+
+
+def _last_message(events: list[dict]) -> int | None:
+    return max((e["tg_id"] for e in events if e["tg_id"]), default=None)
 
 
 def _text(events: list[dict]) -> str:
@@ -281,7 +293,7 @@ async def _messages(client, persona_key: str, persona_name: str, chat_id: int, e
                                  queue=taken, note=note)
 
 
-async def _answer(client, persona_key: str, persona_name: str, chat_id: int) -> str:
+async def _answer(client, persona_key: str, persona_name: str, chat_id: int, again: bool = False) -> str:
     """Ход по всему открытому. "" — готово, иначе почему ответить не вышло: события остались."""
     events = db.open_events(persona_key, chat_id)
     session = db.get_session(persona_key, chat_id)
@@ -297,12 +309,18 @@ async def _answer(client, persona_key: str, persona_name: str, chat_id: int) -> 
     if session.get("escalation_source") == agent.RESUMED:       # пауза, начатая до #114
         news.append(one_loop.RETURNED)
     taken, note = Taken(persona_key, chat_id, events), "\n".join(news)
-    if messages:
-        await _messages(client, persona_key, persona_name, chat_id, messages, taken, note)
-    elif events:
-        session["escalation_source"] = None
-        await one_loop.handle(persona_key, persona_name, _Event(client, chat_id, {}), session, {}, "", session.get("client_username"),
-                              uuid.uuid4().hex[:8], past=list(session["messages"]), note=note, queue=taken, news=True)
+    if events:
+        taken.presence = presence.Presence(client, persona_key, chat_id, _last_message(messages), again).start()
+    try:
+        if messages:
+            await _messages(client, persona_key, persona_name, chat_id, messages, taken, note)
+        elif events:
+            session["escalation_source"] = None
+            await one_loop.handle(persona_key, persona_name, _Event(client, chat_id, {}), session, {}, "", session.get("client_username"),
+                                  uuid.uuid4().hex[:8], past=list(session["messages"]), note=note, queue=taken, news=True)
+    finally:
+        if taken.presence:
+            await taken.presence.stop(taken.answered)
     if not taken.answered:
         return "" if db.get_session(persona_key, chat_id)["paused"] else taken.trouble or "ответ не отправлен"
     db.close_events(taken.ids)
@@ -317,7 +335,7 @@ async def process(client, persona_key: str, persona_name: str, chat_id: int) -> 
     async with agent._chat_locks[key]:
         tries = _failed.get(key, (0, 0.0, 0.0))[0] + 1
         try:
-            trouble = await _answer(client, persona_key, persona_name, chat_id)
+            trouble = await _answer(client, persona_key, persona_name, chat_id, again=tries > 1)
         except Exception as exc:
             logger.exception("inbox turn failed persona=%s chat=%s try=%s", persona_key, chat_id, tries)
             trouble = f"ошибка {type(exc).__name__}, подробности в логе"

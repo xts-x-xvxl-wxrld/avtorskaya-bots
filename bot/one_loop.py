@@ -1045,6 +1045,8 @@ class Turn:
             reply = re.sub(r"[ \t]+\n", "\n", plain(agent._humanize_iso_dates(reply)))
             problem = await self.check(reply)
             if not problem:
+                if self.queue is not None:
+                    await self.queue.typed(reply)       # пока «печатала», клиент мог дописать: это видно ниже
                 if self.allowed or not (more := await self._wrote_more()):
                     return reply
                 messages += [{"role": "assistant", "content": reply}, {"role": "user", "content": more}]
