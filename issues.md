@@ -5063,3 +5063,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #115 built 2026-12-26 (offline tests, not deployed): the finished work before the second half of the payment.
 #116 fixed 2026-12-26 (offline tests, not deployed): she writes like a person.
 #117 built 2026-12-26 (offline tests, not deployed): online, read marks and typing.
+#113-#117 deployed 2026-12-26 19:04 MSK at the owner's request (branch code-decides 00a238b, not master; 9 files in bot/ and the tone guide; both bots restarted; ONE_LOOP=test for one test chat; tests 1221/1221 locally and in a server staging copy; new tables events, payments, questions, rules and order columns added on start, 12 orders unchanged; backup /root/predeploy-117-20261226). The plainer fixed messages of the scheduler reach every chat. Not yet tried on live Telegram.
