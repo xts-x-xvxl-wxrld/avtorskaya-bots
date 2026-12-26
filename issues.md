@@ -4973,6 +4973,28 @@ model thinks and at least as long as the reply would take (8 characters a second
 
 ---
 
+## 118. Live test of #113-#117: wrong sums about paid money, an old refusal repeated — OPEN
+
+Found 2026-12-26 19:07-19:45 MSK in the test chat (one order from the first message to `completed`, 40 pages instead of 15, a correction before the
+second half was paid, a refund demand, an article cancelled). What worked: files with payment details in one message, `owes_balance` through the
+correction, partial payment, the price named by an admin, the rule list, an edited message, online / read / typing.
+
+1. **She says money is paid when it is not.** «Вы уже оплатили 4500 ₽» with 2250 ₽ paid, confirmed again when asked, and «останется доплатить 2250 ₽»
+   with 4500 ₽ left. `Turn.facts()` gives a paid order's price, but not what is paid and what is left; `_known_amounts` lets the sums through,
+   because the full price and the earlier sums are known.
+2. **The refused refund is repeated in 7 replies**, until the client complains. `_question_lines` keeps «Раньше команда решила» in every turn and
+   nothing says that the client already knows.
+3. **An extra cost is not explained.** 4275 ₽ was 2250 ₽ for pages and 30% for urgency; `_change_paid` returns only the total. Asked why, she
+   explained another number and dropped the offer.
+4. **«Не успею» drops the whole change.** 40 pages and an earlier date were one question; with the date refused, the pages disappeared silently.
+5. **The writer's card of a new order has no page count** (`_format_order`, `FIELD_ORDER`).
+6. **Lost update.** The staff bot set `deliverable_review_notified` while Irina's turn was running, her save put the old value back
+   (`LOST_UPDATE_SUSPECTED`). A second review card could follow; it did not here, the work was approved first.
+7. Small: `MessageNotModifiedError` in `_cb_ask` when the writer is also an admin (the card is already right); an offer to tell the weather; the
+   price card shows no details of the order until it is answered.
+
+---
+
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
 confirmed via live testing on both 2026-09-25 (bug reproduced, two
 insufficient fix attempts) and 2026-09-26 (final fix verified live against
@@ -5064,3 +5086,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #116 fixed 2026-12-26 (offline tests, not deployed): she writes like a person.
 #117 built 2026-12-26 (offline tests, not deployed): online, read marks and typing.
 #113-#117 deployed 2026-12-26 19:04 MSK at the owner's request (branch code-decides 00a238b, not master; 9 files in bot/ and the tone guide; both bots restarted; ONE_LOOP=test for one test chat; tests 1221/1221 locally and in a server staging copy; new tables events, payments, questions, rules and order columns added on start, 12 orders unchanged; backup /root/predeploy-117-20261226). The plainer fixed messages of the scheduler reach every chat. Not yet tried on live Telegram.
+#113-#117 tried on live Telegram 2026-12-26 19:07-19:45 MSK (one test chat, no failed turns). Found #118.
