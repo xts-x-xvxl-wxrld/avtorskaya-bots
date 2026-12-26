@@ -4779,6 +4779,35 @@ chats 4, 44, 45, 52 twice and 17, 33, 36, 41 once, all 12 right by the score and
 
 Affects the current bot too. When the file does not name, say, the originality, the model may write `"originality": ,`. That is not valid JSON,
 and the whole reading was dropped: 3 of 9 trial calls. `methodics.load_args` reads such an answer as an empty value.
+## 103. Several unpaid orders: a part of them cannot be totalled, paid or cancelled — OPEN
+
+Live test on Telegram, 2026-12-26 (new loop, test chat, 14 turns, `$0.02`). The client had three unpaid orders and wanted two of them. The
+model understood it every time; the code did not let it act, because it knows one order or the sum of ALL unpaid orders (`Turn.total`).
+
+1. «сколько всё вместе?», asked twice: 11500 and 5750 were right, `facts_problem` rejected them, the client never got a total. Later, to «сколько
+   надо было?» the same rejection made her call an admin and tell the client not to pay.
+2. A receipt for exactly 5750 (2250 + 3500) was refused by `_pay`: "on the receipt 5750, expected 2250". Chat 56 did not catch it: there the
+   client had only the two orders.
+3. After any receipt `_cancel` refuses to cancel the third order, although the client named what the money is for.
+
+The staff bot has no button to mark a prepayment as received or to cancel an unpaid order, so the client stays stuck.
+Proposed: allow the sums of any chosen unpaid orders; `payment_sent` takes the list of orders the receipt is for, and the code checks that the
+receipt equals their sum; an order the receipt does not cover may be cancelled.
+
+## 104. «Включить бота»: wrong amount, or the chat silently pauses again — OPEN
+
+Same test. (a) The card and `_one_loop_after_resume` take the amount from the order in focus: the client was told 3500, the prepayment of the
+order being cancelled, instead of 5750. (b) The card promises that the bot will answer; after «всё оплатил» with a receipt for 2000 it paused again
+without a word, though the receipt had been read. After a question about a file it also called an admin again. Five of the six switch-ons in
+this test ended in a new pause. (c) The card says "заказы 9 и 10": numbers only the model sees.
+A promise written by the old loop together with payment details is not recognised either; new replies are marked, so this one goes away.
+
+## 105. Small things from the live test — OPEN
+
+- «Передам файл исполнителю» was said while the file was not sent (an admin was asked first).
+- «вы меня не кинете?» got only the payment terms, no word about the guarantee.
+- A new реферат was opened without asking for its topic (the client named it himself later).
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -4864,4 +4893,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #97 step 1 built 2026-12-26 (switched off, not deployed): `bot/one_loop.py` takes every text message; rules in `docs/irina-rules.md`.
 #98, #99 and #100 fixed or built 2026-12-26 (offline tests 1103/1103, not deployed): originality percent in the price, client files in the new loop, the receipt check.
 #101 and #102 built or fixed 2026-12-26 (offline tests 1120/1120, not deployed): photos of guidelines, new files to the writer, lost readings of guidelines.
-#97-#102 deployed 2026-12-26 ~03:08 MSK at the owner's request (branch code-decides e448201, not master; 8 files in bot/, both bots restarted; ONE_LOOP=test for one test chat; column order_files.send_to_writer added on start; tests 1124/1124 locally and in a server staging copy; backup /root/predeploy-101-20261226). The shared fixes #98, #100 and #102 apply to every chat. Not yet exercised on live Telegram.
+#97-#102 deployed 2026-12-26 ~03:08 MSK at the owner's request (branch code-decides e448201, not master; 8 files in bot/, both bots restarted; ONE_LOOP=test for one test chat; column order_files.send_to_writer added on start; tests 1124/1124 locally and in a server staging copy; backup /root/predeploy-101-20261226). The shared fixes #98, #100 and #102 apply to every chat. Live test the same night: #103-#105.
