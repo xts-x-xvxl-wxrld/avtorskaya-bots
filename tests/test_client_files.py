@@ -14,7 +14,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from bot import agent, ai_client, client_files, control_bot, db, methodics  # noqa: E402
+from bot import agent, ai_client, client_files, control_bot, db, methodics, scheduler  # noqa: E402
 from test_methodics import make_docx  # noqa: E402
 from test_multi_order_agent import CHAT, COURSE, ESSAY  # noqa: E402
 from test_one_loop import PAY, Harness, act, paid, says  # noqa: E402
@@ -338,6 +338,109 @@ class ToTheWriter(Files):
             self.assertEqual(db.files_for_writers(), {"A": ["a.docx"]})
 
 
+
+class SeveralUnpaid(Files):
+    """Три неоплаченных заказа, клиент берёт два (живая проверка 2026-12-26, issues.md #103, #104)."""
+
+    def setUp(self):
+        super().setUp()
+        self.order("B", ESSAY, "awaiting_prepayment", price=1000, prepaid_amount=500)
+        self.order("C", {**ESSAY, "work_type": "реферат"}, "awaiting_prepayment", price=4500, prepaid_amount=2250)
+        self.order("A", COURSE, "awaiting_prepayment", focus="A", price=7000, prepaid_amount=3500)
+        orders = [o["order_id"] for o in db.list_chat_orders("irina", CHAT)]
+        self.n = {o: orders.index(o) + 1 for o in "ABC"}
+
+    def pay(self, words, *orders):
+        return tool_resp("payment_sent", {"orders": [self.n[o] for o in orders], "client_words": words})
+
+    async def test_total_of_the_chosen_orders(self):
+        event, _ = await self.run_turn("сколько за эссе и реферат?", text_resp("Вместе 5500 ₽, предоплата 2750 ₽"), says())
+        self.assertEqual(event.sent, ["Вместе 5500 ₽, предоплата 2750 ₽"])
+        event, _ = await self.run_turn("сколько?", text_resp("Вместе 5600 ₽"), text_resp("Вместе 5500 ₽"), says())
+        self.assertEqual(event.sent, ["Вместе 5500 ₽"], "неверная сумма по-прежнему не проходит")
+
+    async def test_one_sum_for_one_transfer(self):
+        both = [tool_resp("send_requisites", {"order": self.n[o]}) for o in "BC"]
+        event, _ = await self.run_turn("куда платить за оба?", *both, text_resp(PAY.replace("3500", "2750")), says())
+        self.assertEqual(event.sent, [PAY.replace("3500", "2750")])
+
+    async def test_wrong_receipt_then_the_right_one_then_the_third_is_cancelled(self):
+        self.vision.return_value = seen(2000)
+        _, session = await self.send("менеджмент не надо, остальное оплатила", [self.photo()], self.pay("остальное оплатила", "B", "C"),
+                                     act("cancel_order", "менеджмент не надо", order=self.n["A"]), text_resp("Перевод на 2000 ₽ вижу, а нужно 2750 ₽"), says())
+        self.assertEqual(set(self.status().values()), {"awaiting_prepayment"})
+        self.vision.return_value = seen(2750)
+        _, session = await self.send("вот. а менеджмент отмените", [self.photo("b.jpg")], self.pay("вот", "B", "C"), paid("all"),
+                                     act("cancel_order", "менеджмент отмените", order=self.n["A"]),
+                                     text_resp("Оплату отметила, курсовую отменила"), says(payment_noted=True, cancelled=True))
+        self.assertEqual((db.get_order("A")["status"], self.status()["B"], self.status()["C"]), ("cancelled", "in_progress", "in_progress"))
+        self.assertEqual(db.get_order("A")["payment_proof_paths"] or [], [])
+        note = db.get_order("B")["payment_claim_note"]
+        self.assertIn("одним переводом 2750 ₽", note)
+        self.assertIn("чек на 2000 ₽", note, "лишний перевод админ видит")
+        self.assertNotIn(agent.SUSPICIOUS_RECEIPT_MARK, note)
+
+    async def test_cancelled_order_leaves_the_receipt_to_the_others(self):
+        """«Да, отменяйте, всё оплатила» и чек не на ту сумму: отказ проходит, чек не пропадает."""
+        ask = act("cancel_order", "менеджмент не надо", order=self.n["A"])
+        await self.run_turn("менеджмент не надо", ask, text_resp("Точно отменяем?"), says())
+        self.vision.return_value = seen(2000)
+        await self.send("да отменяйте. всё оплатила", [self.photo()], act("cancel_order", "да отменяйте", order=self.n["A"]),
+                        text_resp("Отменила. Перевод на 2000 ₽ вижу, а нужно 2750 ₽"), says(cancelled=True))
+        self.assertEqual(db.get_order("A")["status"], "cancelled")
+        self.assertEqual(sum(len(db.get_order(o)["payment_proof_paths"] or []) for o in "ABC"), 1)
+        self.assertEqual(db.get_order("A")["payment_proof_paths"] or [], [])
+
+    async def test_code_says_which_orders_the_receipt_fits(self):
+        self.vision.return_value = seen(2750)
+        _, session = await self.send("", [self.photo()], self.pay("photo.jpg", "A", "B", "C"), self.pay("photo.jpg", "B", "C"),
+                                     text_resp("Спасибо, отметила"), says(payment_noted=True))
+        self.assertIn(" и ".join(map(str, sorted((self.n["B"], self.n["C"])))), self.results(session)[0][1]["error"])
+        self.assertEqual(self.status(), {"A": "awaiting_prepayment", "B": "in_progress", "C": "in_progress"})
+
+    async def test_receipt_that_came_during_a_pause(self):
+        await self.run_turn("сколько?", tool_resp("call_person", {"why": "other", "reason": "?"}), text_resp("Уточню и вернусь"), says(comes_back=True))
+        self.vision.return_value = seen(2750)
+        await self.send("", [self.photo()])
+        client = SimpleNamespace(send_message=mock.AsyncMock(return_value=SimpleNamespace(id=1)))
+        await control_bot._apply_resume_generic(client, "irina", CHAT)
+        self.script[:] = [self.pay("photo.jpg", "B", "C"), text_resp("Спасибо, отметила"), says(payment_noted=True)]
+        await scheduler.check_resumed_chats(client, "irina", "Ирина")
+        self.assertEqual(self.status(), {"A": "awaiting_prepayment", "B": "in_progress", "C": "in_progress"})
+
+    async def test_sum_must_match_the_named_orders(self):
+        for amount, words, orders in ((2750, "", "BA"), (2000, "", "BC"), (2750, "перевела 500", "BC")):
+            with self.subTest(amount=amount, words=words):
+                self.vision.return_value = seen(amount)
+                await self.send(words, [self.photo()], self.pay(words or "photo.jpg", *orders), text_resp("Минуту"), says())
+                self.assertEqual(set(self.status().values()), {"awaiting_prepayment"})
+
+    async def test_amounts_named_for_each_order(self):
+        await self.run_turn("перевела 500 за эссе и 2250 за реферат", self.pay("перевела 500", "B", "C"), paid("all"),
+                            text_resp("Спасибо, отметила"), says(payment_noted=True))
+        self.assertEqual(self.status(), {"A": "awaiting_prepayment", "B": "in_progress", "C": "in_progress"})
+
+    async def test_card_and_resume_do_not_take_the_order_in_focus(self):
+        self.vision.return_value = seen(2000)
+        _, session = await self.send("всё оплатила", [self.photo()], self.pay("всё оплатила", "B", "C"),
+                                     tool_resp("call_person", {"why": "payment", "reason": "не вся сумма"}),
+                                     text_resp("Разберусь и вернусь к Вам"), says(comes_back=True))
+        for text in (session["escalation_reason"], control_bot._escalation_card(session | {"persona": "irina", "chat_id": CHAT})[0]):
+            for part in ("3500 ₽", "2250 ₽", "500 ₽"):
+                self.assertIn(part, text)
+        sent = []
+
+        async def send(chat_id, text, **_):
+            sent.append(text)
+            return SimpleNamespace(id=700)
+        client = SimpleNamespace(send_message=send)
+        await control_bot._apply_resume_generic(client, "irina", CHAT)
+        sent.clear()
+        self.script[:] = [text_resp("Чек на 2000 ₽ вижу, а нужно 2750 ₽ за эссе и реферат"), says()]
+        await scheduler.check_resumed_chats(client, "irina", "Ирина")
+        self.assertEqual(sent, ["Чек на 2000 ₽ вижу, а нужно 2750 ₽ за эссе и реферат"])
+        self.assertFalse(db.get_session("irina", CHAT)["paused"])
+
 class Receipts(Files):
     def waiting(self):
         self.course("awaiting_prepayment", prepaid_amount=3500)
@@ -428,6 +531,14 @@ class Receipts(Files):
                                      text_resp("Спасибо, оплату эссе отметила"), says(payment_noted=True))
         self.assertEqual(self.status(), {"A": "awaiting_prepayment", "B": "in_progress"})
         self.assertEqual((db.get_order("A")["payment_proof_paths"] or [], len(db.get_order("B")["payment_proof_paths"])), ([], 1))
+
+    async def test_receipt_is_counted_once(self):
+        """Два заказа по 3500 и один чек на 3500: второй заказ им не оплачен."""
+        self.waiting()
+        self.order("B", {**ESSAY, "work_type": "курсовая"}, "awaiting_prepayment", price=7000, prepaid_amount=3500)
+        _, session = await self.send("", [self.photo()], act("payment_sent", "photo.jpg", order=1), act("payment_sent", "photo.jpg", order=2),
+                                     text_resp("Спасибо, оплату отметила"), says(payment_noted=True))
+        self.assertEqual(sorted(self.status().values()), ["awaiting_prepayment", "in_progress"])
 
     async def test_number_in_a_file_name_is_not_a_sum(self):
         self.waiting()

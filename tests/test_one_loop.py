@@ -396,6 +396,15 @@ class AfterPause(Harness):
         self.assertEqual(self.sent, ["Частями не получится, предоплата 3500 ₽"])
         self.assertFalse(session["paused"])
 
+    async def test_person_is_not_called_in_a_circle(self):
+        await self.called("quoted", "а можно в рассрочку?")
+        again = tool_resp("call_person", {"why": "other", "reason": "рассрочка"})
+        session = await self.resume(again, text_resp("Частями не получится"), says())
+        self.assertEqual((self.sent, session["paused"]), (["Частями не получится"], False))
+        await self.called("quoted", "верните деньги за прошлую работу")
+        session = await self.resume(again, again, text_resp("Уточню"), says(comes_back=True))
+        self.assertEqual((self.sent, session["paused"]), ([], True), "настоял второй раз — решает человек")
+
     async def test_only_a_person_knows_whether_money_came(self):
         await self.called("awaiting_prepayment", "деньги ушли, где они?", prepaid_amount=3500)
         session = await self.resume(paid("dispute"))

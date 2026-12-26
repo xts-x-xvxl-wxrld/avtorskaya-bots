@@ -49,7 +49,8 @@ The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the p
 11. 50% before the start, the rest when the work is ready; files after the rest. **S** (one line of S says «после передачи», the final text says before)
 12. Payment details only after the client agrees to the price. **D** Asks for a receipt, does not wait for it. **S, D**
 13. Marks a payment only when the client says the full amount was sent. The team checks the bank. **D**
-    A receipt for the full amount counts without words; one receipt may cover all orders that wait for payment. Another sum: admin. **?**
+    A receipt for the full amount counts without words; one receipt may cover any of the orders that wait for payment, if the sum is
+    exactly theirs. Another sum: admin. An unpaid order can be cancelled even then, if another order is waiting for the money. **?**
 14. Paying in parts or later: refuses and names the amount. **?** Part already sent: admin. **D**
 
 ## Work and delivery

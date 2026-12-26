@@ -1841,7 +1841,8 @@ def _escalation_card(session: dict, names: dict | None = None, full: bool = Fals
     if not agent.answers_after_resume(session["persona"], session["chat_id"], session):
         pass
     elif session["status"] in agent.turn_loop.PAY_STAGES:
-        text += (f"\n\nЕсли просто включить бота, он напишет клиенту, что нужна вся сумма — {agent._amount_due(session)} ₽, "
+        due = agent._due_text(session["persona"], session["chat_id"], session)
+        text += (f"\n\nЕсли просто включить бота, он напишет клиенту, что нужна вся сумма — {due}, "
                  "а если так ответить нельзя (переплата, возврат, «пришли ли деньги?») — позовёт Вас снова. Деньги "
                  "пришли или решили иначе — сначала напишите клиенту.")
     elif session["status"] not in agent.turn_loop.QUOTE_STAGES:

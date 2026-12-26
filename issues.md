@@ -4779,7 +4779,7 @@ chats 4, 44, 45, 52 twice and 17, 33, 36, 41 once, all 12 right by the score and
 
 Affects the current bot too. When the file does not name, say, the originality, the model may write `"originality": ,`. That is not valid JSON,
 and the whole reading was dropped: 3 of 9 trial calls. `methodics.load_args` reads such an answer as an empty value.
-## 103. Several unpaid orders: a part of them cannot be totalled, paid or cancelled — OPEN
+## 103. Several unpaid orders: a part of them cannot be totalled, paid or cancelled — FIXED 2026-12-26 (offline tests and real models, not deployed)
 
 Live test on Telegram, 2026-12-26 (new loop, test chat, 14 turns, `$0.02`). The client had three unpaid orders and wanted two of them. The
 model understood it every time; the code did not let it act, because it knows one order or the sum of ALL unpaid orders (`Turn.total`).
@@ -4791,10 +4791,13 @@ model understood it every time; the code did not let it act, because it knows on
 3. After any receipt `_cancel` refuses to cancel the third order, although the client named what the money is for.
 
 The staff bot has no button to mark a prepayment as received or to cancel an unpaid order, so the client stays stuck.
-Proposed: allow the sums of any chosen unpaid orders; `payment_sent` takes the list of orders the receipt is for, and the code checks that the
-receipt equals their sum; an order the receipt does not cover may be cancelled.
+**Done.** Sums of any unpaid orders are known to the check (`sums_of`). `payment_sent` takes `orders`, all orders the transfer is for; the code
+accepts it only when the receipt, or the sum the client named, is exactly theirs. If it is not, the refusal says which orders the receipt
+does fit (`_fits`). A receipt is counted once. An earlier receipt for another sum goes to the paid order and is named on the admin's payment card.
+An unpaid order can be cancelled while another one waits for money: the receipt moves there. «Точно отменяем?» is remembered for 12 messages.
+Prices, discounts and the database are not changed. The staff bot buttons (prepayment received, cancel an order) are still missing.
 
-## 104. «Включить бота»: wrong amount, or the chat silently pauses again — OPEN
+## 104. «Включить бота»: wrong amount, or the chat silently pauses again — FIXED 2026-12-26 (offline tests and real models, not deployed)
 
 Same test. (a) The card and `_one_loop_after_resume` take the amount from the order in focus: the client was told 3500, the prepayment of the
 order being cancelled, instead of 5750. (b) The card promises that the bot will answer; after «всё оплатил» with a receipt for 2000 it paused again
@@ -4802,10 +4805,20 @@ without a word, though the receipt had been read. After a question about a file 
 this test ended in a new pause. (c) The card says "заказы 9 и 10": numbers only the model sees.
 A promise written by the old loop together with payment details is not recognised either; new replies are marked, so this one goes away.
 
+**Done.** The card names the amount of every waiting order. After the switch-on the bot reads the receipt it already has: a smaller sum means
+"the whole sum is needed for the orders you take", not a new pause. A receipt sent during the pause is read as usual instead of going back to an
+admin. The first `call_person` after a switch-on is sent back once: the person has already looked. The reason names the works, not numbers.
+
+The same conversation replayed locally on real models. First replay (2 runs): one good, one stuck again; that showed the hidden receipt and the
+locked cancellation. After fixing them, 2 runs of 2: right totals, 2000 refused, 5750 accepted for both orders, the third cancelled, no repeated
+pause. Chats 7, 8, 36, 45, 53, 54, 56, 58 also right (`$0.082` in total). Offline tests 1135/1135.
+
 ## 105. Small things from the live test — OPEN
 
-- «Передам файл исполнителю» was said while the file was not sent (an admin was asked first).
+- «Передам файл исполнителю» was said while the file was not sent (an admin was asked first). Seen again in the replay: after the switch-on she
+  promises to pass the file, but it is not queued for the writer.
 - «вы меня не кинете?» got only the payment terms, no word about the guarantee.
+- To «вы бот?» she sometimes says «виртуальный помощник», which the instructions forbid.
 - A new реферат was opened without asking for its topic (the client named it himself later).
 
 ---

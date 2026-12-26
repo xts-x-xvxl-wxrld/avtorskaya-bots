@@ -1167,6 +1167,15 @@ def _amount_due(order: dict) -> int | None:
     return None
 
 
+def _due_text(persona_key: str, chat_id: int, session: dict) -> str:
+    """Что ждём от клиента, для карточки админа: одна сумма или по каждому заказу (issues.md #104)."""
+    waiting = [o for o in _chat_orders(persona_key, chat_id, session) if _amount_due(o)]
+    if len(waiting) == 1:
+        return f"{_amount_due(waiting[0])} ₽"
+    labels = _order_labels(waiting)
+    return ", ".join(f"«{labels.get(o['order_id'])}» — {_amount_due(o)} ₽" for o in waiting)
+
+
 def _order_summary(order: dict, labels: dict | None = None) -> dict:
     collected = order.get("collected") or {}
     summary = {
@@ -4637,21 +4646,34 @@ async def _one_loop_after_resume(client, persona_key: str, persona_name: str, ch
                                  session: dict, messages: list[dict], start: int, end: int, text: str, new: bool) -> None:
     """То же для одного пути (issues.md #97). Пришли ли деньги, видит только человек: о них бот сам говорит лишь
     тогда, когда клиент перевёл часть, — что нужна вся сумма."""
-    due, reason = _amount_due(session), ""
+    dues = [d for o in _chat_orders(persona_key, chat_id, session) if (d := _amount_due(o))]
+    due, reason = sum(dues), ""
     event, turn_id = _ChatEvent(client, chat_id), uuid.uuid4().hex[:8]
     note = _ONE_LOOP_AFTER_PAUSE
-    # Файлы, пришедшие в паузу, ход прочитает сам. Картинку, пока ждём оплату, агент убрал к чекам — её смотрит человек.
+    # Файлы и чеки, пришедшие в паузу, ход прочитает сам.
     files = [UPLOADS_DIR / persona_key / str(chat_id) / name for name in client_files.MARKER_RE.findall(text)] if new else []
-    if any(not f.exists() for f in files):
+    # Чек, присланный в паузу, агент убрал из общей папки — прочитает его ход (client_files.describe)
+    proofs = {Path(p).name for o in _chat_orders(persona_key, chat_id, session) for p in o.get("payment_proof_paths") or []}
+    if any(not f.exists() and f.name not in proofs for f in files):
         reason = "Клиент прислал чек или файл, которого бот не видит"
     elif due and not new:
         meta = {"persona": persona_key, "chat_id": chat_id, "turn": turn_id, "status": session["status"]}
         history = [_api_message(m) for m in messages[:start]]
-        paid = await turn_loop.read_paid(_loop_chat(meta, [_RATE_LIMIT_MAX_RETRIES]), history, text, due)
-        if paid in ("", "all", "dispute") or any(n >= due for n in turn_loop.client_amounts(text)):
+        # Чек из этих сообщений уже прочитан: на нём видно, что перевели не то (issues.md #104)
+        seen = [n for m in messages[start:end] for f in m.get("files") or [] if f.get("receipt") and (n := client_files.amount_on(f))]
+        right = one_loop.sums_of(dues)
+        if seen and seen[-1] < due and seen[-1] not in right:
+            paid = "part"
+        else:
+            paid = await turn_loop.read_paid(_loop_chat(meta, [_RATE_LIMIT_MAX_RETRIES]), history, text, due)
+            if any(n in right or n >= due for n in turn_loop.client_amounts(text)):
+                paid = "all"
+        if paid in ("", "all", "dispute"):
             reason = "Клиент пишет об оплате: пришли ли деньги, видите только Вы"
         elif paid == "part":
-            note += f" Клиент перевёл не всю сумму: поблагодари и скажи, что нужна вся — {due} ₽."
+            note += " Клиент перевёл не всю сумму: поблагодари и скажи, что нужна вся — " + (
+                f"{due} ₽." if len(dues) == 1 else "за те заказы, которые он берёт: назови её по каждому и вместе. "
+                "Заказ, от которого он отказался, не считай.")
     if not reason and await one_loop.handle(
             persona_key, persona_name, event, session, messages[end - 1], text, username, turn_id,
             past=messages[:start], after_pause=not new, note="" if new else note, files=[str(f) for f in files]):
