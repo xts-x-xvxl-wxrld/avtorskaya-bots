@@ -395,6 +395,31 @@ class Payment(Harness):
         self.assertEqual(session["status"], "awaiting_prepayment")
 
 
+class HowSheWrites(Harness):
+    """Владелец 2026-12-26: пишет как ИИ — длинные тире, лишняя пунктуация (issues.md #116)."""
+    def test_punctuation_of_a_person(self):
+        for text, plain in (("Да — можно. Объём 20–25 страниц; срок прежний.", "Да - можно. Объём 20-25 страниц. Срок прежний"),
+                            ("Тема «Право» есть у вас?", 'Тема "Право" есть у Вас?'), ("Напишу вам, ваша работа готова!", "Напишу Вам, Ваша работа готова!"),
+                            ("Номер: +79990000000\nБанк: Т-Банк\nПолучатель: Тест Т.", "Номер: +79990000000\nБанк: Т-Банк\nПолучатель: Тест Т."),
+                            ("Цена 7000 ₽.", "Цена 7000 ₽"), ("Выставка, вывод и навык", "Выставка, вывод и навык")):
+            self.assertEqual(one_loop.plain(text), plain)
+            self.assertEqual(one_loop.plain(plain), plain)
+
+    async def test_client_gets_the_plain_text_and_the_model_sees_no_dashes_of_hers(self):
+        self.assertNotIn("—", one_loop.SYSTEM, "модель повторяет пунктуацию промпта")
+        self.course(history=[{"role": "user", "content": "цена — какая?"}, {"role": "assistant", "content": "Цена — 7000 ₽."}])
+        event, _ = await self.run_turn("а срок?", text_resp("Срок — 20 января; всё в силе."), says())
+        self.assertEqual(event.sent, ["Срок - 20 января. Всё в силе"])
+        past = [m["content"] for m in self.seen_messages[0][1:3]]
+        self.assertEqual(past, ["цена — какая?", "Цена - 7000 ₽"], "слова клиента не трогаем")
+
+    async def test_letters_of_a_strange_alphabet_do_not_go_out(self):
+        self.course()
+        event, _ = await self.run_turn("когда?", text_resp("Оплатите остатокેણ"), text_resp("Оплатите остаток"), says())
+        self.assertEqual(event.sent, ["Оплатите остаток"])
+        self.assertEqual(one_loop.strange_letters("Курсовая по β-частицам, café, 7000 ₽, ВКР"), set())
+
+
 class ReplyCheck(Harness):
     async def test_false_money_words_never_go_out(self):
         cases = {"payment_noted": [True], "discount": [True], "agreed_to": [c for c in one_loop.CONDITIONS if c != "free_scope"]}

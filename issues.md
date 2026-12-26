@@ -4945,6 +4945,20 @@ knowing that a client who disappears keeps the work. Only where `ONE_LOOP` runs;
 
 ---
 
+## 116. She writes like an AI — FIXED 2026-12-26 (offline tests and real models, not deployed)
+
+The owner: em dashes, unnatural sentences and words, too much punctuation. Of 119 replies replayed that day, 52 had an em dash and 24 a semicolon.
+The style measured on the real Irina (`config/tone_guide.md`: 6 words on average) never reached the new loop, and its prompt was full of em dashes.
+
+- `SYSTEM` is rewritten without em dashes, with a block on how she writes and four pairs of bad and good replies. The rules are the same.
+- `one_loop.plain` cleans the punctuation of every reply, and of her old replies the model reads. Words are not changed.
+- A reply with letters of a strange alphabet («остатокેણ», seen in a replay) is written again.
+- The fixed messages of `bot/scheduler.py` (reminders, finished work, payment) are plainer too. They go to every chat.
+
+**Open:** `bot/phrases.py` and the prompt of the old path, used where `ONE_LOOP` is off, are unchanged.
+
+---
+
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
 confirmed via live testing on both 2026-09-25 (bug reproduced, two
 insufficient fix attempts) and 2026-09-26 (final fix verified live against
@@ -5033,3 +5047,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #113 steps 1 and 2 built 2026-12-26 (offline tests 1172/1172, not deployed): the saved queue of a chat and payment by an admin's button; fixes #107, #108, #111.
 #114 built 2026-12-26 (offline tests, not deployed): questions to the team instead of pauses, changes to paid work, previews, fewer checks.
 #115 built 2026-12-26 (offline tests, not deployed): the finished work before the second half of the payment.
+#116 fixed 2026-12-26 (offline tests, not deployed): she writes like a person.
