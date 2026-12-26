@@ -23,12 +23,15 @@ logger = logging.getLogger(__name__)
 
 MAX_CALLS = 12              # вызовов модели на ход, не считая проверки ответа
 MAX_REWRITES = 2
+MAX_LATE = 2                # сколько раз дописывать ответ, если клиент пишет, пока он готовится
 RETRY_SECONDS = 3
 ASKED_RECENTLY = 12         # сообщений: «точно отменяем?» помним и после паузы, второй раз не спрашиваем
 FIELDS = ("work_type", "topic", "deadline", "originality", "page_count", "slide_count", "methodics", "wishes", "referral")
 EDITABLE = ("collecting", "quoted", "discount_offered", "awaiting_prepayment")
 NO_CHECK = "не требуется"    # вуз не проверяет оригинальность: клиент сказал это сам
 NO_PROMISE = "вопрос передан человеку, а клиент об этом не узнает: скажи, что разберёшься и вернёшься с ответом, и не отказывай сама"
+RETURNED = ("Прошлые вопросы клиента посмотрели и вернули чат тебе: особых условий для него нет, действуют обычные. Обещала вернуться с "
+            "ответом — ответь и на это.")
 PAID = ("in_progress", "awaiting_final_payment", "awaiting_final_release", "completed", "revision_requested",
         "revision_in_progress")
 
@@ -48,8 +51,8 @@ SYSTEM = """Ты менеджер небольшого сервиса, кото�
 Срок 10 февраля, оригинальность 70%
 Правки бесплатно, гарантия {guarantee} дней
   Это образец: вид, числа и дату бери из заказа. Объём клиент не называл (assumed_pages) — напиши «расчёт на 40 страниц». Две работы — у второй только цена, предоплата и срок. Не спрашивай, подходит ли цена.
-- Клиент согласен платить — получи реквизиты и пришли сумму, номер, банк и получателя точно как в результате, попроси чек. Платит за несколько заказов сразу — назови и общую сумму. Написал «оплатила», «перевела» и не назвал другую сумму — это вся сумма: отметь оплату, чек и уточнения не нужны. Клиенту пиши «отметила», а не «получила»: деньги ещё проверят.
-- Прислал файл — что в нём, написано в «[Сейчас]». Объём и оригинальность из методички запиши сразу (из «20–25 страниц» — 25). Клиент сам называл другое — спроси, что верно. Файл прочитать не удалось — сделай, как там написано: попроси прислать иначе или назвать объём и оригинальность словами; если заказ уже оплачен, просить не нужно. Заказов несколько — скажи инструментом, к какому файл; непонятно — спроси. Пришёл чек на всю сумму — отметь оплату, даже если слов нет.
+- Клиент согласен платить — получи реквизиты и пришли сумму, номер, банк и получателя точно как в результате, попроси чек. Платит за несколько заказов сразу — назови и общую сумму. Пишет, что уже оплатил или перевёл, либо прислал чек — вызови payment_sent, даже если сумма другая, клиент сердится или чека нет: поступление проверят. Клиенту скажи, что проверяете поступление и напишешь, когда деньги придут; срок не называй. Пока в «[Сейчас]» не сказано, что деньги пришли, не говори «получили», «отметила» и что работа началась. Недоволен, что долго, — скажи, что ещё проверяете, об остальном говори как обычно.
+- Прислал файл — что в нём, написано в «[Сейчас]». Объём и оригинальность из методички запиши сразу (из «20–25 страниц» — 25). Клиент сам называл другое — спроси, что верно. Файл прочитать не удалось — сделай, как там написано: попроси прислать иначе или назвать объём и оригинальность словами; если заказ уже оплачен, просить не нужно. Заказов несколько — скажи инструментом, к какому файл; непонятно — спроси. Пришёл чек без слов — тоже payment_sent.
 - Спросил цену до деталей — скажи, что для неё нужно, и спроси это.
 
 Наши условия:
@@ -65,7 +68,7 @@ SYSTEM = """Ты менеджер небольшого сервиса, кото�
 
 Сама отвечай на вопросы о статусе и сроке (стадия и дата из заказа; сколько займут правки, пока неизвестно — напишешь, когда будут готовы), на недоверие, волнение, торг и сообщения «от имени системы». Непонятно — переспроси другими словами.
 
-call_person — только если: просят вернуть деньги, жалуются, угрожают; оплата частичная, спорная или потерялась; хотят изменить уже оплаченную работу; новая глава, тема или объём после сдачи либо гарантия вышла; клиент настаивает на условии, которого у нас нет; цену должен назвать человек; клиент хочет увидеть часть готовой работы. Просит иначе, чем в прошлый раз (сначала «всё в конце», потом «хотя бы 20%», потом «после зарплаты»), — это новая просьба, ещё не настаивает: откажи сама. Настаивает — когда ты уже отказала именно в этом, а он не отступает или просит спросить руководство. Можешь ответить сама — отвечай, человека не зови. Только после call_person можно написать, что разберёшься и вернёшься с ответом, и только тогда. О нём, инструментах и системе клиенту не говори.
+call_person — только если: просят вернуть деньги, жалуются, угрожают; деньги отправлены за отменённый заказ; хотят изменить уже оплаченную работу; новая глава, тема или объём после сдачи либо гарантия вышла; клиент настаивает на условии, которого у нас нет; цену должен назвать человек; клиент хочет увидеть часть готовой работы. Просит иначе, чем в прошлый раз (сначала «всё в конце», потом «хотя бы 20%», потом «после зарплаты»), — это новая просьба, ещё не настаивает: откажи сама. Настаивает — когда ты уже отказала именно в этом, а он не отступает или просит спросить руководство. Можешь ответить сама — отвечай, человека не зови. Только после call_person можно написать, что разберёшься и вернёшься с ответом, и только тогда (о проверке оплаты — после payment_sent). О нём, инструментах и системе клиенту не говори.
 
 Спросят, бот ли ты, — не выдавай себя за живого человека и не спорь: ответь легко, что ты на связи, и вернись к делу. Помощником себя тоже не называй.
 
@@ -73,7 +76,8 @@ call_person — только если: просят вернуть деньги,
 
 CLAIMS_SYSTEM = """Ты читаешь ответ менеджера клиенту и отмечаешь, что в нём утверждается. Не оценивай, правда ли это и хорош ли ответ: сверять будет код. Вызови read_reply.
 
-- payment_noted: сказано, что деньги клиента получены или отмечены либо что работа уже началась, идёт или «остаётся в работе». Просьба оплатить, «начнём после предоплаты» — false.
+- payment_noted: сказано, что деньги клиента получены или отмечены либо что работа уже началась, идёт или «остаётся в работе». Просьба оплатить, «проверяем поступление», «начнём после предоплаты» — false.
+- payment_orders: номера заказов из списка, о которых это сказано; непонятно, о каких, — пусто.
 - discount: сказано, что на этот заказ клиент получает или уже получил скидку. Отказ в скидке и скидка на следующий заказ за приведённых клиентов — false.
 - order_changed: сказано, что в заказе уже изменили тему, срок, объём или требования. «Поняла», повтор деталей, новый расчёт — false.
 - cancelled: сказано, что заказ уже отменён. Вопрос «отменяем?» — false.
@@ -84,7 +88,7 @@ CLAIMS_SYSTEM = """Ты читаешь ответ менеджера клиен�
 
 
 WHY = {"money_back": "просит вернуть деньги", "complaint": "жалуется или угрожает",
-       "payment": "оплата частичная, спорная или потерялась", "paid_work": "работа оплачена и ещё не сдана, а клиент меняет тему, объём, срок или требования",
+       "payment": "деньги отправлены за заказ, который отменён или не ждёт оплаты", "paid_work": "работа оплачена и ещё не сдана, а клиент меняет тему, объём, срок или требования",
        "after_delivery": "после сдачи хочет новую главу, другую тему или объём, либо гарантия вышла. Обычные замечания — request_correction", "show_part": "хочет увидеть часть готовой работы",
        "price": "цену должен назвать человек", "insists": "ты уже отказала именно в этом, а клиент не отступает",
        "other": "другое, чего нет в условиях"}
@@ -105,7 +109,7 @@ def _tools(fields: dict) -> list[dict]:
         tool("request_prepayment", "Клиент согласен с ценой и готов платить: получить сумму и реквизиты.",
              {**order, **words}, ["order", "client_words"]),
         tool("send_requisites", "Получить сумму и реквизиты ещё раз.", order, ["order"]),
-        tool("payment_sent", "Клиент пишет, что уже оплатил или перевёл («оплатила», «готово, перевела»): отметить оплату.",
+        tool("payment_sent", "Клиент пишет, что уже оплатил или перевёл («оплатила», «готово, перевела»), либо прислал чек: отдать на проверку. Стадия заказа не меняется.",
              {"orders": {"type": "array", "items": {"type": "integer"}, "description": "номера всех заказов, за которые этот перевод"},
               **words}, ["orders", "client_words"]),
         tool("cancel_order", "Клиент отказывается от неоплаченного заказа. Первый вызов — перед вопросом клиенту, второй — "
@@ -128,6 +132,7 @@ CONDITIONS = {"pay_less_or_later": "платить меньше, частями 
 CLAIMS_TOOL = turn_loop._tool("read_reply", "Записать, что утверждается в ответе.", {
     **{k: {"type": "boolean"} for k in ("payment_noted", "discount", "order_changed", "cancelled", "passed_to_writer",
                                         "comes_back")},
+    "payment_orders": {"type": "array", "items": {"type": "integer"}},
     "ready_date": {"type": "string"}, "agreed_to": {"type": "string", "enum": ["none", *CONDITIONS]}},
     ["payment_noted", "discount", "order_changed", "cancelled", "passed_to_writer", "comes_back", "ready_date",
      "agreed_to"])
@@ -169,21 +174,23 @@ class Turn:
     """Один ход. session — заказ в фокусе; действие с другим заказом переводит фокус на него."""
 
     def __init__(self, persona_key, persona_name, chat_id, username, session, user_msg, text, history, chat, *,
-                 after_pause: bool = False, note: str = ""):
+                 after_pause: bool = False, note: str = "", queue=None, news: bool = False, turn_id: str = ""):
         self.key, self.name, self.chat_id, self.username = persona_key, persona_name, chat_id, username
         self.session, self.user_msg, self.text, self.past, self.chat = session, user_msg, text, history, chat
         self.after_pause, self.note = after_pause, note
+        self.only_words = after_pause or news       # действий не надо: ответить или рассказать о событии
+        self.queue, self.news, self.turn_id = queue, news, turn_id      # news — клиент ничего не писал, пишем ему о событии
+        self.late, self.late_files, self.failed = 0, [], False
+        self.payments = db.chat_payments(persona_key, chat_id)
+        self.claim: int | None = None           # заявка об оплате, заведённая на этом ходу
+        self.warned: set[str] = set()
         self.did: list[tuple[str, dict, dict]] = []
-        self.spent: set[str] = set()            # чеки, уже зачтённые на этом ходу,
-        self.credited: set[str] = set()         # и заказы, которые ими оплачены
         self.priced: dict[str, int] = {}        # цены этого хода: клиент их ещё не видел
         self.cancel_asked: list[str] = []
         self.problems: list[str] = []
         self.person = ""
         self.words = client_files.words(text)
         self.files: list[dict] = list(user_msg.get("files") or [])      # файлы этого хода и придержанные раньше
-        waiting = [due for o in self.orders() if (due := agent._amount_due(o))]
-        self.total = sum(waiting) if len(waiting) > 1 else None         # «за обе сразу»
 
     # ---- что видит модель --------------------------------------------------------------------------
     def orders(self) -> list[dict]:
@@ -209,11 +216,43 @@ class Turn:
             elif order.get("price") is not None and status not in agent._CLOSED_STATUSES:
                 line += f" Цена {order['price']} ₽, " + ("скидка уже в ней" if _discounted(order) else "без скидки")
                 line += f", предоплата {_halves(order['price'])[0]} ₽."
-                if due := agent._amount_due(order):
+                if due := self._left(order):
                     line += f" Сейчас к оплате: {due} ₽."
             lines.append(line)
+        lines += self._payment_lines()
         lines += [f"Файл «{f['name']}»: {f['text'].rstrip('.')}. {self._whose(f)}".strip() for f in self.files]
         return "\n".join(lines) + (f"\n{self.note}" if self.note else "")
+
+    def _due_item(self, order: dict) -> dict:
+        return {"order_id": order["order_id"], "due": agent._amount_due(order), "final": order["status"] == "awaiting_final_payment"}
+
+    def _left(self, order: dict) -> int | None:
+        """Сколько перевести сейчас: без того, что уже пришло частью именно за этот заказ."""
+        due = agent._amount_due(order)
+        alone = [p for p in self.payments if len(p["orders"]) == 1]
+        return due and due - db.arrived_before(alone, [self._due_item(order)])
+
+    def _checking(self, order: dict) -> dict | None:
+        """Перевод за этот заказ, который сейчас проверяют."""
+        return next((p for p in self.payments if p["decision"] is None and db.same_due(p["orders"], [self._due_item(order)])), None)
+
+    def _payment_lines(self) -> list[str]:
+        numbers = {o["order_id"]: n for n, o in enumerate(self.orders(), 1) if agent._amount_due(o)}
+        lines = []
+        for p in self.payments:
+            waiting = [o for o in self.orders() if o["order_id"] in numbers and db.same_due(p["orders"], [self._due_item(o)])]
+            if not waiting:
+                continue
+            who, total = ", ".join(str(numbers[o["order_id"]]) for o in waiting), sum(o["due"] for o in p["orders"])
+            if p["decision"] is None:
+                lines.append(f"Клиент сообщил о переводе {total} ₽ за заказ {who}: поступление проверяют, деньги ещё не подтверждены.")
+            elif p["decision"] == "no" and p is self.payments[-1]:
+                lines.append(f"Перевод {total} ₽ за заказ {who} проверили и не нашли. Клиент настаивает, что платил, или прислал чек — "
+                             "payment_sent, проверят ещё раз.")
+            elif p["decision"] == "part" and p is next(q for q in reversed(self.payments) if q["decision"] == "part" and db.same_due(q["orders"], p["orders"])):
+                came = db.arrived_before(self.payments, p["orders"])
+                lines.append(f"За заказ {who} пришло {came} ₽ из {total} ₽, не хватает {total - came} ₽.")
+        return lines
 
     def _whose(self, entry: dict) -> str:
         if entry.get("receipt"):
@@ -260,7 +299,8 @@ class Turn:
                     "name": name, "arguments": json.dumps(args, ensure_ascii=False)}}]})
                 out.append({"role": "tool", "tool_call_id": call_id, "name": name,
                             "content": json.dumps(result, ensure_ascii=False)})
-        out.append({"role": "user", "content": f"[Сейчас]\n{self.facts()}\n\n[Клиент пишет]\n{self.text}"})
+        says = "[Клиент сейчас ничего не писал: напиши ему сама о том, что сказано выше]" if self.news else f"[Клиент пишет]\n{self.text}"
+        out.append({"role": "user", "content": f"[Сейчас]\n{self.facts()}\n\n{says}"})
         return out
 
     # ---- действия ----------------------------------------------------------------------------------
@@ -412,38 +452,59 @@ class Turn:
                 found = []
         return found + [f for f in self.files if f.get("receipt")]
 
-    async def _pay(self, numbers) -> dict:
-        """Отметить оплату: клиент сам пишет, что перевёл всё, или это видно на его чеке. Одним переводом можно
-        оплатить несколько заказов: какие — называет модель, сходится ли сумма — проверяет код (issues.md #103)."""
+    def _pay(self, numbers) -> dict:
+        """Клиент сообщил о переводе: заявка админам. Пришли ли деньги, решает только человек, стадия заказа не меняется
+        (issues.md #113). Одно сообщение клиента — одна заявка, сколько бы работ он ни оплатил."""
         orders = self.orders()
         numbers = list(dict.fromkeys(numbers if isinstance(numbers, list) else [numbers]))
         if not numbers or any(not isinstance(n, int) or not 1 <= n <= len(orders) for n in numbers):
             return {"error": "нет заказа с таким номером"}
-        dues = {orders[n - 1]["order_id"]: agent._amount_due(orders[n - 1]) for n in numbers}
-        if self._just_paid() and set(dues) <= self.credited:
-            return {"ok": True, "note": "уже отмечено тем же переводом"}
-        if not all(dues.values()):
+        chosen = [orders[n - 1] for n in numbers]
+        if not all(agent._amount_due(o) for o in chosen):
             return {"error": "этот заказ сейчас не ждёт оплаты"}
-        said = set(turn_loop.client_amounts(self.words))
-        receipts = self._receipts()
-        receipt = receipts[-1] if receipts else None
-        seen = client_files.amount_on(receipt) if receipt else None
-        if self.total and self.total in (seen, *said):      # сумма за всё, что ждёт оплаты: названы не все, но спорить не о чем
-            dues = {o["order_id"]: due for o in orders if (due := agent._amount_due(o))}
-        total, several = sum(dues.values()), "Если перевод за несколько заказов, назови в orders их все сразу; иначе это решает человек: call_person"
-        if said and not (said <= {total, *dues.values()} and (total in said or sum(said) == total)):
-            return {"error": f"клиент назвал другую сумму, а за это ждём {total} ₽. {several}"}
-        if receipt and receipt["path"] in self.spent:
-            return {"error": "этот чек уже зачтён за другой заказ"}
-        if seen and seen != total:
-            return {"error": f"оплата не отмечена: на чеке {seen} ₽, а за это ждём {total} ₽. {self._fits(orders, seen) or several}"}
-        fresh = receipt in self.files and seen and receipt["receipt"].get("looks_valid") is not False
-        read = await self._read_paid(total) if self.words or not fresh else "all"
-        if read != "all" and not (fresh and read in ("unclear", "not_yet")):
-            return {"error": "оплата не отмечена: " + (
-                "клиент перевёл не всё или спорит — call_person" if read in ("part", "dispute") else
-                "из слов клиента не видно, что он сам уже перевёл всю сумму. Можно спросить его об этом")}
-        return await asyncio.to_thread(self._paid, dues, receipts, seen)
+        receipts = [r for r in self._receipts() if not client_files.not_a_receipt(r)]
+        seen = client_files.amount_on(receipts[-1]) if receipts else None
+        if not self.words and not seen:
+            return {"error": "слов об оплате нет, и суммы на изображении не видно: спроси, чек ли это"}
+        total = sum(agent._amount_due(o) for o in chosen)
+        if seen and seen != total and "fits" not in self.warned and (fits := self._fits(orders, seen)):
+            self.warned.add("fits")
+            return {"error": f"на чеке {seen} ₽, а за это ждём {total} ₽. {fits}. Уверена в заказах — вызови ещё раз"}
+        if self.claim is None and all(self._checking(o) for o in chosen):       # уже проверяют: добавляем новый чек и слова
+            self.claim = self._checking(chosen[0])["id"]
+        items = [self._due_item(o) for o in chosen]
+        paths = [r["path"] for r in receipts]
+        current = db.get_payment(self.claim) if self.claim else None
+        if current and current["decision"] is None:
+            known = {i["order_id"] for i in current["orders"]}
+            news = [i for i in items if i["order_id"] not in known], [p for p in paths if p not in current["receipts"]]
+            whole = sum(i["due"] for i in current["orders"] + news[0])
+            if news[0] and not news[1] and seen and seen == whole - sum(i["due"] for i in news[0]):
+                return {"error": f"чек на {seen} ₽ уже проверяют, и вся сумма на нём — за другой заказ. За этот денег пока не видно"}
+            if any(news):       # новое — админам ещё раз
+                hint = self._receipt_hint(receipts, whole) if receipts else current["hint"]
+                db.update_payment(current["id"], orders=current["orders"] + news[0], receipts=current["receipts"] + news[1],
+                                  words=self._words_so_far(current), hint=hint, notify_count=0, muted=0)
+        else:
+            self.claim = db.add_payment(self.key, self.chat_id, items, self.words[:1000], paths, self._receipt_hint(receipts, total))
+        if receipts:
+            self._attach_receipts(receipts, chosen[0])
+        self.payments = db.chat_payments(self.key, self.chat_id)
+        return {"ok": True, "state": "поступление проверяют, деньги ещё не подтверждены", "expected": total,
+                **({"on_receipt": seen} if seen else {})}
+
+    def _words_so_far(self, payment: dict) -> str:
+        """Всё, что клиент писал об этом переводе: новое сообщение прежних не стирает."""
+        return " / ".join(dict.fromkeys(w for w in (payment["words"], self.words) if w))[-1000:]
+
+    @staticmethod
+    def _receipt_hint(receipts: list[dict], total: int) -> str:
+        """Что прочитала модель на чеке — подсказка админу, не решение."""
+        if not receipts:
+            return "чека нет"
+        result, seen = receipts[-1].get("receipt") or {}, client_files.amount_on(receipts[-1])
+        hint = f"на чеке {seen} ₽" + ("" if seen == total else f", а ждём {total} ₽") if seen else "сумму на чеке прочитать не удалось"
+        return hint + (f". Замечание: {str(result.get('note'))[:200]}" if result.get("note") and seen != total else "")
 
     @staticmethod
     def _fits(orders: list[dict], seen: int) -> str:
@@ -451,49 +512,15 @@ class Turn:
         dues = [(n, due) for n, o in enumerate(orders, 1) if (due := agent._amount_due(o))][:8]
         fits = [" и ".join(str(n) for n, _ in c) for k in range(1, len(dues) + 1) for c in itertools.combinations(dues, k)
                 if sum(due for _, due in c) == seen]
-        return ("Эта сумма точно равна оплате заказов " + ", либо ".join(fits) + ". Клиент платит за них — вызови payment_sent с этими "
-                "номерами; какие из них он берёт, видно из переписки") if fits else ""
+        return "Эта сумма точно равна оплате заказов " + ", либо ".join(fits) + ": если клиент платит за них, назови их номера" if fits else ""
 
-    def _attach_receipts(self, receipts: list[dict], dues: dict) -> None:
-        """Чек — к заказам, которые им оплатили; агент положил его к первому ждущему. Прежние чеки уходят туда же: человек
-        увидит их вместе, а неоплаченный заказ они больше не запирают."""
-        s, paths = self.session, [r["path"] for r in receipts]
+    def _attach_receipts(self, receipts: list[dict], order: dict) -> None:
+        """Чек — к заказу, за который платят: агент положил его к первому ждущему, а тот клиент мог и отменить."""
+        paths = [r["path"] for r in receipts]
         for o in self.orders():
-            kept = [p for p in o.get("payment_proof_paths") or [] if p not in paths]
-            if o is not s and o["order_id"] not in dues and kept != (o.get("payment_proof_paths") or []):
-                db.save_order_state(o["order_id"], payment_proof_paths=kept)
-        s["payment_proof_paths"] = [p for p in s.get("payment_proof_paths") or [] if p not in paths] + paths
-
-    def _paid(self, dues: dict, receipts: list[dict], seen: int | None) -> dict:
-        asked_before = False
-        for order_id, due in dues.items():
-            if error := agent._switch_to_order(self.key, self.chat_id, self.session, order_id):
-                return {"error": error}
-            s, vision = self.session, None
-            if asked_before:        # об этом же чеке клиента уже переспросили по первому из заказов
-                s["payment_receipt_rerequested"] = True
-            asked_before = bool(s.get("payment_receipt_rerequested"))
-            if receipts:
-                self._attach_receipts(receipts, dues)
-                vision = dict(receipts[-1]["receipt"])
-                notes = [f"одним переводом {seen} ₽ за несколько заказов"] if seen and seen != due else []
-                if earlier := [n for r in receipts[:-1] if (n := client_files.amount_on(r))]:
-                    notes.append(f"до этого клиент присылал чек на {', '.join(map(str, earlier))} ₽, он не зачтён")
-                if seen and seen != due:
-                    vision["amount_seen"] = due
-                if notes:
-                    vision["note"] = ". ".join([*notes, str(vision.get("note") or "")]).strip(". ")
-            result = agent._tool_confirm_payment_sent(self.name, self.key, self.chat_id, self.username, s, vision_result=vision)
-            if result.get("error"):
-                if s.get("payment_receipt_rerequested"):
-                    return {"error": f"оплата не отмечена: на изображении не виден перевод на {sum(dues.values())} ₽. "
-                                     "Попроси чек, где видны сумма и получатель"}
-                return result
-        self.spent |= {r["path"] for r in receipts}
-        self.credited |= set(dues)
-        agent._persist(self.key, self.chat_id, self.session)
-        return {"ok": True, "receipt_received": bool(self.session.get("payment_proof_paths")),
-                "next": "работа у исполнителя" if self.session["status"] == "in_progress" else "файлы придут сюда отдельным сообщением"}
+            proofs = [p for p in o.get("payment_proof_paths") or [] if p not in paths] + (paths if o["order_id"] == order["order_id"] else [])
+            if proofs != (o.get("payment_proof_paths") or []):
+                client_files._change(self.session, o, payment_proof_paths=proofs)
 
     def _cancel(self) -> dict:
         s, order_id = self.session, self.session["order_id"]
@@ -512,17 +539,11 @@ class Turn:
             return {"error": "этот заказ сама отменить не можешь: call_person"}
         if following := agent._focus_after_cancel(self.orders(), [order_id]):
             agent._switch_to_order(self.key, self.chat_id, s, following)
-        waiting = [due for o in self.orders() if (due := agent._amount_due(o))]
-        self.total = sum(waiting) if len(waiting) > 1 else None
         return {"cancelled": True}
 
     def _other_waiting(self) -> dict | None:
         """Другой заказ, который ждёт оплаты: деньги и чек могут относиться к нему, поэтому отказ от этого их не теряет."""
         return next((o for o in self.orders() if o is not self.session and agent._amount_due(o)), None)
-
-    def _just_paid(self) -> bool:
-        """Слова «я перевёл» уже зачтены на этом ходу за другие заказы."""
-        return any(d[0] == "payment_sent" and not d[2].get("error") for d in self.did)
 
     def _maybe_receipts(self) -> list[str]:
         """Картинки, которые могут быть чеком. Фото методички, пришедшее вместо чека, заказ не запирает."""
@@ -539,20 +560,23 @@ class Turn:
         note = self._writer_note(self.session, entry)
         return {"ok": True, **({"note": note} if note else {})}
 
-    async def _read_paid(self, due: int | None = None) -> str:
-        if not self.words:      # только файл
-            return "unclear"
-        if due is None:
-            due = self.total if self.total in turn_loop.client_amounts(self.words) else agent._amount_due(self.session) or 0
-        return await turn_loop.read_paid(self.chat, self.past, self.words, due)
-
     async def act(self, name: str, args: dict) -> dict:
-        if self.after_pause and name != "call_person":
+        if self.only_words and name != "call_person":
             return {"error": "сейчас только ответь клиенту словами"}
         if name == "call_person":
             if self.after_pause and not self.did:
                 return {"error": "человек уже посмотрел и вернул чат тебе: ответь клиенту сама по обычным условиям, просьбе сверх них "
                                  "откажи. Вызови ещё раз, только если речь о возврате или пропавших деньгах"}
+            waiting = next((p for p in self.payments if p["decision"] is None), None)
+            if waiting and args.get("why") in ("complaint", "payment"):     # оплату уже смотрят люди: чат из-за неё не замолкает
+                if self.words and self.words not in waiting["words"]:       # а что клиент сердится, увидят на карточке
+                    db.update_payment(waiting["id"], words=self._words_so_far(waiting))
+                    self.payments = db.chat_payments(self.key, self.chat_id)
+                return {"error": "поступление денег люди уже проверяют и слова клиента видят. Ответь сама: проверяете, напишешь, когда "
+                                 "деньги придут. Просит вернуть деньги — вызови с money_back"}
+            if args.get("why") in ("complaint", "payment") and self._payment_lines():      # проверили: не пришли или пришла часть
+                return {"error": "оплату люди уже проверили, итог в «[Сейчас]»: скажи его клиенту сама. Клиент после этого настаивает, что "
+                                 "заплатил, — payment_sent, проверят ещё раз. Просит вернуть деньги — вызови с money_back"}
             if args.get("why") == "show_part" and not any(o["status"] == "awaiting_final_payment" for o in self.orders()):
                 return {"error": "готовой работы ещё нет, показывать нечего. Скажи сама: часть можно посмотреть, когда работа "
                                  "будет готова, до доплаты"}
@@ -573,17 +597,14 @@ class Turn:
         if name == "open_order":
             return await asyncio.to_thread(self._open, args)
         if name == "payment_sent":
-            return await self._pay(args.get("orders") or args.get("order"))
+            return await asyncio.to_thread(self._pay, args.get("orders") or args.get("order"))
         if error := await asyncio.to_thread(self._focus, args.get("order")):
             return {"error": error}
-        s, due = self.session, agent._amount_due(self.session)
+        s, due = self.session, self._left(self.session)
         if name == "file_for_order":
             return await asyncio.to_thread(self._file, str(args.get("file") or ""))
-        if name in ("save_details", "cancel_order") and s["status"] == "awaiting_prepayment" and not (
-                name == "cancel_order" and self._other_waiting()) and (
-                self._maybe_receipts() or not self._just_paid() and await self._read_paid() not in ("not_yet", "unclear")):
-            return {"error": "клиент мог уже перевести деньги. Перевёл за другие заказы — сначала отметь их payment_sent, потом "
-                             "повтори; иначе call_person. Ничего не изменено"}
+        if name in ("save_details", "cancel_order") and s["status"] == "awaiting_prepayment" and (why := self._money_moves(name)):
+            return {"error": why + ". Ничего не изменено"}
         if name == "save_details":
             return await asyncio.to_thread(self._save, args)
         if name == "count_price":
@@ -610,6 +631,21 @@ class Turn:
                 "description": agent._for_writer(str(args.get("text") or self.text), s)})
         return {"error": "нет такого действия"}
 
+    def _money_moves(self, name: str) -> str:
+        """Почему заказ, который ждёт предоплату, сейчас нельзя менять или отменять."""
+        item = self._due_item(self.session)
+        if self._checking(self.session):
+            return "перевод за этот заказ сейчас проверяют: скажи, что вернёшься к этому, когда проверят"
+        if db.arrived_before(self.payments, [item]):
+            return "за этот заказ уже пришла часть денег: call_person"
+        if self._maybe_receipts() and not (name == "cancel_order" and self._other_waiting()):
+            return "клиент прислал чек: сначала отдай его на проверку, payment_sent"
+        if self.claim is None and agent._PAYMENT_SENT_RE.search(self.words) and item["order_id"] not in self.warned:
+            self.warned.add(item["order_id"])
+            return ("клиент пишет о переводе. Перевёл за этот или другой заказ — сначала payment_sent, потом повтори; денег не "
+                    "отправлял — просто вызови ещё раз")
+        return ""
+
     # ---- проверка ответа ---------------------------------------------------------------------------
     def _known_amounts(self) -> set[int]:
         known, unpaid = {pricing.load_pricing().get("referral_discount_flat", 1000)}, []
@@ -624,6 +660,9 @@ class Turn:
         for column in zip(*unpaid):
             known |= sums_of(list(column))
         known |= {n for r in self._receipts() if (n := client_files.amount_on(r))}
+        for p in self.payments:
+            total, came = sum(o["due"] for o in p["orders"]), db.arrived_before(self.payments, p["orders"])
+            known |= {total} | ({p["amount"], came, total - came} if p["decision"] == "part" else set())
         for _, _, result in self.did:
             known |= turn_loop.numbers_in({k: v for k, v in result.items() if k in ("price", "prepayment", "pay_now")})
         for o in self.orders():       # «Закон № 3214» в теме — не выдуманная сумма
@@ -666,7 +705,8 @@ class Turn:
         done = {d[0] for d in self.did if not d[2].get("error")}
         before = {d[0] for m in self.past for d in m.get("did") or [] if not d[2].get("error")}
         says = lambda key: claims.get(key) is True      # noqa: E731
-        if says("payment_noted") and not any(o["status"] in PAID for o in orders):
+        about = [orders[n - 1] for n in claims.get("payment_orders") or [] if isinstance(n, int) and 1 <= n <= len(orders)]
+        if says("payment_noted") and not (all(o["status"] in PAID for o in about) if about else any(o["status"] in PAID for o in orders)):
             return "сказано, что оплата получена или работа началась, а оплата не отмечена"
         if says("discount") and not any(_discounted(o) for o in orders):
             return "сказано, что скидка есть, а её нет"
@@ -679,13 +719,17 @@ class Turn:
             return "сказано, что замечания переданы, а request_correction не выполнено"
         if self.person and not says("comes_back") and NO_PROMISE not in self.problems and not self.after_pause:
             return NO_PROMISE       # один раз: из-за этого клиента без ответа не оставляем
-        if says("comes_back") and not self.person:
+        if says("comes_back") and not self.person and not any(p["decision"] is None for p in self.payments):
             return "обещано выяснить и вернуться с ответом, но никто этого не сделает: ответь сейчас или, если решать не тебе, вызови call_person"
         date = str(claims.get("ready_date") or "")
         if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) and date not in {(o.get("collected") or {}).get("deadline") for o in orders}:
             return f"обещана дата {date}, а в заказе другой срок"
         condition = CONDITIONS.get(claims.get("agreed_to"))
         return f"дано согласие: {condition}. Такого условия у нас нет" if condition else ""
+
+    def _order_list(self) -> str:
+        labels = agent._order_labels(self.orders())
+        return "\n".join(f"{n}. {labels[o['order_id']]}" for n, o in enumerate(self.orders(), 1))
 
     async def check(self, reply: str) -> str:
         if problem := self.facts_problem(reply):
@@ -696,12 +740,33 @@ class Turn:
         try:
             message = await self.chat([
                 {"role": "system", "content": CLAIMS_SYSTEM.replace("{prepayment}", percent)},
-                {"role": "user", "content": f"Сегодня {time.strftime('%Y-%m-%d')}.\n\n[Клиент]\n{self.text}\n\n[Ответ менеджера]\n{reply}"}],
+                {"role": "user", "content": f"Сегодня {time.strftime('%Y-%m-%d')}.\n\n[Заказы]\n{self._order_list()}\n\n[Клиент]\n{self.text}\n\n[Ответ менеджера]\n{reply}"}],
                 [CLAIMS_TOOL], "required", "check")
         except Exception:   # noqa: BLE001 — суммы и реквизиты уже сверены; сбой проверки не лишает клиента ответа
             logger.warning("one_loop check failed chat=%s", self.chat_id, exc_info=True)
             return ""
         return next((self.claims_problem(turn_loop._args(c)) for c in message.tool_calls or []), "")
+
+    async def _wrote_more(self) -> str:
+        """Клиент дописал, пока готовился ответ: одним ответом сразу на всё (issues.md #113)."""
+        if self.queue is None or self.late >= MAX_LATE or not (new := self.queue.more()):
+            return ""
+        self.late += 1
+        text, files = new
+        self.text = f"{self.text}\n{text}".strip()
+        self.words = client_files.words(self.text)
+        if self.user_msg:
+            self.user_msg.update(content=self.text, events=sorted(self.queue.ids))
+        agent._capture_payment_proof_images(self.key, self.chat_id, self.session, files)
+        fresh: dict = {}
+        await _take_files(self.key, self.chat_id, self.session, fresh, files, self.turn_id)
+        self.late_files += files
+        paths = {f["path"] for f in fresh.get("files") or []}
+        self.files = [f for f in self.files if f["path"] not in paths] + (fresh.get("files") or [])
+        if self.files and self.user_msg:
+            self.user_msg["files"] = self.files
+        return (f"[Проверка] Клиент ещё не видел твой ответ и дописал новое. Выполни, что нужно, и напиши один цельный ответ на всё "
+                f"сразу.\n\n[Сейчас]\n{self.facts()}\n\n[Клиент дописал]\n{text}")
 
     # ---- ход ---------------------------------------------------------------------------------------
     async def run(self) -> str:
@@ -709,13 +774,14 @@ class Turn:
         fields = {k: v for k, v in agent._read_field_properties().items() if k in FIELDS}
         fields["originality"] = {"type": "string", "description": "процент и сервис («70%, Антиплагиат.ВУЗ»); сервис не назван — только процент. «не требуется» — "
                                                                   "только если клиент сам сказал, что вуз её не проверяет"}
-        self.tools = [t for t in _tools(fields) if not self.after_pause or t["function"]["name"] == "call_person"]
+        self.tools = [t for t in _tools(fields) if not self.only_words or t["function"]["name"] == "call_person"]
         messages = self.messages()
         for _ in range(MAX_CALLS):
             try:
                 message = await self.chat(messages, self.tools, None, "loop")
             except Exception:   # noqa: BLE001
                 logger.exception("one_loop model failed chat=%s", self.chat_id)
+                self.failed = True
                 self.person = self.person or "модель не ответила: ответьте клиенту сами"
                 return ""
             if message.tool_calls:
@@ -732,7 +798,10 @@ class Turn:
             reply = re.sub(r"[ \t]+\n", "\n", agent._humanize_iso_dates(reply))
             problem = await self.check(reply)
             if not problem:
-                return reply
+                if self.only_words or not (more := await self._wrote_more()):
+                    return reply
+                messages += [{"role": "assistant", "content": reply}, {"role": "user", "content": more}]
+                continue
             self.problems.append(problem)
             usage.record_event("one_loop_blocked", {"persona": self.key, "chat_id": self.chat_id}, problem=problem, snippet=reply[:300])
             if len(self.problems) > MAX_REWRITES:
@@ -788,7 +857,7 @@ async def _take_files(key: str, chat_id: int, session: dict, user_msg: dict, fil
 
 async def handle(persona_key: str, persona_name: str, event, session: dict, user_msg: dict, text: str,
                  username: str | None, turn_id: str, past: list[dict] | None = None, after_pause: bool = False,
-                 note: str = "", files: list[str] | None = None) -> bool:
+                 note: str = "", files: list[str] | None = None, queue=None, news: bool = False) -> bool:
     """Ход целиком: ответ клиенту или карточка админу. past — переписка до сообщения (ответ после паузы).
     False — после паузы ответить не смогли, карточку пишет вызывающий."""
     chat_id = event.chat_id
@@ -797,17 +866,24 @@ async def handle(persona_key: str, persona_name: str, event, session: dict, user
     agent._persist(persona_key, chat_id, session)
     meta = {"persona": persona_key, "chat_id": chat_id, "turn": turn_id, "status": session["status"]}
     files = list(files or [])
-    if not after_pause:
+    if not after_pause and not news:
         await _take_files(persona_key, chat_id, session, user_msg, files, turn_id)
     turn = Turn(persona_key, persona_name, chat_id, username, session, user_msg, text,
-                past if past is not None else session["messages"][:-1], _chat(meta), after_pause=after_pause, note=note)
+                past if past is not None else session["messages"][:-1], _chat(meta), after_pause=after_pause, note=note,
+                queue=queue, news=news, turn_id=turn_id)
     reply = await turn.run()
+    files += turn.late_files
     usage.record_event("one_loop", meta, actions=[d[0] + ("!" if d[2].get("error") else "") for d in turn.did],
                        refused=[f"{d[0]}: {d[2]['error']}"[:160] for d in turn.did if d[2].get("error")],
                        problems=turn.problems, person=turn.person[:200], silent=not reply, after_pause=after_pause,
                        snippet=text[:200])
     logger.info("one_loop persona=%s chat=%s actions=%s problems=%s person=%r silent=%s", persona_key, chat_id,
                 [(d[0], d[2].get("error")) for d in turn.did], turn.problems, turn.person[:200], not reply)
+    if queue is not None and turn.failed:
+        queue.failed = True
+        if not queue.last_try:      # события открыты: очередь попробует ещё раз, админов пока не зовём
+            agent._persist(persona_key, chat_id, session)
+            return False
     if turn.did:
         user_msg["did"] = [list(d) for d in turn.did]      # на следующем ходу модель помнит, что делала
     client_files.settle(persona_key, chat_id, session, files)
@@ -824,7 +900,7 @@ async def handle(persona_key: str, persona_name: str, event, session: dict, user
         await asyncio.to_thread(
             agent._tool_escalate_to_admin, persona_name, chat_id, username, session,
             f"{turn.person}. " + (f"К оплате: {due}, оплата НЕ отмечена. " if due else "")
-            + unsent + ("" if reply else "Клиенту НИЧЕГО не отправлено. ") + f"Сообщение клиента: «{text[:1000]}»")
+            + unsent + ("" if reply else "Клиенту НИЧЕГО не отправлено. ") + (f"Сообщение клиента: «{turn.text[:1000]}»" if turn.text else ""))
     agent._reset_nudges(persona_key, chat_id, session)
     if not reply:
         agent._finish_turn_attribution(persona_key, chat_id, session, user_msg, None)
@@ -833,5 +909,8 @@ async def handle(persona_key: str, persona_name: str, event, session: dict, user
     session["greeted"] = True
     await agent._deliver(persona_key, event, session, user_msg, reply, tag_files=False,
                          **({"cancel_asked": turn.cancel_asked} if turn.cancel_asked else {}),
+                         **({"answers": sorted(queue.ids)} if queue is not None else {}),
                          **({"promised": True} if turn.person else {}))     # после паузы бот вернётся с ответом (#89)
+    if queue is not None:
+        queue.answered, queue.promised = True, bool(turn.person)
     return True

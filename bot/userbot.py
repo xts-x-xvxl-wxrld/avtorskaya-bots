@@ -10,7 +10,7 @@ from telethon import TelegramClient, events
 # .env — до импорта модулей бота: переключатели agent (COLLECT_HANDLER и др.) читаются при импорте (issues.md #61)
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
-from . import agent, scheduler
+from . import agent, inbox, scheduler
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -46,6 +46,15 @@ def run_persona(persona_key: str, phone_env: str, name_env: str) -> None:
         except Exception:
             logging.getLogger(__name__).exception(
                 "Error handling message for persona=%s chat=%s", persona_key, event.chat_id
+            )
+
+    @client.on(events.MessageEdited(incoming=True, func=lambda e: e.is_private))
+    async def _edited_handler(event: events.MessageEdited.Event) -> None:
+        try:
+            await inbox.edited(persona_key, event)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "Error handling edited message for persona=%s chat=%s", persona_key, event.chat_id
             )
 
     @client.on(events.NewMessage(outgoing=True, func=lambda e: e.is_private))
@@ -89,6 +98,7 @@ def run_persona(persona_key: str, phone_env: str, name_env: str) -> None:
             client.start(phone=phone)
             if not scheduler_started:
                 client.loop.create_task(scheduler.run_loop(client, persona_key, persona_name))
+                client.loop.create_task(inbox.run_loop(client, persona_key, persona_name))
                 scheduler_started = True
             logger.info("%s userbot started, listening for messages...", persona_name)
             client.run_until_disconnected()

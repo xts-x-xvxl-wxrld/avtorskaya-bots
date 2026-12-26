@@ -358,6 +358,50 @@ def _connect() -> sqlite3.Connection:
         )
         """
     )
+    # Очередь чата (issues.md #113, bot/inbox.py): всё, на что надо ответить клиенту. closed_at пуст — ещё не ответили.
+    # created_at — секунды (time.time()): по ним ждут, пока клиент допишет.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            persona TEXT NOT NULL,
+            chat_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            payload TEXT NOT NULL DEFAULT '{}',
+            tg_id INTEGER,
+            seen INTEGER NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL,
+            closed_at REAL
+        )
+        """
+    )
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS events_message ON events (persona, chat_id, tg_id) WHERE kind='message'")
+    conn.execute("CREATE INDEX IF NOT EXISTS events_open ON events (persona, chat_id) WHERE closed_at IS NULL")
+    # Заявленные клиентом переводы (#113): решает админ кнопкой, стадии заказов меняет аккаунт персоны (inbox.apply_payment).
+    # orders — [{"order_id", "due", "final"}]; decision — yes / no / part (amount — сколько пришло).
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS payments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            persona TEXT NOT NULL,
+            chat_id INTEGER NOT NULL,
+            orders TEXT NOT NULL,
+            words TEXT NOT NULL DEFAULT '',
+            receipts TEXT NOT NULL DEFAULT '[]',
+            hint TEXT NOT NULL DEFAULT '',
+            claimed_at TEXT NOT NULL,
+            decision TEXT,
+            amount INTEGER,
+            decided_by INTEGER,
+            decided_at TEXT,
+            applied_at TEXT,
+            notify_count INTEGER NOT NULL DEFAULT 0,
+            last_notified_at TEXT,
+            muted INTEGER NOT NULL DEFAULT 0,
+            cards TEXT NOT NULL DEFAULT '[]'
+        )
+        """
+    )
     _ensure_columns(conn, "sessions", {_chat_col(name): spec[0] for name, spec in _CHAT_COLUMNS.items()})
     _ensure_columns(conn, "active_orders", {name: spec[0] for name, spec in _ORDER_COLUMNS.items()})
     _migrate_to_active_orders(conn)
@@ -1668,3 +1712,166 @@ def mark_sheet_sync_alerted() -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+# ---- Очередь чата (issues.md #113) ----------------------------------------------------------------
+_EVENT_COLUMNS = "id, persona, chat_id, kind, payload, tg_id, seen, created_at"
+
+
+def _query(sql: str, params: tuple = ()) -> list[tuple]:
+    conn = _connect()
+    try:
+        return conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+
+def _execute(sql: str, params: tuple = ()) -> int:
+    conn = _connect()
+    try:
+        cur = conn.execute(sql, params)
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
+def _event(row: tuple) -> dict:
+    return {**dict(zip(_EVENT_COLUMNS.split(", "), row)), "payload": json.loads(row[4])}
+
+
+def add_event(persona: str, chat_id: int, kind: str, payload: dict | None = None, tg_id: int | None = None) -> bool:
+    """False — это сообщение Telegram уже в очереди."""
+    return _execute("INSERT OR IGNORE INTO events (persona, chat_id, kind, payload, tg_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (persona, chat_id, kind, json.dumps(payload or {}, ensure_ascii=False), tg_id, time.time())) > 0
+
+
+def open_events(persona: str, chat_id: int) -> list[dict]:
+    return [_event(r) for r in _query(f"SELECT {_EVENT_COLUMNS} FROM events WHERE persona=? AND chat_id=? AND closed_at IS NULL "
+                                      "ORDER BY id", (persona, chat_id))]
+
+
+def message_event(persona: str, chat_id: int, tg_id: int) -> tuple[dict, bool] | None:
+    """(событие, открыто ли) по номеру сообщения Telegram."""
+    rows = _query(f"SELECT {_EVENT_COLUMNS}, closed_at FROM events WHERE persona=? AND chat_id=? AND kind='message' AND tg_id=?",
+                  (persona, chat_id, tg_id))
+    return (_event(rows[0][:-1]), rows[0][-1] is None) if rows else None
+
+
+def set_event_payload(event_id: int, payload: dict) -> None:
+    _execute("UPDATE events SET payload=? WHERE id=?", (json.dumps(payload, ensure_ascii=False), event_id))
+
+
+def mark_events_seen(ids) -> None:
+    _execute(f"UPDATE events SET seen=1 WHERE id IN ({', '.join('?' * len(ids))})", tuple(ids))
+
+
+def close_events(ids) -> None:
+    _execute(f"UPDATE events SET closed_at=? WHERE closed_at IS NULL AND id IN ({', '.join('?' * len(ids))})", (time.time(), *ids))
+
+
+def chats_with_open_events(persona: str) -> list[dict]:
+    """Чаты с неотвеченным: на паузе ли, есть ли не записанное в переписку, когда пришли первое и последнее сообщения."""
+    names = ("chat_id", "paused", "unseen", "first", "last")
+    return [dict(zip(names, r)) for r in _query(
+        "SELECT e.chat_id, COALESCE(MAX(s.paused), 0), SUM(e.seen=0 AND e.kind IN ('message', 'edit')), "
+        "MIN(CASE WHEN e.kind IN ('message', 'edit') THEN e.created_at END), MAX(CASE WHEN e.kind IN ('message', 'edit') THEN e.created_at END) "
+        "FROM events e LEFT JOIN sessions s ON s.persona=e.persona AND s.chat_id=e.chat_id "
+        "WHERE e.persona=? AND e.closed_at IS NULL GROUP BY e.chat_id", (persona,))]
+
+
+def has_events(persona: str, chat_id: int) -> bool:
+    return bool(_query("SELECT 1 FROM events WHERE persona=? AND chat_id=? LIMIT 1", (persona, chat_id)))
+
+
+def prune_events(days: int = 60) -> None:
+    _execute("DELETE FROM events WHERE closed_at IS NOT NULL AND closed_at<?", (time.time() - days * 86400,))
+
+
+# ---- Заявленные переводы (issues.md #113) ----------------------------------------------------------
+_PAYMENT_COLUMNS = ("id, persona, chat_id, orders, words, receipts, hint, claimed_at, decision, amount, decided_by, decided_at, "
+                    "applied_at, notify_count, last_notified_at, muted, cards")
+_PAYMENT_JSON = ("orders", "receipts", "cards")
+
+
+def _payments_where(where: str, params: tuple = ()) -> list[dict]:
+    out = []
+    for r in _query(f"SELECT {_PAYMENT_COLUMNS} FROM payments WHERE {where} ORDER BY id", params):
+        row = dict(zip(_PAYMENT_COLUMNS.split(", "), r))
+        out.append({**row, **{k: json.loads(row[k]) for k in _PAYMENT_JSON}})
+    return out
+
+
+def add_payment(persona: str, chat_id: int, orders: list[dict], words: str, receipts: list[str], hint: str) -> int:
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            "INSERT INTO payments (persona, chat_id, orders, words, receipts, hint, claimed_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (persona, chat_id, json.dumps(orders), words, json.dumps(receipts, ensure_ascii=False), hint,
+             time.strftime("%Y-%m-%d %H:%M:%S")))
+        conn.commit()
+        return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def get_payment(payment_id: int) -> dict | None:
+    return next(iter(_payments_where("id=?", (payment_id,))), None)
+
+
+def chat_payments(persona: str, chat_id: int) -> list[dict]:
+    return _payments_where("persona=? AND chat_id=?", (persona, chat_id))
+
+
+def open_payments() -> list[dict]:
+    """Ждут решения админа."""
+    return _payments_where("decision IS NULL")
+
+
+def payments_to_apply(persona: str) -> list[dict]:
+    return _payments_where("persona=? AND decision IS NOT NULL AND applied_at IS NULL", (persona,))
+
+
+def update_payment(payment_id: int, **fields) -> None:
+    allowed = {"orders", "words", "receipts", "hint", "notify_count", "last_notified_at", "muted", "cards"}
+    if set(fields) - allowed:
+        raise TypeError(f"update_payment(): {set(fields) - allowed}")
+    values = [json.dumps(v, ensure_ascii=False) if k in _PAYMENT_JSON else v for k, v in fields.items()]
+    _execute(f"UPDATE payments SET {', '.join(f'{k}=?' for k in fields)} WHERE id=?", (*values, payment_id))
+
+
+def decide_payment(payment_id: int, decision: str, admin_id: int, amount: int | None = None) -> bool:
+    """False — уже решено: второй админ или второе нажатие ничего не меняют."""
+    return _execute("UPDATE payments SET decision=?, amount=?, decided_by=?, decided_at=? WHERE id=? AND decision IS NULL",
+                    (decision, amount, admin_id, time.strftime("%Y-%m-%d %H:%M:%S"), payment_id)) > 0
+
+
+def payment_applied(payment: dict, tell_client: bool) -> None:
+    """Решение выполнено, а клиенту об этом надо сказать — одной транзакцией."""
+    conn = _connect()
+    try:
+        done = conn.execute("UPDATE payments SET applied_at=? WHERE id=? AND applied_at IS NULL",
+                            (time.strftime("%Y-%m-%d %H:%M:%S"), payment["id"])).rowcount
+        if done and tell_client:
+            conn.execute("INSERT INTO events (persona, chat_id, kind, payload, created_at) VALUES (?, ?, 'payment', ?, ?)",
+                         (payment["persona"], payment["chat_id"], json.dumps({"payment": payment["id"]}), time.time()))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def final_payment_confirmed(order: dict) -> bool:
+    """Доплату по заказу подтвердил админ кнопкой."""
+    return any(p["decision"] == "yes" and {"order_id": order["order_id"], "final": True}.items() <= o.items()
+               for p in chat_payments(order["persona"], order["chat_id"]) for o in p["orders"])
+
+
+def same_due(a: list[dict], b: list[dict]) -> bool:
+    """Одни и те же деньги: тот же заказ и та же часть (предоплата или доплата)."""
+    return bool({(o["order_id"], o["final"]) for o in a} & {(o["order_id"], o["final"]) for o in b})
+
+
+def arrived_before(payments: list[dict], orders: list[dict], before: int | None = None) -> int:
+    """Сколько из этих денег уже пришло частями (решения «Пришла другая сумма»)."""
+    return sum(p["amount"] or 0 for p in payments
+               if p["decision"] == "part" and (before is None or p["id"] < before) and same_due(p["orders"], orders))

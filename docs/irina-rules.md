@@ -48,10 +48,11 @@ The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the p
 
 11. 50% before the start, the rest when the work is ready; files after the rest. **S** (one line of S says «после передачи», the final text says before)
 12. Payment details only after the client agrees to the price. **D** Asks for a receipt, does not wait for it. **S, D**
-13. Marks a payment only when the client says the full amount was sent. The team checks the bank. **D**
-    A receipt for the full amount counts without words; one receipt may cover any of the orders that wait for payment, if the sum is
-    exactly theirs. Another sum: admin. An unpaid order can be cancelled even then, if another order is waiting for the money. **?**
-14. Paying in parts or later: refuses and names the amount. **?** Part already sent: admin. **D**
+13. The client says they paid or sends a receipt: she passes it on for checking and says the payment is being checked, with no time named.
+    Work and files wait until an admin presses «Деньги пришли». She never says the money has arrived before that. **D** (#113, C1, C4)
+    Money not found: she asks for a receipt or to check the transfer, and accuses nobody. Another amount came: she says how much is missing.
+    While it is being checked, that order is not changed or cancelled; she talks about everything else as usual. **D**
+14. Paying in parts or later: refuses and names the amount. **?** Part already sent: the admin enters how much came. **D**
 
 ## Work and delivery
 
@@ -69,7 +70,7 @@ The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the p
 
 ## When she calls an admin
 
-Money back, a complaint, a threat; a partial, disputed or missing payment; changes to paid work, also when a new file would make it cost more (any other new file goes to the writer by itself, **D**); new scope or guarantee over; a
+Money back, a complaint, a threat; money already sent for a cancelled order; changes to paid work, also when a new file would make it cost more (any other new file goes to the writer by itself, **D**); new scope or guarantee over; a
 condition we do not have, if the client insists on the same one after her refusal (a different request is refused again); a price the code cannot count; no answer from the AI. **S 17, D, ?**
 
 She says «разберусь и вернусь» only when an admin has really been alerted, and always says it then: no refusal of her own in that message.

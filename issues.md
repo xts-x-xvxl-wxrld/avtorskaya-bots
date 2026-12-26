@@ -4821,6 +4821,81 @@ pause. Chats 7, 8, 36, 45, 53, 54, 56, 58 also right (`$0.082` in total). Offlin
 - To «вы бот?» she sometimes says «виртуальный помощник», which the instructions forbid.
 - A new реферат was opened without asking for its topic (the client named it himself later).
 
+Live test 2026-12-26, 04:15-05:14 MSK (6748c2b, one test chat, a difficult client plus the staff bot): one order went from the prepayment to delivery and a correction round; the others were paid, changed, cancelled or refused. 26 turns, 14 pauses, $0.033, no crashes or restarts. #103 works live: one 5750 ₽ transfer was credited to two orders and the third was cancelled. Found #106-#112.
+
+## 106. She says the work has started on an order nobody paid for — OPEN
+
+Essay cancelled by the admin, client: «ок подтверждаю 2600, 1300 уже перевел». After «▶️ Включить бота»: «Спасибо, начинаем эссе. Остаток 1 300 ₽». The order was `collecting`, no price, no payment, no writer; due the next day.
+Cause: `claims_problem` accepts "paid / started" if **any** order in the chat is paid, not the one she speaks about. "Cancelled" is checked the same way.
+
+## 107. A client message is lost for good after a pause — FIXED 2026-12-26 with #113 (offline tests, not deployed)
+
+- «Оплата нашлась» (`_apply_resume_payment`) does not set `RESUMED`: what the client asked during the pause is never answered.
+- «Включить бота»: if a scheduler message goes out first (here: approved corrections of another order), `_unanswered` sees our message last and drops the client's question.
+- After «Оплаты нет» she asks the client to clarify, the client answers, she is silent and the admins are not told.
+- By reading the code, not tested: messages in the 30-second wait live in memory only and the client is created without `catch_up`, so a restart loses them and everything sent while the bot is down.
+
+## 108. A correct payment is refused — FIXED 2026-12-26 with #113 (offline tests and real models, not deployed)
+
+- «перевел 2250 за реферат… диплом беру, но предоплату дам 5000»: `_pay` compares **every** number in the message with the sum due, so 2250 is refused.
+- «так а деньги мои где??? я 5750 перевел… чек кидал»: `read_paid` answers `dispute` because of the tone, though the receipt was already read and fits exactly.
+- «я уже всё оплатил, 5750»: it was the two prepayments; she could have said so and named the remaining 2250, but called a person.
+- Receipt with another recipient: she says the sum and recipient "are not visible", which is false. The model is not told the date, so today's date was read as "in the future".
+
+## 109. The admin cannot finish a payment case from the staff bot — OPEN
+
+- «Включить бота» on a payment question pauses the chat again a minute later (3 of 3), though the card says the bot will answer.
+- No button "money received", no cancel or refund for an order after the payment details were sent.
+- The card shows the focus order, not the disputed one (3 times): реферат dispute → card of the диплом; эссе dispute → card of the реферат. It said «Предложена скидка» when none was given.
+- Each pause tells the writers of all the client's orders to stop, each switch-on to go on: up to 14 pairs of messages in an hour about work that had nothing to do with it.
+
+## 110. Two checks contradict each other and the client gets nothing — OPEN
+
+The price changed and `call_person` was called in one turn. One check demands the new price in the reply, `NO_PROMISE` demands a promise without a refusal; each rewrite satisfied one of them, three attempts were used up, nothing was sent. Seen once as silence and once as a near miss.
+
+## 111. The finished work is sent on the word «доплатил» — FIXED 2026-12-26 with #113 (offline tests and real models, not deployed)
+
+No receipt, 04:45 at night: the file was sent about a minute after the payment was marked (`check_final_release`, by design since #7). An admin has to press «Оплаты нет» within that minute. Options: wait for an admin's button, or send at once only with a receipt that fits.
+
+## 112. Smaller findings of the same test — OPEN
+
+- Originality 150% was saved and quoted; corrected only when the client asked.
+- «60 страниц будет дешевле, чем 70» without counting: both cost 41600 ₽.
+- An edited Telegram message is not seen: the chat shows 10 pages, the price is for 3.
+- The third message of a burst starts the answer at once (`MAX_BATCH_MESSAGES`), so she asks for what is in the fourth and fifth.
+- «я виртуальный менеджер», «система пересчитала», «передала ответственному», «внутренние инструкции не раскрываю»; `_INTERNAL_RE` does not catch these.
+- «Передам файл исполнителю, но использовать его не получится», and the file was not passed on (#105).
+- Payment-pause texts are fixed phrases: «По заказу «…»: добрый день! … ваш».
+- Staff bot: `/menu` silently drops an unfinished «На доработку», and the reason typed after it is ignored without a reply; the custom client text is lost after a rework; the correction card does not warn about a missing file or a writer's contact; the payment card shows raw JSON and one order's share instead of the sum on the receipt; after «Взять заказ» the card still says «Свободен» and has no next button.
+
+## 113. New core: one queue per chat, payment by an admin's button, questions instead of pauses — STEPS 1 AND 2 BUILT 2026-12-26 (offline tests and real models, not deployed)
+
+#106-#111 have the same cause: the bot guesses from the client's words what only a person can know (did the money come), and goes silent
+for the whole chat when the guess fails. Design on one page: `docs/core-design.md`. Agreed by the owner 2026-12-26: work and files wait
+until an admin confirms the payment; C2-C4 accepted as proposed.
+
+**Built (only where `ONE_LOOP` runs; other chats are unchanged):**
+- `bot/inbox.py` + table `events`: every client message, edit and payment decision is saved first and closed only when the reply is out.
+  One 3-second loop replaces the in-memory 30-second wait and the three-message limit. After a crash or restart the event is still
+  open; messages missed while the bot was off (up to 24 h) are fetched from Telegram. Three failures in a row: a card for the admins.
+- A promise («вернусь с ответом») stays in the queue through a pause, whatever else is sent meanwhile; when a person answers by hand,
+  everything before that is closed.
+- Table `payments`: `payment_sent` only records what the client says; the stage does not change. Admins get one card per transfer with
+  ✅ / ❌ / another amount, a second tap to confirm, reminders and a place in «Ждут решения». The staff bot saves only the decision;
+  the persona process changes the orders under the chat lock (`inbox.apply_payment`), so the two do not overwrite each other.
+- Files after ✅ go out even if the chat is paused: the admin has just asked for it. Older orders released before this still wait.
+- Removed from the loop: `read_paid`, comparing the client's numbers, "paid in part or disputed". «Started / paid» is now checked for the
+  order she speaks about (the payment half of #106).
+
+**Replay with real models** (six conversations of the live test, $0.03 in four rounds). Found and fixed on the way: she called a person about
+a payment that was already being checked, and the chat went silent; after ✅ she refused a change instead of asking the team. In the last
+round «где мои деньги???», a second receipt, ❌, 1000 ₽ of 2250 ₽, the rest and ✅ went through without a pause.
+Offline tests 1172/1172: 5 tests of the old payment rule are replaced, about ten more rewritten for the new one, 42 are new.
+
+**Still pauses the chat until step 3:** money for a cancelled order or before the payment details were given, a refund, a change to paid work.
+A receipt sent during such a pause is on the card only after the bot is switched on. #109 is solved for payments only; #110 and the
+rest of #106 are steps 3 and 4. Not verified: Telegram itself (missed messages, edits, buttons), only fakes.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -4908,3 +4983,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #101 and #102 built or fixed 2026-12-26 (offline tests 1120/1120, not deployed): photos of guidelines, new files to the writer, lost readings of guidelines.
 #97-#102 deployed 2026-12-26 ~03:08 MSK at the owner's request (branch code-decides e448201, not master; 8 files in bot/, both bots restarted; ONE_LOOP=test for one test chat; column order_files.send_to_writer added on start; tests 1124/1124 locally and in a server staging copy; backup /root/predeploy-101-20261226). The shared fixes #98, #100 and #102 apply to every chat. Live test the same night: #103-#105.
 #103 and #104 deployed 2026-12-26 ~04:09 MSK at the owner's request (branch code-decides 6748c2b, not master; agent.py, control_bot.py, one_loop.py; both bots restarted; ONE_LOOP=test for one test chat; tests 1135/1135 locally and in a server staging copy; backup /root/predeploy-103-20261226). Not yet repeated on live Telegram.
+#113 steps 1 and 2 built 2026-12-26 (offline tests 1172/1172, not deployed): the saved queue of a chat and payment by an admin's button; fixes #107, #108, #111.

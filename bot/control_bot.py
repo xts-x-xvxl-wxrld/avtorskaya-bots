@@ -1840,7 +1840,7 @@ def _escalation_card(session: dict, names: dict | None = None, full: bool = Fals
     )
     if not agent.answers_after_resume(session["persona"], session["chat_id"], session):
         pass
-    elif session["status"] in agent.turn_loop.PAY_STAGES:
+    elif session["status"] in agent.turn_loop.PAY_STAGES and not agent._one_loop_enabled(session["chat_id"]):
         due = agent._due_text(session["persona"], session["chat_id"], session)
         text += (f"\n\nЕсли просто включить бота, он напишет клиенту, что нужна вся сумма — {due}, "
                  "а если так ответить нельзя (переплата, возврат, «пришли ли деньги?») — позовёт Вас снова. Деньги "
@@ -2072,6 +2072,103 @@ async def _notify_payment_reviews(client: TelegramClient) -> None:
         session["payment_claim_notified"] = True
         session["payment_card_msgs"] = cards
         _save(session)
+
+
+# ── Поступление денег: решает админ (issues.md #113) ───────────────────────────────
+
+MONEY_SUM_KIND = "money_sum"      # ждём от админа, сколько пришло
+MONEY_DECIDED = {"yes": "✅ Деньги пришли", "no": "❌ Перевод не нашли", "part": "✏️ Пришла другая сумма"}
+
+
+def _money_totals(payment: dict) -> tuple[int, int]:
+    """(сколько ждём всего, сколько уже пришло частями раньше)"""
+    before = db.arrived_before(db.chat_payments(payment["persona"], payment["chat_id"]), payment["orders"], payment["id"])
+    return sum(o["due"] for o in payment["orders"]), before
+
+
+def _money_card(payment: dict, confirm: str = "") -> tuple[str, list]:
+    """Карточка заявленного перевода. confirm — «yes»/«no»: вопрос перед вторым нажатием. Только для админов."""
+    orders = [db.get_order(o["order_id"]) or {"order_id": o["order_id"]} for o in payment["orders"]]
+    labels, (total, before) = agent._order_labels(orders), _money_totals(payment)
+    client = next((o for o in orders if o.get("persona")), payment)
+    lines = [f"💰 Проверьте поступление: {total - before} ₽", f"👤 {_client_label(client)}", ""]
+    lines += [f"• {labels[o['order_id']]}: {'доплата' if o['final'] else 'предоплата'} {o['due']} ₽" for o in payment["orders"]]
+    if before:
+        lines.append(f"Раньше уже пришло {before} ₽ из {total} ₽")
+    lines += ["", f"💬 Клиент: «{_one_line(payment['words'], 600)}»" if payment["words"] else "💬 Клиент прислал только чек",
+              f"🧾 {payment['hint'][:1].upper()}{payment['hint'][1:]} (прочитала модель — сверьте с банком)" if payment["receipts"] else "🧾 Чека нет"]
+    after = [text for final, text in ((False, "заказ уйдёт исполнителям"), (True, "клиент получит файлы")) if any(o["final"] is final for o in payment["orders"])]
+    data = lambda action: f"money:{action}:{payment['id']}"      # noqa: E731
+    if payment["decision"]:
+        return "\n".join([*lines, "", _money_stamp(payment)]), []
+    if confirm:
+        question = (f"❓ {total - before} ₽ точно пришли? Сразу после этого {' и '.join(after)}." if confirm == "yes"
+                    else "❓ Перевода точно нет? Клиента попросят прислать чек или проверить перевод.")
+        return "\n".join([*lines, "", question]), [
+            [Button.inline("Да, пришли" if confirm == "yes" else "Да, не пришли", data(f"{confirm}!"))], [Button.inline("◀️ Назад", data("back"))]]
+    lines += ["", f"После «Деньги пришли» {' и '.join(after)}. До этого ничего не происходит, клиент знает, что оплату проверяют."]
+    buttons = [[Button.inline("✅ Деньги пришли", data("yes"))], [Button.inline("❌ Не пришли", data("no"))],
+               [Button.inline("✏️ Пришла другая сумма", data("sum"))]]
+    if payment["receipts"]:
+        buttons.append([Button.inline("🧾 Чек", data("file"))])
+    if not payment["muted"]:
+        buttons.append([Button.inline("🔕 Не напоминать", data("mute"))])
+    return "\n".join(lines), buttons
+
+
+def _money_stamp(payment: dict, who: str = "") -> str:
+    amount = f": {payment['amount']} ₽" if payment["decision"] == "part" else ""
+    return f"{MONEY_DECIDED[payment['decision']]}{amount}" + (f" · {who}" if who else "") + f", {_human_time(payment['decided_at'])}"
+
+
+async def _notify_money(client: TelegramClient) -> None:
+    """Карточка о переводе — всем админам, и повторно по тому же расписанию, что эскалации, пока её не решили."""
+    for payment in db.open_payments():
+        count = payment["notify_count"]
+        if payment["muted"] or _minutes_since(payment["last_notified_at"]) < _escalation_reminder_interval_minutes(count):
+            continue
+        text, buttons = _money_card(payment)
+        if count:
+            text = f"⏰ Напоминание: клиент ждёт\n{text}"
+        buttons = buttons + [[Button.inline("🏠 Меню", "m:homenew")]]
+        cards = list(payment["cards"])
+        for admin_id in _admin_ids():
+            try:
+                sent = await _send_card(client, admin_id, text, buttons, None if count else payment["receipts"], "Чек клиента")
+                if getattr(sent, "id", None):
+                    cards.append([admin_id, sent.id])
+            except Exception:
+                logger.exception("Failed to notify admin=%s about payment=%s", admin_id, payment["id"])
+        if len(cards) > len(payment["cards"]):      # не дошло никому — повторим на следующем тике
+            db.update_payment(payment["id"], notify_count=count + 1, last_notified_at=time.strftime("%Y-%m-%d %H:%M:%S"), cards=cards)
+
+
+async def _money_decide(client: TelegramClient, payment_id: int, decision: str, admin_id: int, amount: int | None = None) -> str:
+    """Записать решение; заказы двигает аккаунт персоны (inbox.apply_payment). Возвращает ответ админу."""
+    done = db.decide_payment(payment_id, decision, admin_id, amount)
+    payment = db.get_payment(payment_id)
+    stamp = _money_stamp(payment, await _display_name(client, payment["decided_by"]))
+    if not done:
+        return f"Уже решено: {stamp}"
+    text = _money_card(payment)[0].rsplit("\n", 1)[0] + f"\n{stamp}"
+    for chat_id, message_id in payment["cards"]:        # у всех админов: старой карточкой решить второй раз нельзя
+        try:
+            await client.edit_message(chat_id, message_id, text, buttons=[[Button.inline("🏠 Меню", "m:homenew")]])
+        except Exception as exc:
+            logger.warning("payment card %s was not updated chat=%s: %s", payment_id, chat_id, exc)
+    return stamp
+
+
+def _money_amount(payment: dict, text: str) -> tuple[int | None, str]:
+    """(сумма, ошибка) из сообщения админа. Полная сумма — это «Деньги пришли», её здесь не принимаем."""
+    digits = re.sub(r"[\s₽]|руб\w*\.?", "", text)
+    total, before = _money_totals(payment)
+    if not digits.isdigit() or not int(digits):
+        return None, "Нужна сумма числом, например 1500. Пришлите ещё раз или нажмите «✖ Отмена»."
+    if int(digits) >= total - before:
+        return None, (f"Ждём {total - before} ₽. Пришло столько же или больше — нажмите «✅ Деньги пришли»; лишнее верните клиенту "
+                      "сами. Пришло меньше — пришлите сумму ещё раз.")
+    return int(digits), ""
 
 
 async def _refresh_payment_cards(client: TelegramClient, order_id: str) -> None:
@@ -2834,12 +2931,15 @@ def _cat_queue_fetch(sender_id: int) -> list[dict]:
     сначала эскалации (бот молчит, клиент ждёт), потом сдачи и ответы на правки —
     каждая группа от старых к новым. Каждая сессия помечается _q ('esc'/'d'/'r') и
     _card_id (см. _queue_card_id) — по нему «Подробнее»/«Свернуть» находят свою карточку.
-    Оплат здесь нет: у проверки оплаты нет состояния «решено» (вопрос к владельцу в #40)."""
+    Оплаты, о которых сообщил клиент (#113), — первыми; прежние проверки оплаты состояния «решено» не имеют (#40)."""
     escalations = sorted(db.list_active_escalations(), key=lambda s: s.get("escalated_at") or "")
     reviews = ([("d", s.get("delivered_at") or "", s) for s in db.list_open_deliverable_reviews()]
                + [("r", s.get("worker_replied_at") or "", s) for s in db.list_open_reply_reviews()])
     reviews.sort(key=lambda t: t[1])
     items = []
+    for payment in db.open_payments():
+        if order := db.get_order(payment["orders"][0]["order_id"]):
+            items.append({**order, "_q": "pay", "_payment": payment, "_card_id": f"m-{payment['id']}"})
     releases = [s for s in db.list_release_requests() if _release_pending(s)]
     for kind, session in ([("esc", s) for s in escalations] + [(k, s) for k, _, s in reviews]
                           + [("rl", s) for s in releases]):
@@ -2876,6 +2976,8 @@ def _release_card(session: dict, names: dict | None = None, full: bool = False,
 
 def _queue_card(session: dict, role: str, names: dict, full: bool = False) -> tuple[str, list | None]:
     kind = session.get("_q")
+    if kind == "pay":
+        return _money_card(session["_payment"])
     if kind == "esc":
         return _escalation_card(session, names, full)
     if kind == "rl":
@@ -3304,7 +3406,7 @@ _NAV_CALLBACK = re.compile(rb"^m:(cat:\w+:\d+|staff(:\d+(:-?\d+)?)?|noop|home|or
 # Ожидания текста от админа, которые снимает «✖ Отмена» (issues.md #40). У черновиков
 # сдачи и замены файла своя отмена (sub:no / rpl:no) — они удаляют скачанные файлы.
 CANCELLABLE_KINDS = ("reject_delivery", "reject_reply", CLIENT_TEXT_KIND, "add_writer", "remove_writer",
-                     RELEASE_REASON_KIND, RELEASE_KEEP_KIND)
+                     RELEASE_REASON_KIND, RELEASE_KEEP_KIND, MONEY_SUM_KIND)
 
 
 def _cancel_row(kind: str) -> list:
@@ -3355,6 +3457,7 @@ async def run_control_loop(client: TelegramClient) -> None:
             await _notify_corrections(client)
             await _notify_new_files(client)
             await _notify_payment_reviews(client)
+            await _notify_money(client)
             await _notify_escalations(client)
             await _notify_declines(client)
             await _notify_pending_deliveries(client)
@@ -3510,6 +3613,20 @@ def run_control_bot() -> None:
                 await event.respond(error)
                 return
             await event.respond(f"Заказ {order_id} возвращён исполнителю на доработку.")
+            return
+
+        if kind == MONEY_SUM_KIND:
+            if text.startswith("/") or _role_for(sender_id) != "admin":
+                db.clear_pending_admin_input(sender_id)
+                return
+            payment = db.get_payment(int(order_id))
+            amount, error = _money_amount(payment, text) if not payment["decision"] else (0, "")
+            if error:
+                await event.respond(error, buttons=[_cancel_row(MONEY_SUM_KIND)])
+                return
+            db.clear_pending_admin_input(sender_id)
+            await event.respond(await _money_decide(client, payment["id"], "part", sender_id, amount)
+                                + ("" if payment["decision"] else "\nКлиенту напишут, сколько не хватает."))
             return
 
         if kind == CLIENT_TEXT_KIND:
@@ -4345,6 +4462,42 @@ def run_control_bot() -> None:
             + (", исполнитель уведомлён, что нужно приостановиться." if claimed_by else " (заказ пока никем не взят).")
             + f"\nКогда оплата найдётся: /resume_payment {order_id}"
         )
+
+    @client.on(events.CallbackQuery(pattern=rb"^money:([a-z]+!?):(\d+)$"))
+    async def _cb_money(event: events.CallbackQuery.Event) -> None:
+        if _role_for(event.sender_id) != "admin":
+            await event.answer("Нет доступа.", alert=True)
+            return
+        action, payment_id = event.pattern_match.group(1).decode(), int(event.pattern_match.group(2))
+        payment = db.get_payment(payment_id)
+        if payment is None:
+            await event.answer("Такой оплаты нет.", alert=True)
+            return
+        if action == "file":
+            await event.answer()
+            await client.send_file(event.sender_id, payment["receipts"], caption="Чек клиента")
+            return
+        if payment["decision"]:
+            await event.answer(f"Уже решено: {_money_stamp(payment, await _display_name(client, payment['decided_by']))}", alert=True)
+            return
+        menu = [[Button.inline("🏠 Меню", "m:homenew")]]
+        if action in ("yes!", "no!"):
+            stamp = await _money_decide(client, payment_id, action[:-1], event.sender_id)
+            await event.answer(stamp[:200])
+            text = _money_card(db.get_payment(payment_id))[0]
+            await event.edit(text, buttons=menu)       # карточка могла быть открыта и из «Ждут решения»
+            return
+        if action == "sum":
+            db.set_pending_admin_input(event.sender_id, MONEY_SUM_KIND, str(payment_id))
+            await event.answer()
+            await event.respond("Сколько пришло? Пришлите сумму числом, например 1500.", buttons=[_cancel_row(MONEY_SUM_KIND)])
+            return
+        if action == "mute":
+            db.update_payment(payment_id, muted=1)
+            payment["muted"] = 1
+        await event.answer("Напоминаний больше не будет. Карточка осталась в «Ждут решения»." if action == "mute" else None)
+        text, buttons = _money_card(payment, action if action in ("yes", "no") else "")
+        await event.edit(text, buttons=buttons + menu)
 
     @client.on(events.CallbackQuery(pattern=rb"^pause_payment:(.+)$"))
     async def _cb_pause_payment(event: events.CallbackQuery.Event) -> None:

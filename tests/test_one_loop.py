@@ -13,7 +13,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from bot import agent, ai_client, control_bot, db, one_loop, pricing, scheduler  # noqa: E402
+from bot import agent, ai_client, control_bot, db, inbox, one_loop, pricing, scheduler  # noqa: E402
 from test_multi_order_agent import CHAT, COURSE, ESSAY, MultiHarness  # noqa: E402
 from test_tool_skip_guards import FakeEvent, text_resp, tool_resp  # noqa: E402
 
@@ -50,6 +50,15 @@ class Harness(MultiHarness):
         """Что код ответил на действия последнего сообщения клиента."""
         user = [m for m in session["messages"] if m["role"] == "user"][-1]
         return [(name, result) for name, _args, result in user.get("did") or []]
+
+    def claims(self):
+        return db.chat_payments("irina", CHAT)
+
+    async def decide(self, decision, amount=None):
+        """Решение админа по последней заявке, как его выполняет аккаунт персоны."""
+        self.assertTrue(db.decide_payment(self.claims()[-1]["id"], decision, 1, amount))
+        for payment in db.payments_to_apply("irina"):
+            await inbox.apply_payment("irina", "Ирина", payment)
 
     def assertSilent(self, event, session):
         self.assertEqual(event.sent, [])
@@ -276,14 +285,34 @@ class ChangeAndCancel(Harness):
                          ("awaiting_prepayment", 3500, "Реклама в соцсетях"))
 
     async def test_money_may_be_on_the_way(self):
-        for read in ("all", "part", "dispute"):
-            for name, args in (("save_details", {"page_count": 50}), ("cancel_order", {})):
-                with self.subTest(read=read, name=name):
-                    self.waiting()
-                    _, session = await self.run_turn("я перевела, но нужно иначе", act(name, "нужно иначе", **args), paid(read),
-                                                     text_resp("Поняла"), says())
-                    self.assertEqual((session["status"], session["price"]), ("awaiting_prepayment", 7000))
-                    self.assertIn("call_person", self.results(session)[0][1]["error"])
+        for name, args in (("save_details", {"page_count": 50}), ("cancel_order", {})):
+            with self.subTest(name):
+                self.waiting()
+                _, session = await self.run_turn("я перевела, но нужно иначе", act(name, "нужно иначе", **args), text_resp("Поняла"), says())
+                self.assertEqual((session["status"], session["price"]), ("awaiting_prepayment", 7000))
+                self.assertIn("payment_sent", self.results(session)[0][1]["error"])
+
+    async def test_order_waits_while_its_money_is_checked(self):
+        for name, args in (("save_details", {"page_count": 50}), ("cancel_order", {})):
+            with self.subTest(name):
+                self.waiting()
+                _, session = await self.run_turn("перевела, но нужно иначе", act("payment_sent", "перевела"), act(name, "нужно иначе", **args),
+                                                 text_resp("Проверю оплату и вернусь к этому"), says(comes_back=True))
+                self.assertEqual((session["status"], session["price"], session["paused"]), ("awaiting_prepayment", 7000, 0))
+                self.assertIn("проверяют", self.results(session)[1][1]["error"])
+
+    async def test_part_of_the_money_is_not_lost_with_a_cancelled_order(self):
+        self.waiting()
+        await self.run_turn("перевела", act("payment_sent", "перевела"), text_resp("Проверяем поступление"), says())
+        await self.decide("part", 1000)
+        _, session = await self.run_turn("отмените", act("cancel_order", "отмените"), text_resp("Минуту"), says())
+        self.assertIn("call_person", self.results(session)[0][1]["error"])
+
+    async def test_denied_transfer_does_not_lock_the_order(self):
+        self.waiting()
+        _, session = await self.run_turn("ничего я не перевёл ещё, сам не оплатил, отмените", act("cancel_order", "отмените"),
+                                         text_resp("Точно отменяем?"), says())
+        self.assertEqual(self.results(session)[0][1].get("ask_client"), "точно ли отменяем")
 
     async def test_paid_order_is_not_changed(self):
         self.course("in_progress", prepaid_amount=3500)
@@ -302,18 +331,57 @@ class ChangeAndCancel(Harness):
 
 
 class Payment(Harness):
-    async def test_paid_only_when_both_readings_agree(self):
-        for read, status in (("all", "in_progress"), ("not_yet", "awaiting_prepayment"), ("unclear", "awaiting_prepayment"),
-                             ("part", "awaiting_prepayment"), ("", "awaiting_prepayment")):
-            with self.subTest(read):
-                self.course("awaiting_prepayment", prepaid_amount=3500)
-                _, session = await self.run_turn("перевела", act("payment_sent", "перевела"), paid(read), text_resp("Спасибо"), says())
-                self.assertEqual(session["status"], status)
+    def waiting(self, status="awaiting_prepayment"):
+        self.course(status, prepaid_amount=3500)
 
-    async def test_other_sum_is_not_payment(self):
-        self.course("awaiting_prepayment", prepaid_amount=3500)
-        _, session = await self.run_turn("перевела 1000", act("payment_sent", "перевела 1000"), text_resp("Поняла"), says())
-        self.assertEqual(session["status"], "awaiting_prepayment")
+    async def test_only_an_admin_moves_the_order(self):
+        """Что бы ни написал клиент и что бы ни вызвала модель, деньги подтверждает человек (issues.md #113)."""
+        for status, after in (("awaiting_prepayment", "in_progress"), ("awaiting_final_payment", "awaiting_final_release")):
+            for words in ("перевела", "где мои деньги??? я всё перевела!", "перевела 1000", "перевела 3500, а за другую работу дам 5000"):
+                with self.subTest(status=status, words=words):
+                    self.waiting(status)
+                    _, session = await self.run_turn(words, act("payment_sent", words), text_resp("Проверяем поступление, напишу"), says(comes_back=True))
+                    self.assertEqual((session["status"], session["paused"]), (status, 0))
+                    self.assertEqual((self.claims()[-1]["words"], self.claims()[-1]["orders"][0]["due"]), (words, 3500))
+                    await self.decide("yes")
+                    self.assertEqual(db.get_order("A")["status"], after)
+
+    async def test_no_or_part_leaves_the_order_waiting(self):
+        for decision, amount in (("no", None), ("part", 1000)):
+            with self.subTest(decision):
+                self.waiting()
+                await self.run_turn("перевела", act("payment_sent", "перевела"), text_resp("Проверяем"), says())
+                await self.decide(decision, amount)
+                self.assertEqual(db.get_order("A")["status"], "awaiting_prepayment")
+
+    async def test_she_cannot_say_the_money_came(self):
+        self.order("B", ESSAY, "in_progress", price=1000, prepaid_amount=500)
+        self.waiting()
+        number = [o["order_id"] for o in db.list_chat_orders("irina", CHAT)].index("A") + 1
+        event, _ = await self.run_turn("перевела", act("payment_sent", "перевела", order=number), text_resp("Начинаем курсовую"),
+                                       says(payment_noted=True, payment_orders=[number]), text_resp("Проверяем поступление"), says())
+        self.assertEqual(event.sent, ["Проверяем поступление"], "оплачен другой заказ — курсовой это не касается")
+
+    async def test_second_message_does_not_make_a_second_card(self):
+        self.waiting()
+        for words in ("перевела", "ну что там, я же перевела"):
+            await self.run_turn(words, act("payment_sent", words), text_resp("Проверяем"), says())
+        self.assertEqual(len(self.claims()), 1)
+
+    async def test_nothing_to_pay_is_not_a_claim(self):
+        self.course("in_progress", prepaid_amount=3500)
+        _, session = await self.run_turn("перевела", act("payment_sent", "перевела"), text_resp("Минуту"), says())
+        self.assertIn("не ждёт оплаты", self.results(session)[0][1]["error"])
+        self.assertEqual(self.claims(), [])
+
+    async def test_after_a_part_she_names_the_rest(self):
+        self.waiting()
+        await self.run_turn("перевела", act("payment_sent", "перевела"), text_resp("Проверяем"), says())
+        await self.decide("part", 1000)
+        rest = PAY.replace("3500", "2500")
+        event, _ = await self.run_turn("куда остальное?", act("send_requisites"), text_resp(rest), says())
+        self.assertEqual(event.sent, [rest])
+        self.assertIn("пришло 1000 ₽ из 3500 ₽, не хватает 2500 ₽", str(self.seen_messages[-3]))
 
     async def test_requisites_only_from_the_action_and_exact(self):
         self.course()

@@ -190,6 +190,8 @@ async def check_silence(client: TelegramClient, persona_key: str, persona_name: 
             # На паузе (эскалация/ручной /pause) — бот должен молчать в этом чате,
             # даже если статус заказа отдельно позволил бы напоминание (issues.md #10).
             continue
+        if any(p["decision"] is None for p in db.chat_payments(persona_key, chat_id)):
+            continue  # клиент уже сообщил о переводе, админы его проверяют (issues.md #113)
         if any(s["nudged_at"] for s in stalled) or _hours_since(first["last_activity_at"]) < SILENCE_NUDGE_HOURS:
             continue
         paying = [s for s in stalled if s["status"] in agent._AWAITING_PAYMENT_STATUSES]
@@ -301,7 +303,9 @@ async def check_final_release(client: TelegramClient, persona_key: str, persona_
         if agent.chat_is_busy(persona_key, session["chat_id"]):
             continue
         session = _fresh(session)
-        if session is None or session["status"] != "awaiting_final_release" or session["paused"]:
+        # Один путь: сюда заказ попадает только после «Деньги пришли», и пауза чата файлы уже не держит (#113)
+        if session is None or session["status"] != "awaiting_final_release" or (
+                session["paused"] and not db.final_payment_confirmed(session)):
             continue
         chat_id = session["chat_id"]
         paths = session["deliverable_paths"]

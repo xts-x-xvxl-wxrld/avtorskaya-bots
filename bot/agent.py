@@ -2609,6 +2609,8 @@ async def handle_manual_admin_message(persona_key: str, persona_name: str, event
     сбивал его с толку, пока тот сам не включит бота обратно (см. control_bot.py
     _escalation_card / resume_esc / keep_off_esc)."""
     chat_id = event.chat_id
+    if _one_loop_enabled(chat_id):
+        await inbox.person_took_over(persona_key, persona_name, chat_id)
     session = db.get_session(persona_key, chat_id) | {"persona": persona_key, "chat_id": chat_id}
 
     if session["paused"]:
@@ -2774,6 +2776,9 @@ async def handle_message(persona_key: str, persona_name: str, event: NewMessage.
         # Текст не логируем: здесь бывают коды входа.
         logger.info("persona=%s: ignored a message from a service account or bot (chat=%s)",
                     persona_key, event.chat_id)
+        return
+    if _one_loop_enabled(event.chat_id):        # один путь: сообщение ждёт ответа в базе, а не в памяти (issues.md #113)
+        await inbox.receive(persona_key, event)
         return
     key = (persona_key, event.chat_id)
 
@@ -4685,6 +4690,8 @@ async def _one_loop_after_resume(client, persona_key: str, persona_name: str, ch
 async def answer_after_resume(client, persona_key: str, persona_name: str, chat_id: int) -> None:
     """Одно сообщение клиенту, которому обещали ответ. Только стадии общего цикла и чаты, где он включён."""
     key = (persona_key, chat_id)
+    if _one_loop_enabled(chat_id) and db.open_events(persona_key, chat_id):
+        return      # ответит очередь (issues.md #113); дальше — паузы, начатые до неё
     if chat_is_busy(persona_key, chat_id) or _pending_texts.get(key):
         return      # клиент только что написал — ответит обычный ход
     async with _chat_locks[key]:
@@ -4912,7 +4919,8 @@ def _reply_target_order(event, messages: list[dict]) -> str | None:
 
 
 async def _process_message(persona_key: str, persona_name: str, event: NewMessage.Event, user_text: str,
-                            attachment_paths: list[str] | None = None) -> None:
+                            attachment_paths: list[str] | None = None, queue=None, note: str = "") -> None:
+    """queue — события, на которые отвечает ход (inbox.Taken), note — что модели нужно знать кроме слов клиента."""
     chat_id = event.chat_id
     sender = await event.get_sender()
     username = getattr(sender, "username", None) or getattr(sender, "first_name", None)
@@ -4921,6 +4929,10 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
 
     messages = session["messages"]
     user_msg = {"role": "user", "content": user_text}
+    if queue is not None:
+        # Повтор после сбоя или пауза: эти слова уже в переписке — теперь они станут последним сообщением
+        messages[:] = [m for m in messages if m.get("role") != "user" or not queue.ids & set(m.get("events") or [])]
+        user_msg["events"] = sorted(queue.ids)
     messages.append(user_msg)
     session["last_activity_at"] = _now()
     session["client_username"] = username
@@ -4946,12 +4958,13 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     # именно сейчас — иначе скриншот, пришедший отдельным сообщением от текста
     # «перевёл», рискует навсегда остаться в общей папке uploads (issues.md #11).
     # Делаем это и для чатов на паузе — риск утечки не зависит от паузы.
-    _capture_payment_proof_images(persona_key, chat_id, session, attachment_paths)
+    _capture_payment_proof_images(persona_key, chat_id, session,
+                                  attachment_paths if queue is None else [p for p in attachment_paths or [] if Path(p).exists()])
 
     if session.get("escalation_source") == RESUMED:
         session["escalation_source"] = None     # клиент написал раньше нас — ответит этот ход (#89)
 
-    if session["paused"]:
+    if session["paused"] or queue is not None and queue.store_only:
         # Эскалировано администратору — бот молчит в этом чате, пока админ не
         # вызовет /resume. Сообщение всё равно сохраняем, чтобы не потерять его.
         _finish_turn_attribution(persona_key, chat_id, session, user_msg, None)
@@ -4974,7 +4987,7 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     # Один путь для текста и файлов (issues.md #97, #99): дальше ход не идёт.
     if _one_loop_enabled(chat_id):
         await one_loop.handle(persona_key, persona_name, event, session, user_msg, user_text, username, turn_id,
-                              files=attachment_paths)
+                              files=attachment_paths, queue=queue, note=note)
         return
 
     # Сбор данных — общий цикл (issues.md #96). Файлы, второй заказ в сборе, отмена — прежним путём.
@@ -5918,4 +5931,4 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
 
 
 # В конце файла: one_loop сам пользуется функциями этого модуля
-from . import client_files, one_loop  # noqa: E402
+from . import client_files, inbox, one_loop  # noqa: E402
