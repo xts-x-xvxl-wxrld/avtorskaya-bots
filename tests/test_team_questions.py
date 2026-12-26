@@ -383,6 +383,87 @@ class PaidWork(Team):
         self.assertIn("не успеет (курсовая), срок прежний", self.state_text(0))
         self.assertNotIn("Ответа ещё нет", self.state_text(0))
 
+    async def left_in_notes(self, happened=None, **order) -> str:
+        """Что она видит, когда о событии уже сказано, а из переписки оно ушло (в памяти диалога 20–30 сообщений)."""
+        self.work(**order)
+        if happened:
+            happened()
+            await self.news(text_resp("Сообщаю"), says())
+        session = db.get_session("irina", CHAT)
+        session["messages"] = []
+        db.persist_session("irina", CHAT, session)
+        self.seen_messages.clear()
+        await self.client_writes("напомните, что там?", text_resp("Хорошо"), says())
+        return self.state_text(0)
+
+    async def test_every_decision_is_remembered(self):
+        """#120: решение, о котором сказали один раз, потом исчезало. Новый вид вопроса или кнопки без следа в «[Сейчас]» здесь упадёт."""
+        old = "2026-01-01 00:00:00"
+        stage = {"guarantee": {"status": "completed", "delivered_at": old}, "payment": {"status": "quoted", "claimed_by": None},
+                 "price": {"status": "collecting", "claimed_by": None, "price": None}}
+        kinds = {*one_loop.WHY, *one_loop.WHY_BY_CODE, *control_bot.ASK_YES_NO}
+        quiet = {"self", "gone", "told"}       # ответит человек, уже не нужно, сказано исполнителю
+        for kind in sorted(kinds):
+            buttons = [d for d, label in zip(("yes", "no"), control_bot.ASK_YES_NO.get(kind, ())) if label]
+            texts = [] if kind == "deadline" else [d for d in control_bot.ASK_DECIDED if d not in quiet]
+            for decision in buttons + texts:
+                def happened(kind=kind, decision=decision):
+                    db.add_question("irina", CHAT, "A", kind, "Суть вопроса.", "", {"fields": {"deadline": SOON}, "extra": 500} if kind == "deadline" else None,
+                                    audience="writer" if kind == "deadline" else "admin")
+                    db.decide_question(db.open_questions()[-1]["id"], decision, ADMIN, "ответ" if decision == "answer" else None,
+                                       9000 if decision == "price" else None)
+                with self.subTest(kind=kind, decision=decision):
+                    db._execute("DELETE FROM questions")
+                    db._execute("DELETE FROM active_orders WHERE order_id != 'A'")
+                    db.save_order_state("A", admin_price=None) if db.get_order("A") else None
+                    before = await self.left_in_notes(**stage.get(kind, {}))
+                    self.assertNotEqual(await self.left_in_notes(happened, **stage.get(kind, {})), before)
+
+    async def test_money_that_nobody_waited_for_is_not_asked_twice(self):
+        def came(decision):
+            def go():
+                db.add_question("irina", CHAT, "A", "payment", "Пришли ли деньги?")
+                db.decide_question(db.open_questions()[-1]["id"], decision, ADMIN)
+            return go
+        self.assertIn("второй раз платить не проси", await self.left_in_notes(came("yes"), status="quoted", claimed_by=None))
+        self.assertIn("проверили и не нашли", await self.left_in_notes(came("no"), status="quoted", claimed_by=None))
+
+    async def test_refund_and_guarantee_stay_with_the_order(self):
+        def back():
+            db.add_question("irina", CHAT, "A", "money_back", "Возврат")
+            db.decide_question(db.open_questions()[-1]["id"], "refunded", ADMIN)
+        self.assertIn("Деньги за него клиенту вернули переводом", await self.left_in_notes(back))
+        self.assertIn("Гарантия вышла", await self.left_in_notes(status="completed", delivered_at="2026-01-01 00:00:00"))
+        self.assertIn("Гарантия до ", await self.left_in_notes(status="completed", delivered_at=agent._now()))
+        self.assertIn("Переданные правки: исправить введение.", await self.left_in_notes(status="revision_in_progress", correction_text="исправить введение"))
+        self.assertIn("её нет; ждём решения", await self.left_in_notes(status="discount_offered", correction_text=None, delivered_at=None))
+
+    async def test_two_orders_are_not_mixed_up(self):
+        self.order("B", {**COURSE, "topic": "Вторая"}, "awaiting_prepayment", price=2000, prepaid_amount=1000, created_at="2099-01-01 00:00:00")
+
+        def happened():
+            for order, due in (("A", 3500), ("B", 1000)):
+                db.add_payment("irina", CHAT, [{"order_id": order, "due": due, "final": False}], "заплатила", [], "")
+            for payment in db.open_payments():
+                db.decide_payment(payment["id"], "no", ADMIN)
+        notes = await self.left_in_notes(happened, status="awaiting_prepayment", claimed_by=None)
+        self.assertIn("Перевод 3500 ₽ за заказ 1 проверили", notes)
+        self.assertIn("Перевод 1000 ₽ за заказ 2 проверили", notes)
+        db.save_order_state("B", status="in_progress")
+        db.add_question("irina", CHAT, "B", "deadline", "срок", payload={"fields": {"deadline": SOON}, "extra": 0}, audience="writer")
+        db.add_question("irina", CHAT, "A", "money_back", "Просит возврат.")
+        notes = await self.left_in_notes()
+        self.assertIn(f"к новому сроку {agent._human_date(SOON)} (заказ 2)", notes)
+        self.assertIn("Команда уже решает (заказ 1): Просит возврат.", notes)
+
+    async def test_old_cancelled_order_does_not_excuse_a_claim_about_another(self):
+        self.order("B", {**COURSE, "topic": "Вторая"}, "cancelled", price=2000, created_at="2099-01-01 00:00:00")
+        self.course("quoted")
+        await self.client_writes("передумала", text_resp("Отменила курсовую"), says(cancelled=True, about_orders=[1]), text_resp("Точно отменяем?"), says())
+        self.assertEqual(self.sent, ["Точно отменяем?"])
+        await self.client_writes("а вторая?", text_resp("Она отменена"), says(cancelled=True, about_orders=[2]))
+        self.assertEqual(self.sent, ["Она отменена"])
+
     async def test_sums_of_a_regular_client(self):
         """#119: заказов больше восьми — верное «оплачено 3500» принимали за ошибку, а общий долг не давали назвать."""
         for n in range(10):

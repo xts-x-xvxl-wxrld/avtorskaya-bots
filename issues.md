@@ -5031,6 +5031,29 @@ the other chats run the same code, but nobody wrote there. Found:
 
 ---
 
+## 120. An outcome told once disappears from what she sees — FIXED 2026-12-26 (offline tests, not deployed)
+
+The root cause of #119 checked for every event. She knows an outcome from the facts («[Сейчас]») or from the chat, and the chat is cut to the last 20-30
+messages. So every outcome must be in the facts. 28 situations were played offline (event, told to the client, chat wiped, facts read). Lost or wrong:
+
+1. **Money that came for an order not waiting for it** («Деньги пришли» / «Не пришли» on such a question): no trace, she could ask to pay twice.
+2. **«Не нашли» of one order was erased by a later payment of another**: only the last payment of the chat was shown.
+3. **Refund made**: the order was «отменён», nothing about the money. Now with the date of the transfer.
+4. **Free fixes after the guarantee allowed**: no trace. The end of the guarantee was not shown either; now it is.
+5. **Discount asked and not due**: the stage said «предложена скидка». Now «скидку уже рассматривали, её нет».
+6. **Several orders**: questions, decisions and the date asked from the writer did not say which order. Now they do. 15 decisions are kept, not 5.
+7. Corrections passed to the writer are in the facts while he works on them.
+8. **The check of the reply** had the same fault: any cancelled, discounted or paid order excused the words about another one. The reading model now also
+   returns `about_orders`; empty means any order fits, as before. How well the real model fills it is not tested.
+
+`test_every_decision_is_remembered` goes over all kinds of questions and all buttons: a new one that leaves no trace fails there.
+
+Kept on purpose: an unanswered offer or «отменяем?» is forgotten after 12 messages; then she asks again. What a person agreed with the client in a pause is
+known only from the chat. Open: when money came for an order that was only quoted, no button starts the work; the order still has to pass
+«ждём предоплату» and a payment card.
+
+---
+
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
 confirmed via live testing on both 2026-09-25 (bug reproduced, two
 insufficient fix attempts) and 2026-09-26 (final fix verified live against
@@ -5126,3 +5149,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #118 fixed 2026-12-26 (offline tests 1233/1233, not deployed): the live-test findings; `ONE_LOOP=on` is the recommended setting, the old code is a fallback.
 #118 deployed 2026-12-26 21:11 MSK at the owner's request (branch code-decides 403777f, not master; 4 files in bot/; both bots restarted; ONE_LOOP=on for all chats; 1233 tests passed on the server).
 #119 fixed 2026-12-26 (offline tests 1236/1236, not deployed): found by the live test of #118.
+#120 fixed 2026-12-26 (offline tests 1241/1241, not deployed): the root cause of #119 checked for every event.

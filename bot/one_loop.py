@@ -18,6 +18,7 @@ import logging
 import re
 import time
 import unicodedata
+from datetime import datetime, timedelta
 
 from . import agent, client_files, collect, db, methodics, pricing, turn_loop, usage
 
@@ -30,6 +31,7 @@ NOBODY_ANSWERS = "обещано узнать и вернуться с отве�
 MAX_LATE = 2                # сколько раз дописывать ответ, если клиент пишет, пока он готовится
 RETRY_SECONDS = 3
 ASKED_RECENTLY = 12         # сообщений: «точно отменяем?» помним и после паузы, второй раз не спрашиваем
+REMEMBERED = 15             # решений команды в «[Сейчас]»
 FIELDS = ("work_type", "topic", "deadline", "originality", "page_count", "slide_count", "methodics", "wishes", "referral")
 EDITABLE = ("collecting", "quoted", "discount_offered", "awaiting_prepayment")
 NO_CHECK = "не требуется"    # вуз не проверяет оригинальность: клиент сказал это сам
@@ -98,6 +100,7 @@ CLAIMS_SYSTEM = """Ты читаешь ответ менеджера клиен�
 - order_changed: сказано, что в заказе уже изменили тему, срок, объём или требования. «Поняла», повтор деталей, новый расчёт — false.
 - cancelled: сказано, что заказ уже отменён. Вопрос «отменяем?» — false.
 - passed_to_writer: сказано, что замечания или правки клиента уже переданы исполнителю. «Работа у исполнителя» — false.
+- about_orders: номера заказов из списка, о которых сказано в discount, cancelled и passed_to_writer; непонятно, о каких, — пусто.
 - comes_back: менеджер обещает что-то узнать и вернуться с ответом или что клиенту ответят позже: «узнаю и напишу Вам», «выясню» — true. Только «проверяем поступление, напишу» — false; «напишу, когда работа или правки будут готовы», «пришлю реквизиты, когда решите» — false.
 - paid_sum: сколько рублей, по словам менеджера, клиент уже заплатил и это подтверждено. «Проверяем перевод 4500» и просьба оплатить — не это. Не сказано — 0.
 - left_sum: сколько рублей, по словам менеджера, клиенту всего осталось заплатить за заказ. Доплата за одно изменение («плюс 1000 за страницы») — не это. Не сказано — 0.
@@ -156,7 +159,8 @@ CONDITIONS = {"pay_less_or_later": "платить меньше, частями 
 CLAIMS_TOOL = turn_loop._tool("read_reply", "Записать, что утверждается в ответе.", {
     **{k: {"type": "boolean"} for k in ("payment_noted", "discount", "order_changed", "cancelled", "passed_to_writer",
                                         "comes_back")},
-    "payment_orders": {"type": "array", "items": {"type": "integer"}}, "paid_sum": {"type": "integer"}, "left_sum": {"type": "integer"},
+    "payment_orders": {"type": "array", "items": {"type": "integer"}},
+    "about_orders": {"type": "array", "items": {"type": "integer"}}, "paid_sum": {"type": "integer"}, "left_sum": {"type": "integer"},
     "ready_date": {"type": "string"}, "agreed_to": {"type": "string", "enum": ["none", *CONDITIONS]}},
     ["payment_noted", "discount", "order_changed", "cancelled", "passed_to_writer", "comes_back", "paid_sum",
      "left_sum", "ready_date", "agreed_to"])
@@ -271,7 +275,7 @@ class Turn:
                     line += f" Сейчас к оплате: {due} ₽."
             if self._cancel_waits(order):
                 line += " Ты спросила, точно ли его отменить. Клиент ещё не подтвердил, заказ НЕ отменён."
-            lines.append(line + self._offer_line(order))
+            lines.append(line + self._offer_line(order) + self._after_line(order))
         lines += self._payment_lines() + self._question_lines()
         if self.rules:
             lines.append("Дополнительные правила, действуют для всех клиентов: " + " ".join(f"{n}) {text}" for n, text in enumerate(self.rules, 1)))
@@ -326,6 +330,8 @@ class Turn:
     @staticmethod
     def _stage(order: dict) -> str:
         status = order.get("status")
+        if status == "discount_offered" and not _discounted(order):
+            return "названа цена, скидку уже рассматривали, её нет; ждём решения"
         if not agent.awaits_balance(order):
             return agent._STATUS_HUMAN.get(status, status)
         if not order.get("owes_balance"):       # реквизиты ушли до #115: этому клиенту файлы обещаны после доплаты
@@ -335,19 +341,66 @@ class Turn:
 
     def _question_lines(self) -> list[str]:
         """Что у команды спросили и что она решила: второй раз не спрашивать, решённое помнить."""
-        lines = [f"Команда уже решает: {q['text']} Ответа ещё нет, второй раз не спрашивай; торопят — скажи, что ещё узнаёшь."
+        lines = [f"Команда уже решает{self._about(q)}: {q['text']} Ответа ещё нет, второй раз не спрашивай; торопят — скажи, что ещё узнаёшь."
                  for q in self.questions if q["decision"] is None and q["audience"] == "admin" and q["kind"] != "failed"]
-        lines += ["Исполнителя спросили, успеет ли он к новому сроку. Ответа ещё нет, срок прежний."
-                  for q in self.questions if q["decision"] is None and q["kind"] == "deadline"]
+        for q in self.questions:
+            if q["decision"] is None and q["kind"] == "deadline":
+                asked = q["payload"].get("fields", {}).get("deadline")
+                lines.append(f"Исполнителя спросили, успеет ли он к новому сроку{f' {agent._human_date(asked) or asked}' if asked else ''}{self._about(q)}. "
+                             "Ответа ещё нет, срок прежний.")
         untold = {e["payload"].get("question") for e in db.open_events(self.key, self.chat_id) if e["kind"] == "question"}
-        lines += self._refused_dates(untold)
+        lines += self._refused_dates(untold) + self._yes_no_lines(untold)
         decided = [q for q in self.questions if q["answer"] or q["decision"] == "refuse"]
         if not decided:
             return lines
         told = " Клиент это уже знает: сама больше не напоминай, ответь об этом, только если он снова спросит."
-        return lines + [f"Раньше команда решила: {q['text']} Ответ: "
+        return lines + [f"Раньше команда решила{self._about(q)}: {q['text']} Ответ: "
                         f"{(q['answer'] or 'исключения нет, действуют обычные условия; о том же второй раз не спрашивай').rstrip('.')}."
-                        + ("" if q["id"] in untold else told) for q in decided[-5:]]
+                        + ("" if q["id"] in untold else told) for q in decided[-REMEMBERED:]]
+
+    def _about(self, question: dict) -> str:
+        """О каком заказе вопрос: у трети клиентов их несколько."""
+        numbers = {o["order_id"]: n for n, o in enumerate(self.orders(), 1)}
+        number = numbers.get(question["order_id"])
+        return f" (заказ {number})" if number and len(numbers) > 1 else ""
+
+    def _yes_no_lines(self, untold: set) -> list[str]:
+        """Решения одной кнопкой, без текста: стадия заказа о них не говорит (issues.md #120)."""
+        orders, last = {o["order_id"]: o for o in self.orders()}, {}
+        for q in self.questions:
+            if q["kind"] in ("payment", "guarantee") and q["decision"] in ("yes", "no"):
+                last[q["kind"], q["order_id"]] = q
+        lines = []
+        for (kind, order_id), q in last.items():
+            order = orders.get(order_id)
+            if q["id"] in untold or not order or order["status"] in agent._CLOSED_STATUSES:
+                continue
+            if kind == "guarantee":
+                if q["decision"] == "yes" and order_id in agent._guarantee_expired([order]):
+                    lines.append(f"Гарантия вышла, но исправить бесплатно разрешили{self._about(q)}: request_correction.")
+            elif any(p["decision"] == "yes" and (p["decided_at"] or "") >= q["decided_at"] and order_id in {i["order_id"] for i in p["orders"]}
+                     for p in self.payments):
+                continue        # потом оплатили обычным путём
+            elif q["decision"] == "yes":
+                lines.append(f"Деньги, о которых клиент писал{self._about(q)}, пришли, хотя заказ оплаты не ждал. Они у нас: второй раз платить не проси. "
+                             "Хочет продолжить заказ — ask_team, other; вернуть — money_back.")
+            else:
+                lines.append(f"Перевод, о котором клиент писал{self._about(q)}, проверили и не нашли. Настаивает или прислал чек — payment_sent, "
+                             "проверят ещё раз.")
+        return lines
+
+    def _after_line(self, order: dict) -> str:
+        """Чем заказ кончился: в стадии этого нет, а из переписки оно уходит (issues.md #120)."""
+        if order.get("status") == "cancelled":
+            back = next((q for q in reversed(self.questions) if q["order_id"] == order["order_id"] and q["decision"] == "refunded"), None)
+            return f" Деньги за него клиенту вернули переводом {agent._human_date(back['decided_at'][:10])}." if back else ""
+        if order.get("status") in ("revision_requested", "revision_in_progress"):
+            return f" Переданные правки: {str(order['correction_text'])[:300].rstrip('.')}." if order.get("correction_text") else ""
+        if (order.get("status") == "completed" or order.get("owes_balance")) and order.get("delivered_at"):
+            until = datetime.strptime(order["delivered_at"][:10], "%Y-%m-%d") + timedelta(days=pricing.load_pricing().get("guarantee_days", 30))
+            over = order["order_id"] in agent._guarantee_expired([order])
+            return f" Гарантия {'вышла' if over else 'до'} {agent._human_date(until.strftime('%Y-%m-%d'))}."
+        return ""
 
     def _refused_dates(self, untold: set) -> list[str]:
         """«Не успею» исполнителя: без этого она говорит, что ответа ещё нет (issues.md #119)."""
@@ -394,7 +447,7 @@ class Turn:
             who, total = ", ".join(str(numbers[o["order_id"]]) for o in waiting), sum(o["due"] for o in p["orders"])
             if p["decision"] is None:
                 lines.append(f"Клиент сообщил о переводе {total} ₽ за заказ {who}: поступление проверяют, деньги ещё не подтверждены.")
-            elif p["decision"] == "no" and p is self.payments[-1]:
+            elif p["decision"] == "no" and p is [q for q in self.payments if db.same_due(q["orders"], p["orders"])][-1]:
                 lines.append(f"Перевод {total} ₽ за заказ {who} проверили и не нашли. Клиент настаивает, что платил, или прислал чек — "
                              "payment_sent, проверят ещё раз.")
             elif p["decision"] == "part" and p is next(q for q in reversed(self.payments) if q["decision"] == "part" and db.same_due(q["orders"], p["orders"])):
@@ -1015,15 +1068,21 @@ class Turn:
         """Чего клиенту говорить нельзя, если это неправда: деньги и условия. Что сказано — прочитала модель, было ли это — знает код."""
         orders = self.orders()
         says = lambda key: claims.get(key) is True      # noqa: E731
-        about = [orders[n - 1] for n in claims.get("payment_orders") or [] if isinstance(n, int) and 1 <= n <= len(orders)]
+        about = self._named(claims, "payment_orders")
         # Команда подтвердила деньги за заказ, который их не ждал: сказать, что они пришли, можно — но только о них
         came = self.news and any(q["kind"] == "payment" and q["decision"] == "yes" for q in self.questions)
         if says("payment_noted") and not came and not (all(o["status"] in PAID for o in about) if about else any(o["status"] in PAID for o in orders)):
             return "сказано, что оплата получена или работа началась, а оплата не отмечена"
-        if says("discount") and not any(_discounted(o) for o in orders):
+        if says("discount") and not any(_discounted(o) for o in self._named(claims) or orders):
             return "сказано, что скидка есть, а её нет"
         condition = None if claims.get("agreed_to") == "free_scope" else CONDITIONS.get(claims.get("agreed_to"))
         return f"дано согласие: {condition}. Такого условия у нас нет" if condition else ""
+
+    def _named(self, claims: dict, key: str = "about_orders") -> list[dict]:
+        """Заказы, о которых это сказано. Пусто — неясно, тогда годится любой: раньше так было всегда, и давно отменённый заказ
+        оправдывал «отменила» о другом (issues.md #120)."""
+        orders = self.orders()
+        return [orders[n - 1] for n in claims.get(key) or [] if isinstance(n, int) and 1 <= n <= len(orders)]
 
     def _money_hints(self, claims: dict) -> list[str]:
         """Сумма сама по себе известна, но сказано о ней не то: полная цена — «уже оплачено», доплата за страницы — «весь остаток»."""
@@ -1047,17 +1106,17 @@ class Turn:
 
     def claims_hints(self, claims: dict) -> list[str]:
         """Похоже на ошибку, но решает модель."""
-        orders, hints = self.orders(), self._money_hints(claims)
+        orders, hints, named = self.orders(), self._money_hints(claims), self._named(claims)
         done = {d[0] for d in self.did if not d[2].get("error") and not d[2].get("not_changed")}
         before = {d[0] for m in self.past for d in m.get("did") or [] if not d[2].get("error")}
         says = lambda key: claims.get(key) is True      # noqa: E731
         if says("order_changed") and any(d[0] == "save_details" for d in self.did) and "save_details" not in done:
             hints.append("сказано, что заказ изменён, а изменение не записано")
-        gone = any(o["status"] == "cancelled" for o in orders) or "cancel_order" in before and not self.cancel_asked
+        gone = any(o["status"] == "cancelled" for o in named or orders) or not named and "cancel_order" in before and not self.cancel_asked
         if says("cancelled") and (not gone or any(self._cancel_waits(o) for o in orders)):
             hints.append("сказано, что заказ отменён, а он не отменён")
         if says("passed_to_writer") and "request_correction" not in done and not self._files_reach_writer() and not any(
-                o["status"] in ("in_progress", "revision_requested", "revision_in_progress") for o in orders):
+                o["status"] in ("in_progress", "revision_requested", "revision_in_progress") for o in named or orders):
             hints.append("сказано, что замечания переданы, а request_correction не выполнено")
         if claims.get("agreed_to") == "free_scope":     # переписать и добавить модель, читающая ответ, путает: решает та, что видит заказ
             hints.append("похоже, обещано бесплатно добавить новое. Переписать уже написанное — бесплатно, так и скажи и передай через "
