@@ -2042,6 +2042,8 @@ def _tool_request_prepayment(persona_name: str, persona_key: str, chat_id: int, 
     collected = session["collected"]
     discount_type, _ = _resolve_discount_type(chat_id, session, new_credit=False)
     price_result = calculate_price(discount_type=discount_type, **_price_kwargs(collected))
+    if session.get("admin_price"):      # цену назвал админ (issues.md #114): прайс её не меняет
+        price_result = {**price_result, "price": session["admin_price"], "discount_type": "none", "discount_amount": 0}
     price = price_result["price"]
     if price is None:
         return {"error": "цена ещё не рассчитана менеджером вручную, предоплату запросить нельзя"}
@@ -4578,7 +4580,7 @@ _AFTER_PAUSE_NOTE = (
 
 _ONE_LOOP_AFTER_PAUSE = (
     "На это сообщение ты уже ответила, что разберёшься и вернёшься. Вопрос посмотрели: особых условий для клиента нет, "
-    "действуют обычные. Напиши ему обещанный ответ сейчас, словами. call_person — только если ответа нет ни в "
+    "действуют обычные. Напиши ему обещанный ответ сейчас, словами. ask_team — только если ответа нет ни в "
     "заказах, ни в условиях.")
 
 
@@ -4601,6 +4603,9 @@ class _ChatEvent:
     async def respond(self, text: str):
         return await self._client.send_message(self.chat_id, text)
 
+    async def respond_files(self, paths: list[str]):
+        return await self._client.send_file(self.chat_id, list(paths))
+
 
 def _unanswered(messages: list[dict]) -> tuple[int, int, bool] | None:
     """Сообщения клиента, которые ждут ответа после паузы: (начало, конец, новые). Новые — написал, пока бот молчал;
@@ -4620,7 +4625,12 @@ def _unanswered(messages: list[dict]) -> tuple[int, int, bool] | None:
 
 async def _still_needs_person(persona_key: str, persona_name: str, chat_id: int, username: str | None, session: dict,
                               reason: str, user_text: str) -> None:
-    """Сам ответить не может: чат снова на паузе и карточка у админов. Клиенту «вернусь с ответом» уже обещано."""
+    """Сам ответить не может: чат снова на паузе и карточка у админов. Клиенту «вернусь с ответом» уже обещано.
+    Один путь чат не останавливает: вопрос уходит команде (issues.md #114)."""
+    if _one_loop_enabled(chat_id):
+        db.add_question(persona_key, chat_id, session.get("order_id"), "failed", f"{reason}.", user_text[-1000:])
+        _persist(persona_key, chat_id, session)
+        return
     await asyncio.to_thread(
         _tool_escalate_to_admin, persona_name, chat_id, username, session,
         f"Клиент ждёт ответа, а сам бот ответить не может: напишите клиенту из аккаунта {persona_name}, потом "
@@ -4931,8 +4941,11 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
     user_msg = {"role": "user", "content": user_text}
     if queue is not None:
         # Повтор после сбоя или пауза: эти слова уже в переписке — теперь они станут последним сообщением
-        messages[:] = [m for m in messages if m.get("role") != "user" or not queue.ids & set(m.get("events") or [])]
+        earlier = [m for m in messages if m.get("role") == "user" and queue.ids & set(m.get("events") or [])]
+        messages[:] = [m for m in messages if not any(m is e for e in earlier)]
         user_msg["events"] = sorted(queue.ids)
+        if did := [d for m in earlier for d in m.get("did") or []]:
+            user_msg["did_before"] = did
     messages.append(user_msg)
     session["last_activity_at"] = _now()
     session["client_username"] = username

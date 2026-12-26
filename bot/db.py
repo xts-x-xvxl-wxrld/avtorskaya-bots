@@ -123,6 +123,10 @@ _ORDER_COLUMNS = {
     # (не сам internal-бот) ещё должен сообщить об этом клиенту на своём тике
     "payment_pause_client_pending": ("INTEGER NOT NULL DEFAULT 0", "bool", False),
     "payment_resume_client_pending": ("INTEGER NOT NULL DEFAULT 0", "bool", False),
+    # цену назвал админ кнопкой (issues.md #114): код её не пересчитывает
+    "admin_price": ("INTEGER", "int", None),
+    # отрывок готовой работы, который клиенту можно показать до доплаты (issues.md #114)
+    "preview_paths": ("TEXT NOT NULL DEFAULT '[]'", "json", []),
     # какая скидка (если есть) сейчас применена к заказу: decline_offer (за сомнение, только первый
     # заказ — reserve_decline_discount), referral_credit (кредит рекомендателю, issues.md #63) или
     # referral (прежняя скидка новому клиенту — остаётся только у заказов, рассчитанных до #63)
@@ -399,6 +403,45 @@ def _connect() -> sqlite3.Connection:
             last_notified_at TEXT,
             muted INTEGER NOT NULL DEFAULT 0,
             cards TEXT NOT NULL DEFAULT '[]'
+        )
+        """
+    )
+    # Вопросы команде и сообщения исполнителям (issues.md #114). audience: admin | writer. decision NULL — ждёт ответа.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS questions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            persona TEXT NOT NULL,
+            chat_id INTEGER NOT NULL,
+            order_id TEXT,
+            audience TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            text TEXT NOT NULL,
+            words TEXT NOT NULL DEFAULT '',
+            payload TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL,
+            decision TEXT,
+            answer TEXT,
+            amount INTEGER,
+            decided_by INTEGER,
+            decided_at TEXT,
+            applied_at TEXT,
+            notify_count INTEGER NOT NULL DEFAULT 0,
+            last_notified_at TEXT,
+            muted INTEGER NOT NULL DEFAULT 0,
+            cards TEXT NOT NULL DEFAULT '[]'
+        )
+        """
+    )
+    # Правила, которые админы добавили из своих ответов: персона видит их в каждом чате (issues.md #114).
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS rules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            text TEXT NOT NULL,
+            created_by INTEGER,
+            created_at TEXT NOT NULL,
+            removed_at TEXT
         )
         """
     )
@@ -1846,18 +1889,22 @@ def decide_payment(payment_id: int, decision: str, admin_id: int, amount: int | 
                     (decision, amount, admin_id, time.strftime("%Y-%m-%d %H:%M:%S"), payment_id)) > 0
 
 
-def payment_applied(payment: dict, tell_client: bool) -> None:
+def _applied(table: str, kind: str, row: dict, tell_client: bool) -> None:
     """Решение выполнено, а клиенту об этом надо сказать — одной транзакцией."""
     conn = _connect()
     try:
-        done = conn.execute("UPDATE payments SET applied_at=? WHERE id=? AND applied_at IS NULL",
-                            (time.strftime("%Y-%m-%d %H:%M:%S"), payment["id"])).rowcount
+        done = conn.execute(f"UPDATE {table} SET applied_at=? WHERE id=? AND applied_at IS NULL",
+                            (time.strftime("%Y-%m-%d %H:%M:%S"), row["id"])).rowcount
         if done and tell_client:
-            conn.execute("INSERT INTO events (persona, chat_id, kind, payload, created_at) VALUES (?, ?, 'payment', ?, ?)",
-                         (payment["persona"], payment["chat_id"], json.dumps({"payment": payment["id"]}), time.time()))
+            conn.execute("INSERT INTO events (persona, chat_id, kind, payload, created_at) VALUES (?, ?, ?, ?, ?)",
+                         (row["persona"], row["chat_id"], kind, json.dumps({kind: row["id"]}), time.time()))
         conn.commit()
     finally:
         conn.close()
+
+
+def payment_applied(payment: dict, tell_client: bool) -> None:
+    _applied("payments", "payment", payment, tell_client)
 
 
 def final_payment_confirmed(order: dict) -> bool:
@@ -1875,3 +1922,80 @@ def arrived_before(payments: list[dict], orders: list[dict], before: int | None 
     """Сколько из этих денег уже пришло частями (решения «Пришла другая сумма»)."""
     return sum(p["amount"] or 0 for p in payments
                if p["decision"] == "part" and (before is None or p["id"] < before) and same_due(p["orders"], orders))
+
+
+# ---- Вопросы команде (issues.md #114) --------------------------------------------------------------
+_QUESTION_COLUMNS = ("id, persona, chat_id, order_id, audience, kind, text, words, payload, created_at, decision, answer, amount, "
+                     "decided_by, decided_at, applied_at, notify_count, last_notified_at, muted, cards")
+_QUESTION_JSON = ("payload", "cards")
+
+
+def _questions_where(where: str, params: tuple = ()) -> list[dict]:
+    out = []
+    for r in _query(f"SELECT {_QUESTION_COLUMNS} FROM questions WHERE {where} ORDER BY id", params):
+        row = dict(zip(_QUESTION_COLUMNS.split(", "), r))
+        out.append({**row, **{k: json.loads(row[k]) for k in _QUESTION_JSON}})
+    return out
+
+
+def add_question(persona: str, chat_id: int, order_id: str | None, kind: str, text: str, words: str = "",
+                 payload: dict | None = None, audience: str = "admin") -> int:
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            "INSERT INTO questions (persona, chat_id, order_id, audience, kind, text, words, payload, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (persona, chat_id, order_id, audience, kind, text, words, json.dumps(payload or {}, ensure_ascii=False),
+             time.strftime("%Y-%m-%d %H:%M:%S")))
+        conn.commit()
+        return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def get_question(question_id: int) -> dict | None:
+    return next(iter(_questions_where("id=?", (question_id,))), None)
+
+
+def chat_questions(persona: str, chat_id: int) -> list[dict]:
+    return _questions_where("persona=? AND chat_id=?", (persona, chat_id))
+
+
+def open_questions(audience: str | None = None) -> list[dict]:
+    return _questions_where("decision IS NULL" + (" AND audience=?" if audience else ""), (audience,) if audience else ())
+
+
+def questions_to_apply(persona: str) -> list[dict]:
+    return _questions_where("persona=? AND decision IS NOT NULL AND applied_at IS NULL", (persona,))
+
+
+def update_question(question_id: int, **fields) -> None:
+    allowed = {"text", "words", "payload", "notify_count", "last_notified_at", "muted", "cards"}
+    if set(fields) - allowed:
+        raise TypeError(f"update_question(): {set(fields) - allowed}")
+    values = [json.dumps(v, ensure_ascii=False) if k in _QUESTION_JSON else v for k, v in fields.items()]
+    _execute(f"UPDATE questions SET {', '.join(f'{k}=?' for k in fields)} WHERE id=?", (*values, question_id))
+
+
+def decide_question(question_id: int, decision: str, by: int | None = None, answer: str | None = None,
+                    amount: int | None = None, applied: bool = False) -> bool:
+    """False — уже решено. applied — выполнять и рассказывать клиенту нечего."""
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    return _execute("UPDATE questions SET decision=?, answer=?, amount=?, decided_by=?, decided_at=?, applied_at=? "
+                    "WHERE id=? AND decision IS NULL", (decision, answer, amount, by, now, now if applied else None, question_id)) > 0
+
+
+def question_applied(question: dict, tell_client: bool) -> None:
+    _applied("questions", "question", question, tell_client)
+
+
+def add_rule(text: str, admin_id: int) -> None:
+    _execute("INSERT INTO rules (text, created_by, created_at) VALUES (?, ?, ?)", (text, admin_id, time.strftime("%Y-%m-%d %H:%M:%S")))
+
+
+def rules() -> list[tuple[int, str]]:
+    return [tuple(r) for r in _query("SELECT id, text FROM rules WHERE removed_at IS NULL ORDER BY id")]
+
+
+def remove_rule(rule_id: int) -> None:
+    _execute("UPDATE rules SET removed_at=? WHERE id=?", (time.strftime("%Y-%m-%d %H:%M:%S"), rule_id))

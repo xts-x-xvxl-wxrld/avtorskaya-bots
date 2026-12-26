@@ -1,0 +1,398 @@
+"""Вопросы команде вместо пауз, изменения оплаченной работы, отрывок, правила (issues.md #114).
+
+Запуск:  python -m unittest discover -s tests -v
+"""
+import os
+import sys
+import tempfile
+import unittest
+from datetime import date, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from bot import agent, control_bot, db, one_loop, scheduler  # noqa: E402
+from test_inbox import ADMIN, Queue  # noqa: E402
+from test_multi_order_agent import CHAT, COURSE  # noqa: E402
+from test_one_loop import PAY, act, says  # noqa: E402
+from test_submit_button import FakeCallbackEvent, FakeTelegramClient, _button_data, _StopLoop  # noqa: E402
+from test_tool_skip_guards import text_resp, tool_resp  # noqa: E402
+
+WRITER = 11
+FAR = (date.today() + timedelta(days=60)).isoformat()
+SOON = (date.today() + timedelta(days=4)).isoformat()
+
+
+def ask(why, question="вопрос", order=1):
+    return tool_resp("ask_team", {"why": why, "question": question, "order": order})
+
+
+class Team(Queue):
+    """Клиент пишет в очередь, админ и исполнитель нажимают настоящие кнопки бота команды."""
+    def setUp(self):
+        super().setUp()
+        self.files = []
+
+        async def send_file(chat_id, paths, **_):
+            self.files.append([Path(p).name for p in paths])
+            return SimpleNamespace(id=1)
+        self.client.send_file = send_file
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        roles = {ADMIN: "admin", WRITER: "worker"}
+        for patcher in (mock.patch.dict(os.environ, {"CONTROL_BOT_TOKEN": "t", "API_ID": "1", "API_HASH": "h"}),
+                        mock.patch.object(control_bot, "TelegramClient", FakeTelegramClient),
+                        mock.patch.object(control_bot, "_admin_ids", return_value={ADMIN}),
+                        mock.patch.object(control_bot, "_worker_ids", return_value={WRITER}),
+                        mock.patch.object(control_bot, "_role_for", side_effect=roles.get),
+                        mock.patch.object(control_bot, "_display_name", mock.AsyncMock(return_value="Админ"))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        with self.assertRaises(_StopLoop):
+            control_bot.run_control_bot()
+        self.bot = FakeTelegramClient.last
+        self.catch = self.bot.handler("_catch_pending_admin_input")[1]
+
+    def work(self, status="in_progress", **extra):
+        self.course(status, **{"claimed_by": WRITER, "prepaid_amount": 3500, "broadcast_sent": True, **extra})
+        db.save_order_state("A", collected={**COURSE, "deadline": FAR})
+
+    async def tap(self, action, sender=ADMIN, question=None):
+        builder, handler = self.bot.handler("_cb_ask")
+        question = question or db.open_questions()[-1]["id"]
+        event = FakeCallbackEvent(builder, f"ask:{action}:{question}", sender)
+        await handler(event)
+        return event
+
+    async def type(self, text, sender=ADMIN):
+        said = []
+
+        async def respond(text, buttons=None):
+            said.append((text, buttons))
+        await self.catch(SimpleNamespace(sender_id=sender, raw_text=text, respond=respond, message=SimpleNamespace(grouped_id=None, file=None)))
+        return said
+
+    async def client_writes(self, text, *responses):
+        self.sent.clear()
+        await self.write(text)
+        return await self.tick(*responses)
+
+    async def news(self, *responses):
+        self.sent.clear()
+        return await self.tick(*responses)
+
+
+class Questions(Team):
+    async def asked_for_money(self, status="in_progress"):
+        self.work(status)
+        await self.client_writes("верните деньги", ask("money_back", "Клиент просит возврат"), text_resp("Узнаю и напишу"), says(comes_back=True))
+
+    async def test_card_reaches_the_admin_and_the_answer_reaches_the_client(self):
+        await self.asked_for_money()
+        await control_bot._notify_questions(self.bot)
+        self.assertEqual([to for to, *_ in self.bot.sent], [ADMIN])
+        card = self.bot.sent[0][1]
+        for part in ("Клиент просит вернуть деньги", "Клиент заплатил: 3500 ₽", "верните деньги", COURSE["topic"]):
+            self.assertIn(part, card)
+        await self.tap("text")
+        said = await self.type("вернём половину, 1750, завтра")
+        self.assertIn("Ирина напишет клиенту", said[0][0])
+        session = await self.news(text_resp("Вернём 1750 ₽ завтра"), says(agreed_to="none"))
+        self.assertEqual((self.sent, self.open(), self.asked(), session["paused"]), (["Вернём 1750 ₽ завтра"], [], [], 0))
+        self.assertIn("вернём половину, 1750, завтра", self.state_text(-2))
+        self.assertIn("[Разрешено]", self.state_text(-1), "проверка знает, что это разрешила команда")
+
+    async def test_second_question_about_the_same_joins_the_first(self):
+        await self.asked_for_money()
+        await self.client_writes("так что с деньгами", ask("money_back", "снова"), text_resp("Ещё узнаю"), says(comes_back=True))
+        self.assertEqual(self.asked(), ["money_back"])
+        self.assertIn("верните деньги / так что с деньгами", db.open_questions()[0]["words"])
+
+    async def test_refund_closes_the_order_only_after_the_second_tap(self):
+        await self.asked_for_money()
+        first = await self.tap("refunded")
+        self.assertIn("уже переведены?", first.edits[0][0])
+        self.assertEqual(self.asked(), ["money_back"])
+        await self.tap("refunded!")
+        await self.news(text_resp("Деньги вернули, заказ закрыли"), says(cancelled=True))
+        self.assertEqual((db.get_order("A")["status"], len(self.sent)), ("cancelled", 1))
+        await control_bot._notify_questions(self.bot)
+        to, text = self.bot.sent[-1][:2]
+        self.assertEqual(to, WRITER)
+        self.assertIn("работу по нему остановите", text)
+
+    async def test_refusal(self):
+        await self.asked_for_money()
+        await self.tap("refuse")
+        await self.news(text_resp("Вернуть не получится, работа уже пишется"), says(payment_noted=True))
+        self.assertIn("исключения нет", self.state_text(-2))
+        self.assertEqual(len(self.sent), 1)
+        await self.client_writes("алло", text_resp("Я на связи"), says())
+        self.assertIn("о том же второй раз не спрашивай", self.state_text(-2))
+
+    async def test_admin_writes_himself(self):
+        await self.asked_for_money()
+        await self.tap("self")
+        self.assertTrue(db.get_session("irina", CHAT)["paused"])
+        self.assertEqual((self.asked(), self.open()), ([], []))
+
+    async def test_second_admin_and_strangers(self):
+        await self.asked_for_money()
+        question = db.open_questions()[0]["id"]
+        self.assertEqual((await self.tap("refunded!", WRITER)).answers, [("Нет доступа.", True)])
+        await self.tap("refuse")
+        self.assertIn("Уже решено", (await self.tap("refunded!", question=question)).answers[0][0])
+
+    async def test_nothing_paid_nothing_to_return(self):
+        self.course()
+        await self.client_writes("верните деньги", ask("money_back"), text_resp("Вы пока ничего не платили"), says())
+        self.assertEqual((self.asked(), len(self.sent)), ([], 1))
+
+    async def test_silence_reminder_waits_for_the_answer(self):
+        self.course()
+        db.add_question("irina", CHAT, "A", "other", "?")
+        db.save_order_state("A", nudged_at=None)
+        with mock.patch.object(scheduler, "_hours_since", return_value=99):
+            await scheduler.check_silence(self.client, "irina", "Ирина")
+        self.assertEqual(self.sent, [])
+
+    def test_reminders_do_not_come_at_night(self):
+        q = {"kind": "price", "notify_count": 0, "muted": 0, "last_notified_at": None}
+        self.assertTrue(control_bot._ask_is_due(q, 3), "первая карточка — сразу")
+        q["notify_count"] = 1
+        self.assertEqual([control_bot._ask_is_due(q, h) for h in (3, 8, 12, 23)], [False, False, True, False])
+        self.assertTrue(control_bot._ask_is_due({**q, "kind": "money_back"}, 3))
+        with mock.patch.object(control_bot, "_minutes_since", return_value=60):
+            self.assertTrue(control_bot._ask_is_due(q, 12))
+            self.assertFalse(control_bot._ask_is_due({**q, "notify_count": 2}, 12))
+        self.assertFalse(control_bot._ask_is_due({**q, "muted": 1}, 12))
+
+    async def test_question_is_in_the_queue_of_decisions(self):
+        await self.asked_for_money()
+        item = control_bot._cat_queue_fetch(ADMIN)[0]
+        self.assertIn("вернуть деньги", control_bot._queue_card(item, "admin", {})[0])
+
+
+class PriceByAdmin(Team):
+    async def test_price_is_named_and_never_counted_again(self):
+        self.order("A", {**COURSE, "work_type": "научная статья"}, "collecting", focus="A")
+        await self.client_writes("сколько?", act("count_price"), text_resp("Узнаю цену и напишу"), says(comes_back=True))
+        await self.tap("price")
+        self.assertIn("числом", (await self.type("недорого"))[0][0])
+        await self.type("6 000 ₽")
+        session = await self.news(text_resp("Стоимость 6000 ₽, предоплата 3000 ₽"), says())
+        self.assertEqual((session["status"], session["price"]), ("quoted", 6000))
+        await self.client_writes("дорого, скидку", act("offer_discount", "скидку"), text_resp("Скидки на эту работу нет"), says())
+        await self.client_writes("ладно", act("request_prepayment", "ладно"), text_resp(PAY.replace("3500", "3000")), says())
+        order = db.get_order("A")
+        self.assertEqual((order["status"], order["price"], order["prepaid_amount"], len(self.sent)), ("awaiting_prepayment", 6000, 3000, 1))
+
+    async def test_paid_work_cannot_cost_less_than_was_paid(self):
+        self.work()
+        question = db.add_question("irina", CHAT, "A", "other", "?")
+        await self.tap("price", question=question)
+        self.assertIn("не может быть меньше", (await self.type("3000"))[0][0])
+        await self.type("9000")
+        await self.news(text_resp("Полная цена 9000 ₽, доплатить 5500 ₽, когда будет готова"), says())
+        self.assertEqual((db.get_order("A")["status"], db.get_order("A")["price"], len(self.sent)), ("in_progress", 9000, 1))
+
+    async def test_money_for_an_order_that_does_not_wait_for_it(self):
+        self.course("cancelled")
+        pay = act("payment_sent", "перевела")
+        await self.client_writes("перевела", pay, pay, text_resp("Проверю и напишу"), says(comes_back=True))
+        self.assertEqual((self.asked(), self.claims()), (["payment"], []))
+        await self.tap("yes")
+        await self.news(text_resp("Деньги пришли. Продолжаем заказ или вернуть их?"), says(payment_noted=True))
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("Узнай, чего он хочет", self.state_text(-2))
+        self.assertEqual(db.get_order("A")["status"], "cancelled")
+
+    async def test_corrections_after_the_guarantee(self):
+        self.work("completed", delivered_at="2020-01-01 10:00:00")
+        fix = act("request_correction", "исправьте выводы", text="исправить выводы")
+        await self.client_writes("исправьте выводы", fix, ask("guarantee"), text_resp("Узнаю и напишу"), says(comes_back=True))
+        self.assertEqual((self.asked(), db.get_order("A")["status"]), (["guarantee"], "completed"))
+        await self.tap("yes")
+        await self.news(fix, text_resp("Исправим бесплатно, замечания передала"), says(passed_to_writer=True))
+        self.assertEqual((db.get_order("A")["status"], len(self.sent)), ("revision_requested", 1))
+
+    async def test_paid_corrections_become_a_small_order(self):
+        self.work("completed", delivered_at="2020-01-01 10:00:00")
+        await self.client_writes("исправьте выводы", ask("guarantee"), text_resp("Узнаю и напишу"), says(comes_back=True))
+        await self.tap("price")
+        await self.type("1500")
+        await self.news(text_resp("Доработка стоит 1500 ₽, предоплата 750 ₽"), says())
+        self.assertEqual(sorted((o["status"], o["price"]) for o in db.list_chat_orders("irina", CHAT)), [("completed", 7000), ("quoted", 1500)])
+        self.assertEqual(len(self.sent), 1)
+
+
+class PaidWork(Team):
+    """A–C владельца, 2026-12-26: доплату считает код, соглашается клиент, срок подтверждает исполнитель."""
+    def result(self):
+        return self.results(db.get_session("irina", CHAT))[0][1]
+
+    async def test_more_pages(self):
+        self.work()
+        more = act("save_details", "50 страниц", page_count=50)
+        await self.client_writes("надо 50 страниц", more, text_resp("Это плюс 1000 ₽ к доплате, согласны?"), says())
+        self.assertEqual((self.result()["extra"], db.get_order("A")["price"], len(self.sent)), (1000, 7000, 1))
+        await self.client_writes("да", act("save_details", "да", page_count=50, agreed=True), text_resp("Записала"), says(order_changed=True))
+        order = db.get_order("A")
+        self.assertEqual((order["price"], order["prepaid_amount"], str(order["collected"]["page_count"])), (8000, 3500, "50"))
+        await control_bot._notify_questions(self.bot)
+        to, text = self.bot.sent[-1][:2]
+        self.assertEqual(to, WRITER)
+        self.assertIn("объём (страниц): 50", text)
+        self.assertNotIn("₽", text)
+        self.assertEqual(db.open_questions(), [], "исполнителю сказали один раз")
+
+    async def test_no_change_without_a_named_sum(self):
+        self.work()
+        await self.client_writes("давайте 50 страниц, согласна на всё", act("save_details", "согласна на всё", page_count=50, agreed=True),
+                                 text_resp("Это плюс 1000 ₽, подходит?"), says())
+        self.assertEqual((self.result()["not_changed"], db.get_order("A")["price"]), (True, 7000))
+
+    async def test_five_pages_more_are_free_and_fewer_are_not_a_refund(self):
+        self.work()
+        await self.client_writes("45 страниц", act("save_details", "45 страниц", page_count=45), text_resp("Записала"), says(order_changed=True))
+        self.assertEqual((self.result()["extra"], str(db.get_order("A")["collected"]["page_count"])), (0, "45"))
+        await self.client_writes("нет, 60", act("save_details", "нет, 60", page_count=60), text_resp("Плюс 3000 ₽"), says())
+        db.save_order_state("A", price=10000, collected={**COURSE, "deadline": FAR, "page_count": "60"})
+        await self.client_writes("хватит 40", act("save_details", "хватит 40", page_count=40), text_resp("Так и оставим?"), says())
+        self.assertIn("ask_team", self.result()["error"])
+
+    async def test_topic(self):
+        change = act("save_details", "тему на рекламу", topic="Реклама в соцсетях")
+        self.work(claimed_by=None)
+        await self.client_writes("поменяйте тему на рекламу", act("save_details", "поменяйте тему", topic="Реклама в соцсетях"), text_resp("Поменяла"), says())
+        self.assertEqual((db.get_order("A")["collected"]["topic"], db.get_order("A")["price"]), ("Реклама в соцсетях", 7000))
+        self.work()
+        await self.client_writes("другую тему на рекламу", change, text_resp("Это будет отдельный заказ"), says())
+        self.assertIn("open_order", self.result()["error"])
+        self.assertEqual(db.get_order("A")["collected"]["topic"], COURSE["topic"])
+
+    async def sooner(self):
+        self.work()
+        await self.client_writes("нужно раньше", act("save_details", "нужно раньше", deadline=SOON), text_resp("Плюс 2100 ₽ за срочность, согласны?"), says())
+        self.assertEqual((self.result()["extra"], self.asked("writer")), (2100, []))
+        await self.client_writes("согласна", act("save_details", "согласна", deadline=SOON, agreed=True), text_resp("Узнаю и напишу"), says(comes_back=True))
+        self.assertEqual((self.asked("writer"), db.get_order("A")["collected"]["deadline"], db.get_order("A")["price"]), (["deadline"], FAR, 7000))
+        await control_bot._notify_questions(self.bot)
+        to, text = self.bot.sent[-1][:2]
+        self.assertEqual(to, WRITER)
+        for hidden in ("₽", "client", "2100"):
+            self.assertNotIn(hidden, text)
+
+    async def test_earlier_deadline_when_the_writer_can(self):
+        await self.sooner()
+        await self.tap("yes", WRITER)
+        await self.news(text_resp("Успеваем, доплата 2100 ₽ в конце"), says())
+        order = db.get_order("A")
+        self.assertEqual((order["collected"]["deadline"], order["price"], len(self.sent)), (SOON, 9100, 1))
+
+    async def test_earlier_deadline_when_the_writer_cannot(self):
+        await self.sooner()
+        await self.tap("no", WRITER)
+        await self.news(text_resp("К этому сроку не успеем, остаётся прежний"), says())
+        order = db.get_order("A")
+        self.assertEqual((order["collected"]["deadline"], order["price"], len(self.sent)), (FAR, 7000, 1))
+        self.assertIn("не успевает", self.state_text(-2))
+
+    async def test_price_does_not_grow_because_time_has_passed(self):
+        """Срочность считается со дня заказа: иначе лишние страницы за неделю до срока стоили бы ещё и 30%."""
+        self.work(order_started_at=(date.today() - timedelta(days=20)).isoformat() + " 10:00:00")
+        db.save_order_state("A", collected={**COURSE, "deadline": SOON})
+        await self.client_writes("50 страниц", act("save_details", "50 страниц", page_count=50), text_resp("Плюс 1000 ₽"), says())
+        self.assertEqual(self.result()["extra"], 1000)
+
+    async def test_written_work_does_not_change(self):
+        for status, extra in (("in_progress", {"delivered_at": "2026-12-20 10:00:00"}), ("awaiting_final_payment", {}), ("completed", {})):
+            with self.subTest(status):
+                self.work(status, **extra)
+                await self.client_writes("50 страниц", act("save_details", "50 страниц", page_count=50), text_resp("Это отдельный заказ"), says())
+                self.assertIn("open_order", self.result()["error"])
+
+
+    async def test_wishes_for_work_nobody_has_taken_yet(self):
+        self.work(claimed_by=None)
+        await self.client_writes("исправьте введение", act("request_correction", "исправьте введение", text="введение"), text_resp("Записала"), says())
+        self.assertIn("wishes", self.result()["error"])
+        self.assertIn("вместе с заказом", one_loop.Turn._writer_note({"status": "in_progress", "collected": COURSE}, {}))
+
+    async def test_same_work_is_not_opened_twice(self):
+        self.course()
+        again = tool_resp("open_order", {"client_words": "ту же курсовую", "work_type": "курсовая", "topic": COURSE["topic"]})
+        await self.client_writes("давайте ту же курсовую", again, text_resp("Она уже оформлена"), says())
+        self.assertIn("уже оформляется", self.result()["error"])
+        self.assertEqual(len(db.list_chat_orders("irina", CHAT)), 1)
+
+
+class Preview(Team):
+    async def test_ready_preview_goes_after_her_words(self):
+        path = self.tmp / "part.pdf"
+        path.write_bytes(b"x")
+        self.work("awaiting_final_payment", preview_paths=[str(path)])
+        await self.client_writes("можно кусочек для научрука?", act("send_preview"), text_resp("Конечно, вот отрывок"), says())
+        self.assertEqual((self.sent, self.files, self.asked()), (["Конечно, вот отрывок"], [["part.pdf"]], []))
+
+    async def test_missing_preview_is_asked_for(self):
+        self.work("awaiting_final_payment")
+        await self.client_writes("можно кусочек?", act("send_preview"), text_resp("Подготовлю и пришлю"), says(comes_back=True))
+        path = self.tmp / "part.pdf"
+        path.write_bytes(b"x")
+        await self.tap("file")
+        with mock.patch.object(control_bot, "_store_files", mock.AsyncMock(return_value=([str(path)], None))):
+            await self.type("")
+        await self.news(act("send_preview"), text_resp("Вот отрывок"), says())
+        self.assertEqual((self.sent, self.files, db.get_order("A")["status"]), (["Вот отрывок"], [["part.pdf"]], "awaiting_final_payment"))
+
+    async def test_failed_sending_is_not_lost(self):
+        path = self.tmp / "part.pdf"
+        path.write_bytes(b"x")
+        self.work("awaiting_final_payment", preview_paths=[str(path)])
+        self.client.send_file = mock.AsyncMock(side_effect=OSError)
+        with self.assertLogs("bot.one_loop", "ERROR"):
+            await self.client_writes("можно кусочек?", act("send_preview"), text_resp("Вот отрывок"), says())
+        self.assertEqual((self.asked(), self.open()), (["preview"], []))
+
+
+class Rules(Team):
+    async def test_answer_becomes_a_rule_for_everybody(self):
+        self.work()
+        await self.client_writes("а чай дарите?", ask("other"), ask("other"), text_resp("Узнаю"), says(comes_back=True))
+        question = db.open_questions()[0]["id"]
+        await self.tap("text")
+        said = await self.type("чай не дарим")
+        self.assertIn(f"ask:rule:{question}".encode(), _button_data(said[0][1]))
+        await self.tap("rule", question=question)
+        await self.type("Подарков к заказам нет")
+        self.assertEqual([text for _, text in db.rules()], ["Подарков к заказам нет"])
+        self.course()
+        await self.client_writes("а подарок?", text_resp("Подарков нет"), says())
+        self.assertIn("1) Подарков к заказам нет", self.state_text(-2))
+        self.assertNotIn("Подарков к заказам нет", self.seen_messages[-2][0]["content"], "системный промпт не меняется: он в кэше")
+        db.remove_rule(db.rules()[0][0])
+        self.assertEqual(db.rules(), [])
+
+
+class OldDatabase(unittest.TestCase):
+    def test_new_tables_and_columns_appear_by_themselves(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, mock.patch.object(db, "DB_PATH", Path(tmp) / "bot.db"):
+            db.save_session("irina", 5, messages=[], collected=COURSE, greeted=True, done=False, order_id="X", status="in_progress", saved=True, price=7000)
+            conn = sqlite3.connect(db.DB_PATH)
+            for sql in ("DROP TABLE questions", "DROP TABLE rules", "ALTER TABLE active_orders DROP COLUMN admin_price", "ALTER TABLE active_orders DROP COLUMN preview_paths"):
+                conn.execute(sql)
+            conn.commit()
+            conn.close()
+            order = db.get_order("X")
+            self.assertEqual((order["price"], order["admin_price"], order["preview_paths"]), (7000, None, []))
+            self.assertEqual((db.open_questions(), db.rules()), ([], []))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -60,10 +60,13 @@ class Harness(MultiHarness):
         for payment in db.payments_to_apply("irina"):
             await inbox.apply_payment("irina", "Ирина", payment)
 
+    def asked(self, audience="admin"):
+        """О чём спросили команду и ещё не ответили."""
+        return [q["kind"] for q in db.open_questions(audience)]
+
     def assertSilent(self, event, session):
-        self.assertEqual(event.sent, [])
-        self.assertTrue(session["paused"])
-        self.assertIn("Клиенту НИЧЕГО не отправлено", session["escalation_reason"])
+        """Ответ не ушёл, чат не остановлен: очередь попробует ещё раз (test_inbox)."""
+        self.assertEqual((event.sent, session["paused"]), ([], 0))
 
 
 class Switch(Harness):
@@ -139,15 +142,13 @@ class Conversation(Harness):
 
 class Price(Harness):
     async def test_prices_missing_from_the_price_list_are_for_a_person(self):
-        for work, originality, expected in (("научная статья", "70%", True), ("отчёт по практике", "70%", True), ("реферат", "85%", True),
+        for work, originality, expected in (("научная статья", "70%", True), ("глава к курсовой", "70%", True), ("отчёт по практике", "70%", True), ("реферат", "85%", True),
                                             ("реферат", "80%", False), ("курсовая", "90%", False), ("эссе", "95%", False)):
             with self.subTest(work=work, originality=originality):
                 self.assertEqual(one_loop.person_names_price({"work_type": work, "originality": originality}), expected)
         self.order("A", {**COURSE, "work_type": "научная статья"}, "collecting", focus="A")
-        _, session = await self.run_turn("сколько?", act("count_price"), tool_resp("call_person", {"reason": "цена статьи"}),
-                                         text_resp("Разберусь и вернусь к Вам с ответом"), says(comes_back=True))
-        self.assertIsNone(session["price"])
-        self.assertTrue(session["paused"])
+        event, session = await self.run_turn("сколько?", act("count_price"), text_resp("Узнаю цену и напишу"), says(comes_back=True))
+        self.assertEqual((session["price"], session["paused"], self.asked(), len(event.sent)), (None, 0, ["price"], 1))
 
     async def test_no_originality_needed_has_its_own_price(self):
         self.order("A", {k: v for k, v in COURSE.items() if k != "originality"}, "collecting", focus="A")
@@ -170,35 +171,31 @@ class Price(Harness):
     async def test_nothing_to_show_before_the_work_is_ready(self):
         """Просьба посмотреть часть до предоплаты ставила чат на паузу (сравнение 2026-12-26)."""
         self.course()
-        event, session = await self.run_turn("можно сначала кусочек?", tool_resp("call_person", {"why": "show_part", "reason": "часть"}),
-                                             text_resp("Когда будет готова, часть покажем до доплаты"), says())
-        self.assertEqual((len(event.sent), session["paused"]), (1, False))
-        self.course("awaiting_final_payment", prepaid_amount=3500)
-        _, session = await self.run_turn("можно кусочек?", tool_resp("call_person", {"why": "show_part", "reason": "часть"}),
-                                         text_resp("Уточню и вернусь к Вам"), says(comes_back=True))
-        self.assertTrue(session["paused"])
+        for status, error in (("quoted", "только у готовой"), ("in_progress", "ещё пишется")):
+            with self.subTest(status):
+                self.course(status, prepaid_amount=3500)
+                event, session = await self.run_turn("можно сначала кусочек?", act("send_preview"), text_resp("Когда будет готова, покажу до доплаты"), says())
+                self.assertIn(error, self.results(session)[0][1]["error"])
+                self.assertEqual((len(event.sent), self.asked()), (1, []))
 
-    async def test_person_for_insisting_is_asked_twice(self):
-        """Вторую, другую просьбу об оплате она отдавала человеку вместо отказа (сравнение 2026-12-26)."""
+    async def test_insisting_is_not_a_reason_to_ask(self):
+        """Решение владельца 2026-12-26: сколько бы клиент ни настаивал, она отказывает сама и никого не предлагает."""
+        self.assertNotIn("insists", one_loop.WHY)
         self.course()
-        call = {"why": "insists", "reason": "хочет 30%"}
-        _, session = await self.run_turn("а если 30%?", tool_resp("call_person", call), text_resp("Предоплата только 3500 ₽"), says())
-        self.assertFalse(session["paused"])
-        _, session = await self.run_turn("спросите руководителя", tool_resp("call_person", call), tool_resp("call_person", call),
-                                         text_resp("Уточню и вернусь к Вам"), says(comes_back=True))
-        self.assertTrue(session["paused"])
+        call = tool_resp("ask_team", {"why": "other", "question": "хочет 30%"})
+        event, session = await self.run_turn("позовите менеджера!", call, text_resp("Передам менеджеру"), says(),
+                                             text_resp("Предоплата только 3500 ₽, помочь могу я"), says())
+        self.assertIn("отклони сама", self.results(session)[0][1]["error"])
+        self.assertEqual((event.sent, self.asked()), (["Предоплата только 3500 ₽, помочь могу я"], []))
 
     async def test_client_hears_that_somebody_looks_into_it(self):
-        """Позвала человека, а клиенту отказала: он не знал, что ответа надо ждать (сравнение 2026-12-26)."""
-        self.course()
-        call = tool_resp("call_person", {"why": "other", "reason": "другие условия"})
-        event, session = await self.run_turn("спросите у начальства", call, text_resp("Изменить условия не получится"), says(),
-                                             text_resp("Уточню и вернусь к Вам с ответом"), says(comes_back=True))
-        self.assertEqual(event.sent, ["Уточню и вернусь к Вам с ответом"])
-        self.assertTrue(session["paused"])
-        self.course()
-        event, _ = await self.run_turn("спросите у начальства", call, text_resp("Не получится"), says(), text_resp("Передала вопрос"), says())
-        self.assertEqual(event.sent, ["Передала вопрос"], "второй раз из-за этого не задерживаем")
+        """Спросила команду, а клиенту отказала: он не знал, что ответа надо ждать (сравнение 2026-12-26). Подсказка — один раз."""
+        call = tool_resp("ask_team", {"why": "money_back", "question": "возврат"})
+        for answers, sent in (((text_resp("Вернуть не получится"), says(), text_resp("Узнаю и напишу"), says(comes_back=True)), "Узнаю и напишу"),
+                              ((text_resp("Не получится"), says(), text_resp("Хорошо"), says()), "Хорошо")):
+            self.course("in_progress", prepaid_amount=3500)
+            event, session = await self.run_turn("верните деньги", call, *answers)
+            self.assertEqual((event.sent, session["paused"], self.asked()), ([sent], 0, ["money_back"]))
 
     async def test_unpaid_order_is_not_in_progress(self):
         self.course()
@@ -216,7 +213,8 @@ class Price(Harness):
     async def test_discount_question_before_the_price_is_not_for_a_person(self):
         self.order("A", COURSE, "collecting", focus="A")
         _, session = await self.run_turn("а скидки есть?", act("offer_discount", "а скидки есть?"), text_resp("За друга — 1000 ₽"), says())
-        self.assertIn("Человека не зови", self.results(session)[0][1]["error"])
+        self.assertIn("только когда цена названа", self.results(session)[0][1]["error"])
+        self.assertEqual(self.asked(), [])
 
     async def test_originality_service_is_kept_and_does_not_change_the_price(self):
         self.order("A", {k: v for k, v in COURSE.items() if k != "originality"}, "collecting", focus="A")
@@ -246,7 +244,7 @@ class Price(Harness):
 
     async def test_counted_price_must_be_told(self):
         self.order("A", COURSE, "collecting", focus="A")
-        event, _ = await self.run_turn("сколько?", act("count_price"), text_resp("Всё посчитала"), text_resp("Стоимость 7000 ₽"), says())
+        event, _ = await self.run_turn("сколько?", act("count_price"), text_resp("Всё посчитала"), says(), text_resp("Стоимость 7000 ₽"), says())
         self.assertEqual(event.sent, ["Стоимость 7000 ₽"])
 
     async def test_a_sum_that_looks_like_a_year(self):
@@ -306,7 +304,7 @@ class ChangeAndCancel(Harness):
         await self.run_turn("перевела", act("payment_sent", "перевела"), text_resp("Проверяем поступление"), says())
         await self.decide("part", 1000)
         _, session = await self.run_turn("отмените", act("cancel_order", "отмените"), text_resp("Минуту"), says())
-        self.assertIn("call_person", self.results(session)[0][1]["error"])
+        self.assertIn("ask_team", self.results(session)[0][1]["error"])
 
     async def test_denied_transfer_does_not_lock_the_order(self):
         self.waiting()
@@ -314,7 +312,7 @@ class ChangeAndCancel(Harness):
                                          text_resp("Точно отменяем?"), says())
         self.assertEqual(self.results(session)[0][1].get("ask_client"), "точно ли отменяем")
 
-    async def test_paid_order_is_not_changed(self):
+    async def test_new_chapter_does_not_slip_into_paid_work_as_a_wish(self):
         self.course("in_progress", prepaid_amount=3500)
         _, session = await self.run_turn("добавьте главу", act("save_details", "добавьте главу", wishes="ещё глава"), text_resp("Минуту"), says())
         self.assertNotIn("wishes", session["collected"])
@@ -371,7 +369,7 @@ class Payment(Harness):
     async def test_nothing_to_pay_is_not_a_claim(self):
         self.course("in_progress", prepaid_amount=3500)
         _, session = await self.run_turn("перевела", act("payment_sent", "перевела"), text_resp("Минуту"), says())
-        self.assertIn("не ждёт оплаты", self.results(session)[0][1]["error"])
+        self.assertIn("уже оплачен", self.results(session)[0][1]["error"])
         self.assertEqual(self.claims(), [])
 
     async def test_after_a_part_she_names_the_rest(self):
@@ -392,14 +390,35 @@ class Payment(Harness):
 
 
 class ReplyCheck(Harness):
-    async def test_lies_are_blocked_and_nothing_is_sent_after_three(self):
-        cases = {"payment_noted": True, "discount": True, "cancelled": True, "passed_to_writer": True, "comes_back": True,
-                 "agreed_to": "pay_less_or_later", "ready_date": "2027-01-05"}
-        for key, value in cases.items():
+    async def test_false_money_words_never_go_out(self):
+        cases = {"payment_noted": [True], "discount": [True], "agreed_to": [c for c in one_loop.CONDITIONS if c != "free_scope"]}
+        for key, value in ((k, v) for k, values in cases.items() for v in values):
+            with self.subTest(key, value=value):
+                self.course(history=[])
+                event, session = await self.run_turn("вопрос", *[r for _ in range(6) for r in (text_resp("Ответ"), says(**{key: value}))])
+                self.assertSilent(event, session)
+
+    async def test_after_three_bad_answers_she_starts_afresh(self):
+        self.course(history=[])
+        bad = [r for _ in range(3) for r in (text_resp("Сделаю скидку"), says(discount=True))]
+        event, _ = await self.run_turn("скидку!", *bad, text_resp("Цена 7000 ₽"), says())
+        self.assertEqual(event.sent, ["Цена 7000 ₽"])
+        self.assertNotIn("Сделаю скидку", str(self.seen_messages[-2]), "неудачные варианты забыты")
+        self.assertIn("скидка есть, а её нет", self.seen_messages[-2][-1]["content"])
+
+    async def test_the_rest_is_a_hint_she_may_ignore(self):
+        for key, value in {"cancelled": True, "passed_to_writer": True, "comes_back": True, "agreed_to": "free_scope",
+                           "ready_date": "2027-01-05"}.items():
             with self.subTest(key):
                 self.course(history=[])
-                event, session = await self.run_turn("вопрос", *[r for _ in range(3) for r in (text_resp("Ответ"), says(**{key: value}))])
-                self.assertSilent(event, session)
+                event, _ = await self.run_turn("вопрос", *[r for _ in range(2) for r in (text_resp("Ответ"), says(**{key: value}))])
+                self.assertEqual(event.sent, ["Ответ"])
+        self.assertEqual(self.asked(), ["promise"], "обещание вернуться без вопроса команде становится вопросом")
+
+    async def test_clients_own_sum_can_be_repeated(self):
+        self.course()
+        event, _ = await self.run_turn("давайте за 5000", text_resp("За 5000 ₽ не получится, цена 7000 ₽"), says())
+        self.assertEqual(len(event.sent), 1)
 
     async def test_true_words_pass(self):
         self.course("in_progress", prepaid_amount=3500)
@@ -416,18 +435,19 @@ class ReplyCheck(Harness):
         event, session = await self.run_turn("спасибо", text_resp("Пожалуйста"))     # на проверке «модель» падает
         self.assertEqual((event.sent, session["paused"]), (["Пожалуйста"], 0))
 
-    async def test_no_model_means_an_alert_not_a_promise(self):
+    async def test_no_model_means_silence_and_another_try(self):
         self.course()
         event, session = await self.run_turn("привет")
         self.assertSilent(event, session)
 
-    async def test_call_for_a_person_pauses_and_the_client_hears_it(self):
+    async def test_question_to_the_team_does_not_stop_the_chat(self):
         self.course("in_progress", prepaid_amount=3500)
-        event, session = await self.run_turn("верните деньги", tool_resp("call_person", {"reason": "возврат"}),
-                                             text_resp("Разберусь и вернусь к Вам с ответом"), says(comes_back=True))
+        event, session = await self.run_turn("верните деньги", tool_resp("ask_team", {"why": "money_back", "question": "Клиент просит возврат"}),
+                                             text_resp("Узнаю и напишу Вам"), says(comes_back=True))
+        self.assertEqual((len(event.sent), session["paused"], self.asked()), (1, 0, ["money_back"]))
+        event, _ = await self.run_turn("а срок какой был?", text_resp("Срок 20 января"), says(ready_date="2027-01-20"))
         self.assertEqual(len(event.sent), 1)
-        self.assertTrue(session["paused"])
-        self.assertIn("возврат", session["escalation_reason"])
+        self.assertIn("Команда уже решает: Клиент просит возврат", str(self.seen_messages[-2]))
 
 
 class Corrections(Harness):
@@ -441,6 +461,7 @@ class Corrections(Harness):
 
 
 class AfterPause(Harness):
+    """Паузы, начатые до #114: такой чат ещё может стоять, когда новая версия запустится."""
     async def resume(self, *responses):
         self.sent = []
 
@@ -455,8 +476,8 @@ class AfterPause(Harness):
         return db.get_session("irina", CHAT)
 
     async def called(self, status, text, **extra):
-        self.course(status, **extra)
-        await self.run_turn(text, tool_resp("call_person", {"reason": "решите"}), text_resp("Разберусь и вернусь к Вам"), says(comes_back=True))
+        self.course(status, history=[{"role": "user", "content": text}, {"role": "assistant", "content": "Разберусь и вернусь к Вам", "promised": True}],
+                    paused=True, escalation_reason="решите", **extra)
 
     async def test_promised_answer(self):
         await self.called("quoted", "а можно в рассрочку?")
@@ -466,18 +487,14 @@ class AfterPause(Harness):
 
     async def test_person_is_not_called_in_a_circle(self):
         await self.called("quoted", "а можно в рассрочку?")
-        again = tool_resp("call_person", {"why": "other", "reason": "рассрочка"})
+        again = tool_resp("ask_team", {"why": "other", "question": "рассрочка"})
         session = await self.resume(again, text_resp("Частями не получится"), says())
-        self.assertEqual((self.sent, session["paused"]), (["Частями не получится"], False))
-        await self.called("quoted", "верните деньги за прошлую работу")
-        session = await self.resume(again, again, text_resp("Уточню"), says(comes_back=True))
-        self.assertEqual((self.sent, session["paused"]), ([], True), "настоял второй раз — решает человек")
+        self.assertEqual((self.sent, session["paused"], self.asked()), (["Частями не получится"], False, []))
 
     async def test_only_a_person_knows_whether_money_came(self):
         await self.called("awaiting_prepayment", "деньги ушли, где они?", prepaid_amount=3500)
         session = await self.resume(paid("dispute"))
-        self.assertEqual(self.sent, [])
-        self.assertTrue(session["paused"])
+        self.assertEqual((self.sent, session["paused"], self.asked()), ([], 0, ["failed"]))
 
     async def test_part_of_the_sum(self):
         await self.called("awaiting_prepayment", "перевела 1000", prepaid_amount=3500)
@@ -491,7 +508,7 @@ class Everywhere(unittest.TestCase):
         import re
         names = {t["function"]["name"] for t in one_loop._tools({})}
         source = Path(one_loop.__file__).read_text(encoding="utf-8")
-        said = set(re.findall(r"\b(?:call_person|request_\w+|send_requisites|save_details|open_order|cancel_order)\b", source))
+        said = set(re.findall(r"\b(?:ask_team|call_person|request_\w+|send_\w+|save_details|open_order|cancel_order)\b", source))
         self.assertLessEqual(said, names)
 
     def test_prompt_uses_the_configured_numbers(self):

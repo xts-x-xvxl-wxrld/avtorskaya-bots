@@ -1,6 +1,6 @@
 # The new core: one page (proposal, 2026-12-26)
 
-Status: **approved by the owner 2026-12-26 with C2-C4; steps 1 and 2 are built (offline tests and a replay with real models), not deployed.** Why: live test #106-#112 in `issues.md`. What Irina says and offers stays in
+Status: **approved by the owner 2026-12-26 with C2-C4; steps 1-3 are built (offline tests and a replay with real models), not deployed; step 3 as widened by the owner the same day, #114.** Why: live test #106-#112 in `issues.md`. What Irina says and offers stays in
 `docs/irina-rules.md`; this page is about who decides what, and how nothing gets lost.
 
 **The idea.** Irina decides what to say. Code decides prices, stages and what is allowed. A person decides what only a person can know:

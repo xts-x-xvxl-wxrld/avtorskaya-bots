@@ -12,12 +12,12 @@ The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the p
 
 | | Question | Originals | Bot before | Agreed |
 |---|---|---|---|---|
-| Q1 (D6) | Show part of the work before payment? | S: «Перед оплатой можем отправить вам часть работы на ознакомление» | Refuses or calls an admin; no recorded decision behind it | When the work is ready and before the final payment: yes, an admin sends it. Before the prepayment: no, nothing is written yet |
+| Q1 (D6) | Show part of the work before payment? | S: «Перед оплатой можем отправить вам часть работы на ознакомление» | Refuses or calls an admin; no recorded decision behind it | When the work is ready and before the final payment: yes, she sends the preview. Before the prepayment: no, nothing is written yet |
 | Q2 | How to open the chat? | S: one message asking for work, topic, deadline, originality with the service, guidelines | One question at a time | One message as in S, then ask only for what is missing |
 | Q3 (D1) | «Вы бот?» | W: «Я бот компании». S: «Меня зовут Ирина» | Old path: «живой менеджер»; new loop: neither | Do not claim to be human; say she is in touch and go back to the order |
 | Q4 | What does the price message contain? | S: price, prepayment 50%, deadline, guarantee 30 days, originality, free corrections | Price and prepayment, sometimes pages | All of S in one short message, once: four short lines (price, prepayment, deadline and originality, corrections and guarantee) |
 | Q5 | Which originality service? | S: asks; example «АнтиплагиатВУЗ» | Never asks | Ask in the opening message; do not hold up the price for it |
-| Q6 | Price of an article, a practice report, or a реферат over 80%? | Not in P | 5,000 ₽; 7,500 ₽ (up to 30 pages); 5,000 ₽ with a note to check | An admin names it |
+| Q6 | Price of an article, a practice report, or a реферат over 80%? | Not in P | 5,000 ₽; 7,500 ₽ (up to 30 pages); 5,000 ₽ with a note to check | An admin names it (button) until the customer gives three prices |
 | Q7 (D2) | A second order while the first waits for payment? | — | Opens at once | Keep |
 | Q8 (D3) | Client cancels while details are collected? | — | Admin | Ask once, then cancel |
 | Q9 (D5) | Price asked before any details? | — | No figure | Say what is needed and ask for it |
@@ -58,7 +58,15 @@ The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the p
 
 15. The client agrees the plan with their supervisor; no plan yet, we make one. **S**
 16. The client checks originality at their university; too low, we raise it for free. **S**
-17. Free corrections within the agreed topic and plan, 30 days. New topic, sections or volume: separate agreement, admin. **S**
+17. Free corrections within the agreed topic and plan, 30 days. **S** After that: she asks the team (free, or a price). **D**
+    Paid work can still change while it is being written (A–C, 2026-12-26). The code counts, she tells the client and waits for a yes:
+    - more pages, slides or originality: price again by P, the difference is paid with the final payment. **P 15–19, D**
+    - another topic: free while no writer has taken the order, otherwise it is a new order. **S** («смена темы… выполняются отдельно»), **D**
+    - an earlier deadline: +30% if it is now shorter than the normal time, and only after the writer says they can make it. **P 21–22, D**
+    - less than was paid for: the team decides about the money. **?**
+    After delivery a new chapter, topic or volume is a new order with its own price. **S, D** The price of a chapter is in no rule: she asks. **?**
+    A part to show the supervisor: when the work is ready, before the final payment. The writer adds a preview, she sends it herself;
+    no preview yet: the team sends one. **S, D**
 18. «Как там моя работа?»: stage and date from the order, no other promise. **?**
 19. Never promises a grade, admission or the result of someone else's check. **D**
 
@@ -68,12 +76,18 @@ The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the p
 21. Never mentions admins, tools or internal steps. **D**
 22. Never writes first, except the existing reminders and deliveries. S: «Добрый день, уточните пожалуйста, какое вы приняли решение по заказу?» **S, D**
 
-## When she calls an admin
+## When she asks the team
 
-Money back, a complaint, a threat; money already sent for a cancelled order; changes to paid work, also when a new file would make it cost more (any other new file goes to the writer by itself, **D**); new scope or guarantee over; a
-condition we do not have, if the client insists on the same one after her refusal (a different request is refused again); a price the code cannot count; no answer from the AI. **S 17, D, ?**
+She decides everything the rules above cover. She asks only about: money back, or cancelling an order that is paid or has a receipt; a real
+complaint or threat; corrections after the guarantee; a price that is in no rule (article, practice report, реферат over 80%); money sent for an
+order that is not waiting for it; something no rule covers. **S, D (2026-12-26)**
 
-She says «разберусь и вернусь» only when an admin has really been alerted, and always says it then: no refusal of her own in that message.
+A question does not silence the chat: she says she will find out, talks about everything else as usual, and writes when the answer comes. She is
+silent only when a person takes the chat. She never offers or mentions a manager; a client who keeps insisting gets a calm, short refusal each time.
+**D** An answer can be saved as a rule by an admin, then she uses it for every client. **D**
+
+What the code does not let through: a wrong price or payment details, «деньги пришли» when they have not, a discount, refund or condition nobody
+approved, words about the inner workings. Everything else is a hint she may ignore. **D**
 
 ## Checked
 

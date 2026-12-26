@@ -210,10 +210,21 @@ def for_writer(order: dict) -> bool:
     return order.get("status") in ("in_progress", "revision_in_progress") and bool(order.get("claimed_by") or order.get("broadcast_sent"))
 
 
-def announce(key: str, chat_id: int, session: dict, entries: list[dict]) -> list[str]:
-    """Файлы хода — в очередь исполнителю (control_bot._notify_new_files). Чеки туда не попадают никогда."""
+def announce(key: str, chat_id: int, session: dict, entries: list[dict], decided=()) -> list[str]:
+    """Файлы хода — в очередь исполнителю (control_bot._notify_new_files). Чеки туда не попадают никогда. Файл, по которому
+    работа дороже оплаченной, ждёт (entry["held"]), пока по заказу не решат с клиентом (decided — номера таких заказов)."""
     tags, orders = db.file_order_tags(key, chat_id), {o["order_id"]: o for o in agent._chat_orders(key, chat_id, session) if o.get("order_id")}
-    paths = [e["path"] for e in entries if not e.get("receipt") and (o := orders.get(tags.get(e["path"]))) and for_writer(o)]
+    entries = [*entries, *(f for m in session["messages"] for f in m.get("files") or [] if f.get("held") and not any(f is e for e in entries))]
+    paths = []
+    for e in entries:
+        order = None if e.get("receipt") else orders.get(tags.get(e["path"]))
+        if order is None or not for_writer(order):
+            continue
+        if order["order_id"] not in decided and changes_paid_work(e, order):
+            e["held"] = True
+            continue
+        e.pop("held", None)
+        paths.append(e["path"])
     if paths:
         db.queue_files_for_writer(paths)
     return paths

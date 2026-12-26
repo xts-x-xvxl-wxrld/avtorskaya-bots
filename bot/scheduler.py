@@ -192,6 +192,8 @@ async def check_silence(client: TelegramClient, persona_key: str, persona_name: 
             continue
         if any(p["decision"] is None for p in db.chat_payments(persona_key, chat_id)):
             continue  # клиент уже сообщил о переводе, админы его проверяют (issues.md #113)
+        if any(q["decision"] is None and q["kind"] != "change" for q in db.chat_questions(persona_key, chat_id)):
+            continue  # клиент сам ждёт от нас ответа (issues.md #114)
         if any(s["nudged_at"] for s in stalled) or _hours_since(first["last_activity_at"]) < SILENCE_NUDGE_HOURS:
             continue
         paying = [s for s in stalled if s["status"] in agent._AWAITING_PAYMENT_STATUSES]

@@ -1,10 +1,10 @@
-"""Очередь чата (issues.md #113, docs/core-design.md): всё, на что надо ответить клиенту, сначала записывается в базу.
+"""Очередь чата (issues.md #113, #114, docs/core-design.md): всё, на что надо ответить клиенту, сначала записывается в базу.
 
 Событие закрывается, только когда ответ ушёл: сбой, перезапуск или пауза ничего не теряют. Один цикл (run_loop) ждёт, пока
 клиент допишет, и отвечает на всё открытое сразу. Виды событий: message, edit — от клиента; payment — решение админа об оплате;
-promise — на паузе обещали вернуться с ответом. Работает там, где включён один путь (agent.ONE_LOOP).
+question — ответ команды или исполнителя. Работает там, где включён один путь (agent.ONE_LOOP).
 
-Стадию заказа после «Деньги пришли» меняет этот же процесс, под замком чата: бот команды записывает только решение.
+Решения выполняет этот же процесс, под замком чата: бот команды только записывает их. Чат молчит, лишь пока его ведёт человек.
 """
 import asyncio
 import logging
@@ -14,27 +14,28 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-from . import agent, db, one_loop
+from . import agent, client_files, db, one_loop
 
 logger = logging.getLogger(__name__)
 
 POLL_SECONDS = 3
 MAX_WAIT_SECONDS = 90       # клиент пишет без остановки — отвечаем, не дожидаясь тишины
-MAX_TRIES = 3               # сбоев подряд, потом зовём админа
+MAX_TRIES = 3               # сбоев подряд, потом о них узнаёт команда, а попытки идут дальше
 RETRY_AFTER_SECONDS = 30
+RETRY_SLOW_SECONDS = 600
 MISSED_HOURS = 24           # старше — после простоя сами не отвечаем
 MISSED_DIALOGS = 50
 
 _receiving: Counter = Counter()                 # файлы скачиваются: ход подождёт
-_failed: dict[tuple[str, int], tuple[int, float]] = {}      # (сбоев подряд, когда пробовать снова)
-
+_failed: dict[tuple[str, int], tuple[int, float, float]] = {}       # (сбоев подряд, когда пробовать снова, когда был сбой)
 
 class Taken:
     """Открытые события чата, на которые отвечает этот ход."""
-    def __init__(self, persona_key: str, chat_id: int, events: list[dict], last_try: bool = False, store_only: bool = False):
-        self.key, self.chat_id, self.last_try, self.store_only = persona_key, chat_id, last_try, store_only
+    def __init__(self, persona_key: str, chat_id: int, events: list[dict], store_only: bool = False):
+        self.key, self.chat_id, self.store_only = persona_key, chat_id, store_only
         self.ids: set[int] = {e["id"] for e in events}
-        self.answered = self.promised = self.failed = False
+        self.answered = self.failed = False
+        self.trouble = ""
 
     def more(self) -> tuple[str, list[str]] | None:
         """Что клиент дописал, пока готовился ответ."""
@@ -57,6 +58,9 @@ class _Event:
 
     async def respond(self, text: str):
         return await self._client.send_message(self.chat_id, text)
+
+    async def respond_files(self, paths: list[str]):
+        return await self._client.send_file(self.chat_id, list(paths))
 
 
 def _ordered(events: list[dict]) -> list[dict]:
@@ -142,6 +146,9 @@ async def person_took_over(persona_key: str, persona_name: str, chat_id: int) ->
             await _messages(None, persona_key, persona_name, chat_id, unseen, Taken(persona_key, chat_id, unseen, store_only=True))
         if events:
             db.close_events([e["id"] for e in events])
+        for q in db.chat_questions(persona_key, chat_id):
+            if q["decision"] is None and q["audience"] == "admin":
+                db.decide_question(q["id"], "self", applied=True)
 
 
 # ---- решения админа об оплате ----------------------------------------------------------------------
@@ -186,6 +193,81 @@ def _news(payment: dict, labels: dict[str, str]) -> str:
     return f"Пришло {came} ₽, а нужно было {total} ₽ ({names}). Не хватает {left} ₽: скажи об этом клиенту и попроси доперевести."
 
 
+# ---- ответы команды и исполнителя ------------------------------------------------------------------
+async def apply_question(persona_key: str, persona_name: str, question: dict) -> None:
+    """Выполнить решение по вопросу и сказать о нём клиенту (issues.md #114)."""
+    async with agent._chat_locks[(persona_key, question["chat_id"])]:
+        order, decision, chat_id = db.get_order(question["order_id"]), question["decision"], question["chat_id"]
+        fields: dict = {}
+        if order is None:
+            logger.warning("question %s: order %s is gone", question["id"], question["order_id"])
+        elif decision == "price":
+            fields = _set_price(persona_key, order, question)
+        elif decision == "refunded":
+            fields = {"status": "cancelled"}
+            if db.release_referral_credit(order["order_id"]) and order.get("discount_type") == "referral_credit":
+                fields["discount_type"] = "none"
+            if order.get("claimed_by") and order["status"] in ("in_progress", "revision_requested", "revision_in_progress"):
+                db.add_question(persona_key, chat_id, order["order_id"], "change", "заказ отменён, работу по нему остановите", audience="writer")
+        elif decision == "preview":
+            fields = {"preview_paths": question["payload"].get("files") or []}
+        elif question["kind"] == "deadline" and decision == "yes" and order["status"] == "in_progress" and not order.get("delivered_at"):
+            one_loop.apply_change(order, question["payload"])
+            fields = {k: order[k] for k in ("collected", "price", "deadline_reminder_stage")}
+        if fields:
+            db.save_order_state(order["order_id"], **fields)
+            await asyncio.to_thread(agent.sync_order_to_sheet, persona_name, chat_id, order.get("client_username"), {**order, **fields})
+        if question["kind"] == "deadline" and fields:
+            client_files.announce(persona_key, chat_id, db.get_session(persona_key, chat_id), [], {order["order_id"]})
+        db.question_applied(question, True)
+
+
+def _set_price(persona_key: str, order: dict, question: dict) -> dict:
+    """Цена от админа. Неоплаченный заказ ждёт согласия клиента; у оплаченного меняется остаток; к сданному — новый заказ на доработку."""
+    amount = question["amount"]
+    if order["status"] in ("in_progress", "awaiting_final_payment"):
+        return {"price": amount, "admin_price": amount}
+    quoted = {"status": "quoted", "saved": True, "price": amount, "admin_price": amount, "prepaid_amount": None, "discount_type": "none"}
+    if order["status"] in one_loop.EDITABLE:
+        db.release_referral_credit(order["order_id"])
+        return quoted
+    old = order["collected"]
+    new_id = db.create_order(persona_key, question["chat_id"])
+    db.save_order_state(new_id, **quoted, collected={"work_type": f"доработка: {old.get('work_type') or 'работа'}", "topic": old.get("topic"),
+                                                     "wishes": agent._for_writer(question["words"], order)})
+    return {}
+
+
+def _question_news(question: dict, labels: dict[str, str]) -> str:
+    """Ответ — словами для модели."""
+    order, decision, about = db.get_order(question["order_id"]) or {}, question["decision"], question["text"].rstrip(".?")
+    name = labels.get(question["order_id"], "заказ")
+    if question["kind"] == "deadline":
+        extra = question["payload"].get("extra")
+        if decision == "yes" and one_loop.has_change(order, question["payload"]):
+            return (f"Исполнитель успевает, изменения записаны ({name}): {about}." + (
+                f" Доплата {extra} ₽ — вместе с остатком, когда работа будет готова." if extra else "") + " Сообщи клиенту.")
+        return f"Исполнитель не успевает к новому сроку ({name}). Срок прежний: {agent._human_date((order.get('collected') or {}).get('deadline'))}, доплаты нет. Сообщи клиенту мягко."
+    if question["kind"] == "payment":
+        return (f"Деньги, о которых писал клиент, пришли, хотя заказ «{name}» оплаты не ждал. Узнай, чего он хочет: продолжить этот заказ или вернуть "
+                "деньги." if decision == "yes" else f"Перевод, о котором писал клиент ({name}), не нашёлся. Скажи спокойно, без обвинений, и попроси чек.")
+    if question["kind"] == "guarantee" and decision == "yes":
+        return f"Правки после гарантии ({name}) сделаем бесплатно: передай их через request_correction и скажи об этом клиенту."
+    if decision == "price":
+        price = question["amount"]
+        if order.get("status") in one_loop.PAID and order.get("price") == price:
+            return f"Полная цена работы «{name}» теперь {price} ₽, доплатить, когда будет готова: {price - (order.get('prepaid_amount') or 0)} ₽. Сообщи клиенту."
+        half = one_loop._halves(price)[0]
+        return f"Цена есть ({about}): {price} ₽, предоплата {half} ₽. Назови её клиенту и предложи начать; оплатить он сможет, когда согласится."
+    if decision == "refunded":
+        return f"Деньги клиенту вернули переводом, заказ «{name}» закрыт. Сообщи ему об этом."
+    if decision == "preview":
+        return f"Отрывок работы «{name}» готов: вызови send_preview и напиши пару слов."
+    if decision == "refuse":
+        return f"По вопросу «{about}» решили: исключения нет, действуют обычные условия. Скажи это клиенту мягко, без слова «решили»."
+    return f"На вопрос «{about}» есть ответ: {question['answer']}. Передай его клиенту своими словами."
+
+
 # ---- ходы ------------------------------------------------------------------------------------------
 async def _messages(client, persona_key: str, persona_name: str, chat_id: int, events: list[dict], taken: Taken, note: str = "") -> None:
     first = _ordered(events)
@@ -199,74 +281,63 @@ async def _messages(client, persona_key: str, persona_name: str, chat_id: int, e
                                  queue=taken, note=note)
 
 
-async def _answer(client, persona_key: str, persona_name: str, chat_id: int, last_try: bool) -> bool:
-    """Ход по всему открытому. False — ответить не вышло, события остались."""
+async def _answer(client, persona_key: str, persona_name: str, chat_id: int) -> str:
+    """Ход по всему открытому. "" — готово, иначе почему ответить не вышло: события остались."""
     events = db.open_events(persona_key, chat_id)
     session = db.get_session(persona_key, chat_id)
     messages = [e for e in events if e["kind"] in ("message", "edit")]
-    returned = session.get("escalation_source") == agent.RESUMED     # человек посмотрел и вернул чат
     if session["paused"]:
         if unseen := [e for e in messages if not e["seen"]]:
             await _messages(client, persona_key, persona_name, chat_id, unseen, Taken(persona_key, chat_id, unseen))
-        return True
-    promises = [e for e in events if e["kind"] == "promise"]
+        return ""
     labels = agent._order_labels(agent._chat_orders(persona_key, chat_id, session))
-    payments = [p for e in events if e["kind"] == "payment" and (p := db.get_payment(e["payload"]["payment"]))]
-    note = "\n".join(_news(p, labels) for p in payments)
-    taken = Taken(persona_key, chat_id, events, last_try)
+    news = [_news(p, labels) for e in events if e["kind"] == "payment" and (p := db.get_payment(e["payload"]["payment"]))]
+    questions = [q for e in events if e["kind"] == "question" and (q := db.get_question(e["payload"]["question"]))]
+    news += [_question_news(q, labels) for q in questions]
+    if session.get("escalation_source") == agent.RESUMED:       # пауза, начатая до #114
+        news.append(one_loop.RETURNED)
+    taken, note = Taken(persona_key, chat_id, events), "\n".join(news)
     if messages:
-        if promises or returned:
-            note = f"{note}\n{one_loop.RETURNED}".strip()
         await _messages(client, persona_key, persona_name, chat_id, messages, taken, note)
     elif events:
-        if returned:
-            session["escalation_source"] = None
-        text, past = "", session["messages"]
-        if promises and not payments:       # обещанный ответ: вопрос клиента — отдельно, прежний ответ «вернусь» не мешает
-            text, about = promises[-1]["payload"]["text"], set(promises[-1]["payload"]["events"])
-            past = [m for m in past if not about & set(m.get("events") or m.get("answers") or [])]
-            note = agent._ONE_LOOP_AFTER_PAUSE
-        elif promises:
-            note = f"{note}\n{one_loop.RETURNED}"
-        username = session.get("client_username")
-        if not await one_loop.handle(persona_key, persona_name, _Event(client, chat_id, {}), session, {}, text, username, uuid.uuid4().hex[:8],
-                                     past=list(past), after_pause=not payments, note=note, queue=taken, news=bool(payments)):
-            if taken.last_try or not taken.failed:
-                await agent._still_needs_person(persona_key, persona_name, chat_id, username, session,
-                                                "Ответа нет в условиях и данных заказа", text or note)
-                return True     # чат на паузе, события ждут
+        session["escalation_source"] = None
+        await one_loop.handle(persona_key, persona_name, _Event(client, chat_id, {}), session, {}, "", session.get("client_username"),
+                              uuid.uuid4().hex[:8], past=list(session["messages"]), note=note, queue=taken, news=True)
     if not taken.answered:
-        return bool(db.get_session(persona_key, chat_id)["paused"])
-    if taken.promised:
-        db.add_event(persona_key, chat_id, "promise", {"text": _text(messages) if messages else note, "events": sorted(taken.ids)})
+        return "" if db.get_session(persona_key, chat_id)["paused"] else taken.trouble or "ответ не отправлен"
     db.close_events(taken.ids)
-    return True
+    for q in db.chat_questions(persona_key, chat_id):       # сбой прошёл сам
+        if q["kind"] == "failed" and q["decision"] is None:
+            db.decide_question(q["id"], "gone", applied=True)
+    return ""
 
 
 async def process(client, persona_key: str, persona_name: str, chat_id: int) -> None:
     key = (persona_key, chat_id)
     async with agent._chat_locks[key]:
-        tries = _failed.get(key, (0, 0.0))[0] + 1
+        tries = _failed.get(key, (0, 0.0, 0.0))[0] + 1
         try:
-            done = await _answer(client, persona_key, persona_name, chat_id, last_try=tries >= MAX_TRIES)
-        except Exception:
+            trouble = await _answer(client, persona_key, persona_name, chat_id)
+        except Exception as exc:
             logger.exception("inbox turn failed persona=%s chat=%s try=%s", persona_key, chat_id, tries)
-            done = False
-            if tries >= MAX_TRIES:
-                session = db.get_session(persona_key, chat_id)
-                await agent._still_needs_person(persona_key, persona_name, chat_id, session.get("client_username"), session,
-                                                f"Ответ не удался {tries} раза подряд, ошибка в логе",
-                                                _text([e for e in db.open_events(persona_key, chat_id) if e["kind"] != "payment"]))
-                done = True
-        if done:
+            trouble = f"ошибка {type(exc).__name__}, подробности в логе"
+        if not trouble:
             _failed.pop(key, None)
-        else:
-            _failed[key] = (tries, time.time() + RETRY_AFTER_SECONDS)
+            return
+        slow = tries >= MAX_TRIES
+        _failed[key] = (tries, time.time() + (RETRY_SLOW_SECONDS if slow else RETRY_AFTER_SECONDS), time.time())
+        if slow and not any(q["kind"] == "failed" and q["decision"] is None for q in db.chat_questions(persona_key, chat_id)):
+            words = _text([e for e in db.open_events(persona_key, chat_id) if e["kind"] in ("message", "edit")])
+            db.add_question(persona_key, chat_id, db.get_session(persona_key, chat_id).get("order_id"), "failed",
+                            f"Ответить не вышло {tries} раза подряд ({trouble}). Попытки продолжаются.", words[-1000:])
 
 
 def ready(chat: dict, persona_key: str, now: float) -> bool:
     key = (persona_key, chat["chat_id"])
-    if not agent._one_loop_enabled(chat["chat_id"]) or _receiving[key] or agent.chat_is_busy(*key) or now < _failed.get(key, (0, 0.0))[1]:
+    if not agent._one_loop_enabled(chat["chat_id"]) or _receiving[key] or agent.chat_is_busy(*key):
+        return False
+    _, again, failed_at = _failed.get(key, (0, 0.0, 0.0))
+    if now < again and (chat["last"] or 0) <= failed_at:       # новое сообщение клиента не ждёт следующей попытки
         return False
     if chat["paused"]:
         return bool(chat["unseen"])
@@ -280,6 +351,12 @@ async def tick(client, persona_key: str, persona_name: str) -> list[asyncio.Task
                 await apply_payment(persona_key, persona_name, payment)
             except Exception:
                 logger.exception("payment %s was not applied, will retry", payment["id"])
+    for question in db.questions_to_apply(persona_key):
+        if not agent.chat_is_busy(persona_key, question["chat_id"]):
+            try:
+                await apply_question(persona_key, persona_name, question)
+            except Exception:
+                logger.exception("question %s was not applied, will retry", question["id"])
     now = time.time()
     return [asyncio.create_task(process(client, persona_key, persona_name, chat["chat_id"]))
             for chat in db.chats_with_open_events(persona_key) if ready(chat, persona_key, now)]

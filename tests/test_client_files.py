@@ -122,9 +122,9 @@ class Guidelines(Files):
     async def test_writer_already_working_is_said_to_the_model(self):
         self.course("in_progress", claimed_by=11, prepaid_amount=3500)
         _, session = await self.send("вот ещё требования", [self.docx()], describe(),
-                                     tool_resp("call_person", {"why": "paid_work", "reason": "новый файл"}),
-                                     text_resp("Уточню и вернусь к Вам"), says(comes_back=True))
-        self.assertTrue(session["paused"])
+                                     text_resp("Спасибо, передам"), says(passed_to_writer=True))
+        self.assertIn("Исполнителю он уйдёт сам", self.now(1))
+        self.assertFalse(session["paused"])
         self.assertEqual(self.of("A"), ["metod.docx"])
 
 
@@ -272,14 +272,17 @@ class ToTheWriter(Files):
         for hidden in ("7000", "3500", "client", "Клиент ", str(CHAT)):
             self.assertNotIn(hidden, text + caption)
 
-    async def test_more_than_was_paid_for_is_for_a_person(self):
+    async def test_more_than_was_paid_for_waits_for_the_clients_yes(self):
+        """Файл требует больше оплаченного: доплату называет она сама, исполнитель получает файл, когда клиент согласился."""
         self.working()
-        _, session = await self.file(text_resp("Спасибо, передам исполнителю"),
-                                     tool_resp("call_person", {"why": "paid_work", "reason": "в файле 90 страниц"}),
-                                     text_resp("Уточню и вернусь к Вам"), says(comes_back=True), page_min=90, page_max=90)
-        self.assertTrue(session["paused"])
-        self.assertIn("исполнителю НЕ отправлен", session["escalation_reason"])
+        change = lambda **more: act("save_details", "metod.docx" if not more else "согласна", page_count=90, **more)    # noqa: E731
+        event, session = await self.file(change(), text_resp("Выходит 90 страниц, это плюс 9000 ₽ к доплате. Согласны?"), says(), page_min=90, page_max=90)
+        offer = self.results(session)[0][1]
+        self.assertEqual((offer["extra"], offer["not_changed"], len(event.sent), self.asked()), (9000, True, 1, []))
         self.assertEqual(db.files_for_writers(), {})
+        await self.run_turn("согласна", change(agreed=True), text_resp("Записала"), says(order_changed=True))
+        self.assertEqual(list(db.files_for_writers()), ["A"])
+        self.assertEqual(db.get_order("A")["price"], 16000)
 
     def test_only_a_dearer_work_is_for_a_person(self):
         order = {"status": "in_progress", "collected": {k: v for k, v in COURSE.items() if k != "page_count"}}
@@ -403,7 +406,7 @@ class SeveralUnpaid(Files):
         self.assertEqual(self.status(), {"A": "awaiting_prepayment", "B": "in_progress", "C": "in_progress"})
 
     async def test_receipt_that_came_during_a_pause(self):
-        await self.run_turn("сколько?", tool_resp("call_person", {"why": "other", "reason": "?"}), text_resp("Уточню и вернусь"), says(comes_back=True))
+        control_bot._apply_pause_chat("irina", CHAT, "нужна помощь")
         self.vision.return_value = seen(2750)
         await self.send("", [self.photo()])
         client = SimpleNamespace(send_message=mock.AsyncMock(return_value=SimpleNamespace(id=1)))
@@ -426,11 +429,13 @@ class SeveralUnpaid(Files):
     async def test_card_and_resume_do_not_take_the_order_in_focus(self):
         self.vision.return_value = seen(2000)
         _, session = await self.send("всё оплатила", [self.photo()], self.pay("всё оплатила", "B", "C"),
-                                     tool_resp("call_person", {"why": "other", "reason": "не вся сумма"}),
-                                     text_resp("Разберусь и вернусь к Вам"), says(comes_back=True))
-        for text in (session["escalation_reason"], control_bot._escalation_card(session | {"persona": "irina", "chat_id": CHAT})[0]):
-            for part in ("3500 ₽", "2250 ₽", "500 ₽"):
-                self.assertIn(part, text)
+                                     text_resp("Проверяем поступление"), says(comes_back=True))
+        card = control_bot._money_card(self.claims()[0])[0]
+        for part in ("эссе: предоплата 500 ₽", "реферат: предоплата 2250 ₽", "на чеке 2000 ₽, а ждём 2750 ₽".capitalize()):
+            self.assertIn(part, card)
+        session.update(paused=True, escalation_reason="нужна помощь")      # пауза, начатая до #114
+        session["messages"][-1]["promised"] = True
+        agent._persist("irina", CHAT, session)
         sent = []
 
         async def send(chat_id, text, **_):

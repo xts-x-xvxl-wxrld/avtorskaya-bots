@@ -98,12 +98,12 @@ class NothingIsLost(Queue):
                 session = await self.tick()     # «модель» не отвечает
                 self.assertEqual((self.sent, session["paused"], self.open()), ([], 0, ["message"]))
             session = await self.tick()
-        self.assertTrue(session["paused"], "третий сбой — к админу")
+        self.assertEqual((session["paused"], self.asked()), (0, ["failed"]), "третий сбой — команда знает, чат не остановлен")
         self.assertEqual(self.open(), ["message"], "вопрос клиента всё ещё ждёт")
-        await control_bot._apply_resume_generic(self.client, "irina", CHAT)
-        self.sent.clear()
+        self.assertEqual(await self.tick(text_resp("7000 ₽"), says()) and self.sent, [], "следующая попытка — через десять минут")
+        inbox._failed[("irina", CHAT)] = (3, 0, 0)
         session = await self.tick(text_resp("7000 ₽"), says())
-        self.assertEqual((self.sent, self.open()), (["7000 ₽"], []))
+        self.assertEqual((self.sent, self.open(), self.asked()), (["7000 ₽"], [], []), "ответила — вопрос снят")
         self.assertEqual([m["content"] for m in session["messages"] if m["role"] == "user"], ["сколько стоит?"], "без повторов в переписке")
 
     async def test_error_in_code_does_not_lose_the_message(self):
@@ -174,53 +174,37 @@ class NothingIsLost(Queue):
 
 
 class Pause(Queue):
+    """Чат молчит, только пока его ведёт человек."""
     async def paused(self):
         self.course()
-        await self.write("а можно в рассрочку?")
-        await self.tick(tool_resp("call_person", {"why": "other", "reason": "рассрочка"}), text_resp("Разберусь и вернусь к Вам"), says(comes_back=True))
-        self.sent.clear()
+        control_bot._apply_pause_chat("irina", CHAT)
 
     async def resume(self, *responses):
         await control_bot._apply_resume_generic(self.client, "irina", CHAT)
         self.sent.clear()
         return await self.tick(*responses)
 
-    async def test_promised_answer_even_after_another_message_went_out(self):
-        """#107: файл по другому заказу ушёл раньше — вопрос клиента не потерян."""
-        await self.paused()
-        self.assertEqual(self.open(), ["promise"])
-        session = db.get_session("irina", CHAT)
-        session["messages"].append({"role": "assistant", "content": "По заказу «реферат»: исправили"})
-        agent._persist("irina", CHAT, session)
-        session = await self.resume(text_resp("Частями не получится, предоплата 3500 ₽"), says())
-        self.assertEqual((self.sent, self.open(), session["paused"]), (["Частями не получится, предоплата 3500 ₽"], [], 0))
-        self.assertIn("рассрочку", self.state_text(-2))
-
     async def test_what_was_written_during_the_pause_is_answered(self):
         await self.paused()
-        await self.write("алло")
+        await self.write("а можно в рассрочку?", "алло")
         session = await self.tick()
-        self.assertEqual((self.sent, session["messages"][-1]["content"]), ([], "алло"), "молчим, но в переписке есть")
+        self.assertEqual((self.sent, session["messages"][-1]["content"]), ([], "а можно в рассрочку?\nалло"), "молчим, но в переписке есть")
         session = await self.resume(text_resp("Частями не получится"), says())
         self.assertEqual((self.sent, self.open()), (["Частями не получится"], []))
-        self.assertEqual([m["content"] for m in session["messages"] if m["role"] == "user"], ["а можно в рассрочку?", "алло"])
+        self.assertEqual([m["content"] for m in session["messages"] if m["role"] == "user"], ["а можно в рассрочку?\nалло"])
 
     async def test_a_person_answered_by_hand(self):
-        await self.paused()
+        self.course("in_progress", prepaid_amount=3500)
+        await self.write("верните деньги")
+        await self.tick(tool_resp("ask_team", {"why": "money_back", "question": "возврат"}), text_resp("Узнаю и напишу"), says(comes_back=True))
         await self.write("алло")
         await agent.handle_manual_admin_message("irina", "Ирина", SimpleNamespace(
-            chat_id=CHAT, raw_text="Здравствуйте, рассрочки нет", message=SimpleNamespace(id=5, file=None), id=5))
-        self.assertEqual(self.open(), [])
+            chat_id=CHAT, raw_text="Здравствуйте, вернём завтра", message=SimpleNamespace(id=5, file=None), id=5))
+        self.assertEqual((self.open(), self.asked()), ([], []), "на вопрос ответил человек")
         contents = [m["content"] for m in db.get_session("irina", CHAT)["messages"]]
         self.assertLess(contents.index("алло"), len(contents) - 1)
         await self.resume()
         self.assertEqual(self.sent, [])
-
-    async def test_unanswerable_question_waits_with_the_person(self):
-        await self.paused()
-        again = tool_resp("call_person", {"why": "other", "reason": "настаивает"})
-        session = await self.resume(again, again, text_resp("Уточню"), says(comes_back=True))
-        self.assertEqual((self.sent, bool(session["paused"]), self.open()), ([], True, ["promise"]))
 
 
 class Money(Queue):
@@ -286,30 +270,30 @@ class Money(Queue):
                 self.assertIn(news, self.state_text(-2))
                 self.assertIn("ничего не писал", self.state_text(-2))
 
-    async def test_question_left_for_later_goes_to_a_person_when_the_money_comes(self):
-        """Деньги пришли, а клиент ждал ещё и ответа о 50 страницах: это решает человек, и клиент об этом слышит."""
-        payment = await self.claimed()
+    async def test_change_left_for_later_is_offered_when_the_money_comes(self):
+        """Деньги пришли, а клиент ждал ещё и ответа о 50 страницах: доплату она считает и называет сама."""
+        payment = await self.claimed(words="перевела, и давайте 50 страниц")
         await control_bot._money_decide(self.bot, payment, "yes", ADMIN)
-        reply = "Деньги пришли, работа у исполнителя. Об объёме узнаю и вернусь"
-        session = await self.tick(tool_resp("call_person", {"why": "paid_work", "reason": "50 страниц вместо 40"}), text_resp(reply),
-                                  says(payment_noted=True, comes_back=True))
-        self.assertEqual((self.sent, bool(session["paused"]), self.open()), ([reply], True, ["promise"]))
+        reply = "Деньги пришли, работа у исполнителя. 50 страниц — это плюс 1000 ₽ к доплате, согласны?"
+        await self.tick(act("save_details", "давайте 50 страниц", page_count=50), text_resp(reply), says(payment_noted=True))
+        self.assertEqual((self.sent, self.open(), self.asked()), ([reply], [], []))
+        self.assertEqual(db.get_order("A")["price"], 7000, "без согласия цена прежняя")
 
-    async def test_anger_about_a_payment_being_checked_does_not_silence_the_chat(self):
+    async def test_anger_about_a_payment_being_checked_is_seen_on_its_card(self):
         payment = await self.claimed()
         await self.write("вы мошенники, где файл")
-        call = tool_resp("call_person", {"why": "complaint", "reason": "ругается"})
-        session = await self.tick(call, call, text_resp("Проверяем поступление, напишу, как только придёт"), says(comes_back=True))
-        self.assertEqual((len(self.sent), session["paused"]), (1, 0))
+        call = tool_resp("ask_team", {"why": "complaint", "question": "ругается"})
+        await self.tick(call, text_resp("Проверяем поступление, напишу, как только придёт"), says(comes_back=True))
+        self.assertEqual((len(self.sent), self.asked()), (1, []))
         self.assertIn("мошенники", control_bot._money_card(db.get_payment(payment))[0], "админ видит, что клиент сердится")
         await self.write("верните деньги")
-        session = await self.tick(tool_resp("call_person", {"why": "money_back", "reason": "возврат"}), text_resp("Узнаю и вернусь"), says(comes_back=True))
-        self.assertTrue(session["paused"], "возврат — сразу к человеку")
+        await self.tick(tool_resp("ask_team", {"why": "money_back", "question": "возврат"}), text_resp("Узнаю и напишу"), says(comes_back=True))
+        self.assertEqual(self.asked(), ["money_back"])
         self.assertIsNone(db.get_payment(payment)["decision"])
 
     async def test_client_insists_after_not_found(self):
         await control_bot._money_decide(self.bot, await self.claimed(), "no", ADMIN)
-        call = tool_resp("call_person", {"why": "payment", "reason": "не нашли"})
+        call = tool_resp("ask_team", {"why": "complaint", "question": "не нашли"})
         session = await self.tick(call, text_resp("Перевод не нашёлся, пришлите чек"), says())
         self.assertEqual((len(self.sent), session["paused"]), (1, 0), "сказать итог может она сама")
         await self.write("я точно перевела, мошенники")

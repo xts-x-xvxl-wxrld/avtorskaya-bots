@@ -4892,9 +4892,38 @@ a payment that was already being checked, and the chat went silent; after ✅ sh
 round «где мои деньги???», a second receipt, ❌, 1000 ₽ of 2250 ₽, the rest and ✅ went through without a pause.
 Offline tests 1172/1172: 5 tests of the old payment rule are replaced, about ten more rewritten for the new one, 42 are new.
 
-**Still pauses the chat until step 3:** money for a cancelled order or before the payment details were given, a refund, a change to paid work.
+**Still pauses the chat until step 3** (done in #114): money for a cancelled order or before the payment details were given, a refund, a change to paid work.
 A receipt sent during such a pause is on the card only after the bot is switched on. #109 is solved for payments only; #110 and the
 rest of #106 are steps 3 and 4. Not verified: Telegram itself (missed messages, edits, buttons), only fakes.
+
+---
+
+## 114. More autonomy: questions to the team instead of pauses, changes to paid work, previews — BUILT 2026-12-26 (offline tests and real models, not deployed)
+
+The owner went through every admin escalation: she handles whatever the instructions cover, never offers a manager, and the chat does not go
+silent. Rules: `docs/irina-rules.md`, 17 and «When she asks the team». Only where `ONE_LOOP` runs.
+
+- **Table `questions`, tool `ask_team`** in place of `call_person`: refund or cancelling paid work, serious complaint, corrections after the
+  guarantee, a price in no rule, money for an order that waits for none, anything no rule covers. She keeps answering. The card has buttons: answer in
+  words, set a price, refunded and closed, usual terms, "I will write myself" (the only one that silences the chat). One reminder after 30 minutes, then
+  every 2 hours, not at night except refunds and complaints.
+- **An answer can become a rule** (table `rules`): an admin words it, it reaches every chat through the state block. List and removal: «⚙️ Настройки».
+- **Paid work can change** (`save_details`): the price list counts the difference, nothing is written before the client agrees to a sum named earlier. It is
+  added to the final payment. Urgency counts from the order date, for an earlier deadline from today. The writer confirms an earlier deadline with a button
+  and hears about every other change, without the client or the money.
+- **A price set by an admin** (`admin_price`) is not recalculated and takes no discount. For a finished order it opens a small new one.
+- **Preview** (`preview_paths`): the writer adds it when handing in, she sends it before the final payment; missing, the team is asked for a file.
+- **Checks**: blocked are wrong sums and payment details, "money came", a discount, refund or other terms nobody approved, inner words. The rest is
+  a hint, given once. After three bad drafts she starts afresh, then the queue retries (30 s, after three failures 10 min) and the team is told.
+- The prompt is goals, terms and tone. The rule "insists - call a person" is gone.
+
+Replay with real models: ten conversations, some several times, about $0.06; no pause, no failed turn. Found and fixed: a refused refund was
+asked again; "the money came" was blocked for money an admin had confirmed; the same essay opened twice; notes for work not yet taken were put
+off until delivery; the final-payment surcharge was read as "paying later"; a check pushed her to call a free correction paid.
+
+**Open:** prices of an article, a practice report and a реферат over 80% (from the customer; until then a question each time). Not verified: Telegram itself.
+The price of a new chapter for a finished work: the price list took «глава к курсовой» for a whole coursework (7,000 ₽ for 10 pages), so the team is asked.
+#110 and the scheduler's fixed texts: step 4 of #113.
 
 ---
 
@@ -4984,3 +5013,4 @@ pre-2026-11-27 code); the same test confirmed #21 and the payment-review part of
 #97-#102 deployed 2026-12-26 ~03:08 MSK at the owner's request (branch code-decides e448201, not master; 8 files in bot/, both bots restarted; ONE_LOOP=test for one test chat; column order_files.send_to_writer added on start; tests 1124/1124 locally and in a server staging copy; backup /root/predeploy-101-20261226). The shared fixes #98, #100 and #102 apply to every chat. Live test the same night: #103-#105.
 #103 and #104 deployed 2026-12-26 ~04:09 MSK at the owner's request (branch code-decides 6748c2b, not master; agent.py, control_bot.py, one_loop.py; both bots restarted; ONE_LOOP=test for one test chat; tests 1135/1135 locally and in a server staging copy; backup /root/predeploy-103-20261226). Not yet repeated on live Telegram.
 #113 steps 1 and 2 built 2026-12-26 (offline tests 1172/1172, not deployed): the saved queue of a chat and payment by an admin's button; fixes #107, #108, #111.
+#114 built 2026-12-26 (offline tests, not deployed): questions to the team instead of pauses, changes to paid work, previews, fewer checks.
