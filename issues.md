@@ -5114,6 +5114,31 @@ Not tried: several clients at once, Альберт.
 
 Not checked: the real model with the new prompt (which kind it writes down, how good the suggested prices are), and live Telegram.
 
+## 123. Staff cards nobody could read — FIXED 2026-12-27 (offline tests, not deployed)
+
+What was wrong, seen by rendering every staff message from recorded order data:
+
+1. Messages named an order by its number, which says nothing about the work and contains the client's Telegram ID. Writers saw it (against #2).
+2. Requirements were one long paragraph, with «нет;» and photo file names in it.
+3. The writer's order card and the admin's check of the answer did not show what the client asked to correct.
+4. The finished-work card did not say what the work was supposed to contain.
+5. An untaken order said «В работе». Price and refund questions squeezed the order into one line.
+6. A contact or the price inside the client's own wishes reached the writer as written.
+
+What was done:
+
+- `bot/briefs.py`: once an order is paid, one model call writes a short name and the list «Что нужно»; again when details or client files change (at most
+  two tries, then the client's words are shown). A number the client never gave, or a lost one, rejects the list. The name changes only with the
+  topic; equal names get the deadline. It runs beside `inbox.run_loop`, so replies to clients do not wait for it.
+- One additive order column, `brief` (approved by the owner).
+- `bot/control_bot.py`: every staff message names the work; one layout for cards; the client's corrections are on all correction cards; the full wording
+  stays under «📖 Подробнее». Client words on writers' cards pass `agent._for_writer`; the referral line is for admins only.
+- A new order waits for the list up to three minutes, then goes out without it.
+- Admins see the client's ID only when the client has no username: there is no other way to find them. The text commands `/reassign`, `/pause_payment` and
+  `/resume_payment` still take the order number, but cards no longer show it; the buttons do the same.
+
+Not checked: names and lists written by the real model, and live Telegram.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -5220,3 +5245,4 @@ answer asked about again four questions later, and an old staff answer (crypto, 
 staff twice. Not tried live: a new payment and its refusal, a partial payment, a writer's answer, a file, pause and resume.
 #122 found 2026-12-27 by the live test on an empty database; nothing in it is fixed yet.
 #122 fixed 2026-12-27 (offline tests, not deployed): staff price for unlisted work with a suggestion, refund may be told, separate albums, stray marks, questions about us.
+#123 fixed 2026-12-27 (offline tests 1281/1281, not deployed): order names, «Что нужно» and one layout for all staff cards.

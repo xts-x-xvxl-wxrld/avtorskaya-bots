@@ -360,7 +360,8 @@ class PaidWork(Team):
         await control_bot._notify_questions(self.bot)
         to, text = self.bot.sent[-1][:2]
         self.assertEqual(to, WRITER)
-        self.assertIn("объём (страниц): 50", text)
+        self.assertIn("• Страниц: 50", text)
+        self.assertIn("Курсовая «Маркетинг в соцсетях»", text)
         self.assertNotIn("₽", text)
         self.assertEqual(db.open_questions(), [], "исполнителю сказали один раз")
 

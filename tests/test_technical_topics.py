@@ -198,7 +198,7 @@ class DeclineNotification(unittest.IsolatedAsyncioTestCase):
 
         self.assertCountEqual([to for to, _ in sent], [111, 222])  # _admin_ids() — set, порядок не задан
         card = sent[0][1]
-        for expected in ("irina", "Django", "веб-разработка", "chat_id 7", "не на паузе"):
+        for expected in ("Ирина", "Django", "веб-разработка", "client", "не на паузе"):
             self.assertIn(expected, card)
         self.assertTrue(db.get_session("irina", 7)["decline_notified"])
         self.assertFalse(db.get_session("irina", 7)["paused"], "уведомление чат не останавливает")

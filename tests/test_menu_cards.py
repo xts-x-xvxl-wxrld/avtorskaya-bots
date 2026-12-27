@@ -61,15 +61,15 @@ class ShortAndFullCards(CardsBase):
         order = self.seed(collected={"topic": "Очень длинная тема " * 20, "wishes": "Без воды"})
         text = control_bot._short_card(order, "worker")
         lines = text.split("\n")
-        self.assertEqual(lines[0], "📚 Курсовая · 30 стр.")
+        self.assertEqual(lines[0], "📚 Курсовая «Очень длинная тема Очень…» · 30 стр.")
         self.assertEqual(lines[1], "🆓 Свободен")
         self.assertIn("⏰ " + control_bot._human_day(date.today() + timedelta(days=5)) + " (через 5 дн.)", lines)
-        self.assertIn("🎓 70%", lines)
+        self.assertIn("🎓 Оригинальность: 70%", lines)
         topic = next(line for line in lines if line.startswith("📝"))
         self.assertTrue(topic.endswith("…"))
-        self.assertLessEqual(len(topic), control_bot.SHORT_LINE_CHARS + 3)
+        self.assertLessEqual(len(topic), control_bot.SHORT_TOPIC_CHARS + 3)
         self.assertLessEqual(len(lines), 15, "карточка — один экран телефона")
-        self.assertNotIn("Без воды", text, "пожелания — только в полной карточке")
+        self.assertIn("💬 Пожелания: Без воды", lines, "что нужно сделать, видно сразу (issues.md #123)")
         self.assertNotRegex(text, r"\d{4}-\d{2}-\d{2}", "даты — по-человечески, не ГГГГ-ММ-ДД")
 
     def test_empty_fields_are_hidden(self):
@@ -88,10 +88,10 @@ class ShortAndFullCards(CardsBase):
         order = self.seed(collected={"topic": topic, "wishes": "Без воды", "methodics": "приложена"},
                           claimed_by=WRITER, claimed_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         full = control_bot._full_card(order, "worker")
-        for block in ("📝 Тема\n" + topic, "📋 Требования\n🎓 Оригинальность: 70%\n📘 Методичка: приложена",
-                      "💬 Пожелания\nБез воды", "🕒 Взят в работу: сегодня в ", "🛠 Статус: В работе",
-                      "🔖 Заказ irina-1-a"):
+        for block in ("📝 Тема\n" + topic, "🎓 Оригинальность: 70%", "📘 Методичка: приложена\n💬 Пожелания: Без воды",
+                      "🕒 Взят в работу: сегодня в ", "\n🛠 В работе\n"):
             self.assertIn(block, full)
+        self.assertNotIn("irina-1-a", full, "в номере заказа — id клиента (issues.md #123)")
 
     def test_full_card_never_exceeds_a_telegram_message(self):
         order = self.seed(collected={"topic": "т" * 5000, "wishes": "п" * 5000, "methodics": "м" * 5000})

@@ -610,10 +610,10 @@ class Turn:
             for q in self.questions:        # клиент передумал: прежний вопрос исполнителю больше не нужен
                 if q["kind"] == "deadline" and q["order_id"] == s["order_id"] and q["decision"] is None:
                     db.decide_question(q["id"], "gone", applied=True)
-            db.add_question(self.key, self.chat_id, s["order_id"], "deadline", _change_text(old, fields), payload=change, audience="writer")
+            db.add_question(self.key, self.chat_id, s["order_id"], "deadline", _change_lines(old, fields), payload=change, audience="writer")
             self.questions = db.chat_questions(self.key, self.chat_id)
             return {"ok": True, "order_id": s["order_id"], "state": "спросили исполнителя, успеет ли он. Пока ничего не изменено: скажи, что узнаешь и напишешь"}
-        text = _change_text(old, fields)
+        text = _change_lines(old, fields)
         apply_change(s, change)
         self.changed.add(s["order_id"])
         if s.get("claimed_by"):
@@ -1284,6 +1284,17 @@ def _change_text(old: dict, fields: dict) -> str:
     show = lambda k, v: agent._human_date(v) or v if k == "deadline" else v     # noqa: E731
     return "; ".join(f"{agent.FIELD_LABELS[k]}: {agent._for_writer(str(show(k, v)), {})}" + (f" (было: {show(k, old[k])})" if old.get(k) else "")
                      for k, v in fields.items())
+
+
+_CHANGE_LABELS = {"topic": "Тема", "deadline": "Срок", "page_count": "Страниц", "slide_count": "Слайдов", "originality": "Оригинальность",
+                  "methodics": "Методичка", "wishes": "Пожелания"}
+
+
+def _change_lines(old: dict, fields: dict) -> str:
+    """То же, что _change_text, но для карточки исполнителя: по строке на изменение (issues.md #123)."""
+    show = lambda k, v: (agent._human_date(v) or v) if k == "deadline" else v     # noqa: E731
+    return "\n".join(f"• {_CHANGE_LABELS.get(k, agent.FIELD_LABELS[k])}: {agent._for_writer(str(show(k, v)), {})}"
+                     + (f" (было: {show(k, old[k])})" if old.get(k) else "") for k, v in fields.items())
 
 
 def apply_change(order: dict, change: dict) -> None:

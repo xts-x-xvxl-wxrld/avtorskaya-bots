@@ -113,7 +113,7 @@ class Reassign(ReassignBase):
         order = self.order()
         self.assertEqual(order["claimed_by"], WRITER)
         self.assertIsNotNone(order["claimed_at"])
-        self.assertTrue(any(ORDER in t for t in self.to(client, WRITER)))
+        self.assertTrue(any("Вам передан заказ" in t and control_bot.briefs.title(ORDER) in t for t in self.to(client, WRITER)))
         self.assertEqual(self.to(client, REMOVED), [])
         self.assertIsNotNone(control_bot._submit_button(order, WRITER), "новый исполнитель может сдать")
 

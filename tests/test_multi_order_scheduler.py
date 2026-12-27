@@ -128,11 +128,12 @@ class StaffCards(Base):
         self.order("A", COURSE, "in_progress", claimed_by=WRITER)
         self.order("B", ESSAY, "awaiting_prepayment")
         admin = control_bot._format_order(db.get_order("A"), "admin")
-        self.assertIn("🗂 Открытых заказов у клиента: 2 — это «курсовая»", admin)
-        self.assertIn("«эссе» B", admin)
+        self.assertTrue(admin.startswith("📚 Курсовая «Маркетинг»"), admin)
+        self.assertIn("🗂 Открытых заказов у клиента: 2", admin)
+        self.assertIn("• Эссе «Кант» — ⏳", admin)
         worker = control_bot._format_order(db.get_order("A"), "worker")
-        self.assertIn("это «курсовая»", worker)
-        self.assertNotIn("«эссе» B", worker, "исполнителю — без чужих заказов")
+        self.assertTrue(worker.startswith("📚 Курсовая «Маркетинг»"), worker)
+        self.assertNotIn("Эссе", worker, "исполнителю — без чужих заказов")
 
     def test_single_order_card_has_no_extra_line(self):
         self.order("A", COURSE, "in_progress", claimed_by=WRITER)

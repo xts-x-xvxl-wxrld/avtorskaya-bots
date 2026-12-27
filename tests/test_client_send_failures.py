@@ -109,7 +109,7 @@ class AdminAlert(Base):
         self.assertEqual(len(bot.messages), 1)
         to, text, _ = bot.messages[0]
         self.assertEqual(to, ADMIN)
-        self.assertIn(ORDER, text)
+        self.assertIn(control_bot.briefs.title(ORDER), text)
         self.assertIn("сданная работа после доплаты", text)
 
         await scheduler.check_final_release(TelegramLikeClient(fail=True), "irina", "Ирина")

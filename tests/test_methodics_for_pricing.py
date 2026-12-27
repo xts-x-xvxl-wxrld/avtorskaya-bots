@@ -96,8 +96,8 @@ class PriceCheckLineOnAdminCard(Base):
     def test_volume_is_on_both_cards(self):
         """#118: исполнитель не видел, сколько страниц писать."""
         for role in ("admin", "worker"):
-            self.assertIn("объём (страниц): 25", self.card({"page_count": "25"}, role))
-        self.assertIn("объём (слайдов): 12", self.card({"slide_count": "12"}, "worker"))
+            self.assertIn(" · 25 стр.", self.card({"page_count": "25"}, role))
+        self.assertIn(" · 12 слайдов", self.card({"slide_count": "12"}, "worker"))
 
     def test_no_check_when_client_said_no(self):
         for no in ("нет", "Нет.", "без методички", ""):

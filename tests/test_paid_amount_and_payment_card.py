@@ -50,7 +50,7 @@ class PaidAmountOnCards(CardButtonsBase):
     def test_full_and_broadcast_cards_show_full_payment_when_completed(self):
         order = self.seed(status="completed", price=1000, prepaid_amount=500)
         self.assertIn("💵 Уже оплачено: 1000 ₽", control_bot._full_card(order, "admin"))
-        self.assertIn("💵 Уже оплачено: 1000 ₽", control_bot._format_order(order, "admin"))
+        self.assertIn("💰 1000 ₽ · оплачено 1000 ₽", control_bot._format_order(order, "admin"))
 
 
 class PaymentReviewMenuButton(CardButtonsBase):

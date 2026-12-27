@@ -201,6 +201,8 @@ _ORDER_COLUMNS = {
     "manual_nudge_requested_at": ("TEXT", "text", None),
     "manual_nudge_by": ("INTEGER", "int", None),
     "manual_nudge_at": ("TEXT", "text", None),
+    # Имя заказа и список «Что нужно» для карточек команды (bot/briefs.py, issues.md #123): {name, todo, topic, of, files, tries}
+    "brief": ("TEXT NOT NULL DEFAULT '{}'", "json", {}),
 }
 
 # Всё, что save_session принимает в **extra (плюс order_id). Имя осталось от прежней
@@ -1425,6 +1427,22 @@ def list_sessions_by_status(persona: str, statuses: list[str]) -> list[dict]:
     """Заказы персоны в этих стадиях — по одному dict'у на заказ (у чата их может быть несколько)."""
     placeholders = ",".join("?" for _ in statuses)
     return _orders_where(f"persona=? AND status IN ({placeholders})", (persona, *statuses))
+
+
+def list_orders_in_work(persona: str) -> list[dict]:
+    """Оплаченные заказы персоны, по которым ещё идёт работа, взятые и свободные (briefs.write_due)."""
+    return _orders_where("persona=? AND status IN ('in_progress','revision_requested','revision_in_progress')", (persona,))
+
+
+def open_order_names() -> list[dict]:
+    """Из чего складывается имя каждого открытого заказа (briefs.title): без переписки и чатов."""
+    conn = _connect()
+    try:
+        rows = conn.execute("SELECT order_id, collected, brief FROM active_orders "
+                            "WHERE status NOT IN ('completed', 'cancelled', 'declined')").fetchall()
+        return [{"order_id": o, "collected": json.loads(c or "{}"), "brief": json.loads(b or "{}")} for o, c, b in rows]
+    finally:
+        conn.close()
 
 
 def list_unbroadcast_orders() -> list[dict]:

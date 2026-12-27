@@ -118,7 +118,7 @@ class CardsWithFiles(CardButtonsBase):
         with mock.patch.object(db, "list_unbroadcast_orders", return_value=[order]), \
                 mock.patch.object(db, "list_subscribers", return_value=[WRITER]):
             await control_bot._broadcast_new_orders(client)
-        self.assert_card(client, WRITER, [f"claim:{ORDER}".encode()], self.client_files)
+        self.assert_card(client, WRITER, [f"claim:{ORDER}".encode(), f"m:full:orders:0:{ORDER}".encode()], self.client_files)
 
     async def test_correction_notice_keeps_reply_button(self):
         self.seed(status="revision_requested", correction_text="Поправьте введение", correction_notified=False)

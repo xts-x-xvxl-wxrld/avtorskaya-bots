@@ -14,7 +14,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-from . import agent, client_files, db, one_loop, outcomes, presence
+from . import agent, briefs, client_files, db, one_loop, outcomes, presence
 
 logger = logging.getLogger(__name__)
 
@@ -335,6 +335,13 @@ async def tick(client, persona_key: str, persona_name: str) -> list[asyncio.Task
             for chat in db.chats_with_open_events(persona_key) if ready(chat, persona_key, now)]
 
 
+async def _write_briefs(persona_key: str) -> None:
+    try:
+        await briefs.write_due(persona_key)
+    except Exception:
+        logger.exception("briefs failed persona=%s", persona_key)
+
+
 async def run_loop(client, persona_key: str, persona_name: str) -> None:
     if agent.ONE_LOOP != "on":
         logger.warning("ONE_LOOP=%s: %s клиентам отвечает прежний код (issues.md #118)", agent.ONE_LOOP,
@@ -346,10 +353,13 @@ async def run_loop(client, persona_key: str, persona_name: str) -> None:
         await catch_up(client, persona_key)
     except Exception:
         logger.exception("inbox catch-up failed persona=%s", persona_key)
+    writing: asyncio.Task | None = None
     tasks: set[asyncio.Task] = set()        # ссылки: иначе задачу может убрать сборщик мусора
     while True:
         try:
             tasks = {t for t in tasks if not t.done()} | set(await tick(client, persona_key, persona_name))
         except Exception:
             logger.exception("inbox tick failed persona=%s", persona_key)
+        if writing is None or writing.done():       # имя и «Что нужно» для карточек команды; ответам клиентам не мешает
+            writing = asyncio.create_task(_write_briefs(persona_key))
         await asyncio.sleep(POLL_SECONDS)

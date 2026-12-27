@@ -14,11 +14,11 @@ from telethon.errors import InputUserDeactivatedError, MessageNotModifiedError, 
 # .env — до импорта модулей бота: переключатели agent (COLLECT_HANDLER и др.) читаются при импорте (issues.md #61)
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
-from . import agent, db, one_loop, sheets
+from . import agent, briefs, db, one_loop, sheets
 from .scheduler import (CLIENT_DELIVERY_TEXT_LIMIT, DEFAULT_COMPLETION_TEXT, DEFAULT_REVISION_REPLY_TEXT,
                         MANUAL_NUDGE_AFTER_HOURS, completion_text, files_first, manual_nudge_blocker, manual_nudge_text,
                         ready_text)
-from .pricing import _EMPTY_TEXT_MARKERS, writer_payout
+from .pricing import writer_payout
 from .tg_limits import send_files, send_long_message, split_text
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -32,20 +32,6 @@ DELIVERABLES_DIR = Path(__file__).resolve().parent.parent / "data" / "deliverabl
 # держит задержку уведомления сотрудника/админа в пределах минуты вместо
 # прежних 15 (см. также bot/scheduler.py — та же логика на стороне персоны).
 SCHEDULER_INTERVAL_SECONDS = 60
-
-FIELD_ORDER = ["work_type", "topic", "page_count", "slide_count", "deadline", "originality", "methodics", "wishes", "referral"]
-
-FIELD_ICONS = {
-    "work_type": "📚",
-    "topic": "📝",
-    "page_count": "📄",
-    "slide_count": "📄",
-    "deadline": "⏰",
-    "originality": "🎓",
-    "methodics": "📎",
-    "wishes": "💬",
-    "referral": "🤝",
-}
 
 # (иконка, человекочитаемая метка) на каждый статус заказа — полный список значений
 # status см. в bot/agent.py (stage_instruction). Неизвестный статус просто
@@ -132,7 +118,6 @@ def _other_orders_lines(session: dict, role: str) -> list[str]:
     orders = db.list_chat_orders(session["persona"], session["chat_id"])
     if not agent._is_multi(orders):
         return []
-    labels = agent._order_labels(orders)
     live = agent._live_orders(orders)
     shown = agent._display_orders(orders)
     lines = []
@@ -140,7 +125,7 @@ def _other_orders_lines(session: dict, role: str) -> list[str]:
     # админ всё равно видит его ниже строкой со стадией «✅ Завершён».
     if len(shown) > 1 and any(o["order_id"] == session["order_id"] for o in shown):
         what = "Открытых заказов" if not agent._on_guarantee(shown[0]) else "Сданных заказов на гарантии"
-        lines.append(f"🗂 {what} у клиента: {len(shown)} — это «{labels.get(session['order_id'], '?')}»")
+        lines.append(f"🗂 {what} у клиента: {len(shown)}")
     elif role == "admin":
         lines.append("🗂 Другие заказы клиента:")
     if role == "admin":
@@ -148,7 +133,7 @@ def _other_orders_lines(session: dict, role: str) -> list[str]:
             if o["order_id"] == session["order_id"]:
                 continue
             icon, label = STATUS_LABELS.get(o.get("status"), ("🔘", o.get("status")))
-            lines.append(f"   • «{labels.get(o['order_id'])}» {o['order_id']} — {icon} {label}")
+            lines.append(f"   • {briefs.title(o)} — {icon} {label}")
     return lines
 
 
@@ -175,72 +160,91 @@ def _save(session: dict) -> None:
     db.persist_session(session["persona"], session["chat_id"], session)
 
 
-# «не сообщила», «не указаны», «неизвестно» — ответа нет, сверять нечего (issues.md #122)
-_NOTHING_SAID_RE = re.compile(r"(?:(?:клиент\w*\s+)?(?:пока\s+)?не\s+(?:сообщ|указ|назв|уточн|говор|предостав|прис)\w*|неизвестн\w*|нет\s+данных)$", re.IGNORECASE)
-
-
 def _price_check_lines(collected: dict) -> list[str]:
     """Ручная сверка цены по правилам 23-28 (bot/pricing.py): бот файлы не читает, а комментарий
     calculate_price «сверьте вручную» видит только модель. Здесь — тому, кто может сверить: только
     админу (исполнитель цен не видит). Условия как у комментариев в calculate_price, только «Нет.» с
     точкой тоже считается ответом «нет» (issues.md #34)."""
-    def given(field: str) -> bool:
-        value = (collected.get(field) or "").strip().rstrip(".!").strip()
-        return bool(value) and value.lower() not in _EMPTY_TEXT_MARKERS and not _NOTHING_SAID_RE.match(value)
     lines = []
-    if given("methodics"):
+    if briefs.said(collected.get("methodics")):
         lines.append("⚠️ Есть методичка — сверьте её требования (объём, оригинальность, структура) с ценой")
-    if given("wishes"):
+    if briefs.said(collected.get("wishes")):
         lines.append("⚠️ Есть пожелания — проверьте, не влияют ли они на цену")
     return lines
 
 
 def _format_order(session: dict, role: str) -> str:
-    """Админ видит всё, включая кто клиент и сколько денег. Исполнитель видит
-    только содержание работы — тип, тему, срок, файлы, статус — без личности
-    клиента и без цены. Иконки — только оформление; специально НЕ используем
-    Telegram-разметку (**bold** и т.п.) здесь, потому что часть полей — это
-    свободный текст клиента, и разметка в чужом вводе могла бы что-нибудь
-    сломать или создать поддельную кликабельную ссылку в клиенте админа."""
+    """Карточка в уведомлении (новый, взятый, переданный заказ): то же, что в меню, но сразу с заданием. Админ видит
+    клиента и деньги, исполнитель — только работу. Без Telegram-разметки: часть полей — свободный текст клиента, и
+    разметка в нём могла бы что-нибудь сломать или создать поддельную ссылку. Слова клиента целиком — в «📖 Подробнее»."""
     collected = session["collected"]
-    lines = [f"📄 Заказ {session['order_id']} ({session['persona']})"]
+    lines = _card_header(session)
     if role == "admin":
-        lines.append(f"👤 Клиент: {session.get('client_username') or '(без username)'} (chat_id {session['chat_id']})")
-    lines.extend(_other_orders_lines(session, role))
-    lines.append("")
-
-    for field in FIELD_ORDER:
-        value = collected.get(field)
-        if value:
-            icon = FIELD_ICONS.get(field, "•")
-            suffix = ""
-            if field == "deadline":
-                suffix = _deadline_suffix(value)
-            lines.append(f"{icon} {agent.FIELD_LABELS.get(field, field)}: {value}{suffix}")
-
-    files = _uploaded_files(session["persona"], session["chat_id"], session.get("order_started_at"), session.get("order_id"))
-    if files:
-        lines.append(f"📂 Файлов от клиента: {len(files)}")
-    if session.get("claimed_at"):
-        lines.append(f"🕒 Взято в работу: {session['claimed_at']}")
+        lines.append(f"👤 {_client_label(session)}")
+        if money := _money_line(session):
+            lines.append(money)
+    lines += _other_orders_lines(session, role) + _essence_lines(session, FULL_FIELD_CHARS, role)
+    lines += _task_block(session, role)
+    if files := _files_line(session):
+        lines += ["", files]
     if role == "admin" and session.get("claimed_by") and _claimant(session) is None:
-        lines.append("⚠️ Исполнитель больше не в команде — передайте заказ: 🗂 Заказы → ⚠️ Проблемные")
+        lines += ["", "⚠️ Исполнитель больше не в команде — передайте заказ: 🗂 Заказы → ⚠️ Проблемные"]
+    if role == "admin" and (checks := _price_check_lines(collected)):
+        lines += ["", *checks]
+    if notes := _status_notes(session):
+        lines += ["", *notes]
+    return _clip("\n".join(lines), CARD_TEXT_LIMIT - 300)       # запас на заголовок уведомления
 
-    price_checks = _price_check_lines(collected) if role == "admin" else []
-    if role == "admin" and (session.get("price") is not None or session.get("prepaid_amount") is not None
-                            or price_checks):
-        lines.append("")
-        if session.get("price") is not None:
-            lines.append(f"💰 Цена: {session['price']} ₽")
-        if _paid_amount(session) is not None:
-            lines.append(f"💵 Уже оплачено: {_paid_amount(session)} ₽")
-        lines.extend(price_checks)
 
-    lines.append("")
-    status_icon, status_label = STATUS_LABELS.get(session["status"], ("🔘", session["status"]))
-    lines.append(f"{status_icon} Статус: {status_label}")
-    lines.extend(_status_notes(session))
-    return "\n".join(lines)
+def _essence_lines(session: dict, topic_chars: int, role: str = "admin") -> list[str]:
+    """Полная тема (если она не вся в имени), срок и оригинальность."""
+    collected, lines = session["collected"], []
+    topic = str(collected.get("topic") or "").strip()
+    topic = topic if role == "admin" else agent._for_writer(topic, session)
+    if topic and topic.lower() != briefs.short_name(session).lower():
+        lines.append(f"📝 {_clip(topic, topic_chars)}")
+    if collected.get("deadline"):
+        lines.append(f"⏰ {_human_deadline(collected['deadline'])}")
+    if briefs.said(collected.get("originality")):
+        lines.append(f"🎓 Оригинальность: {_one_line(collected['originality'], 100)}")
+    return lines
+
+
+def _client_words(session: dict, role: str, limit: int) -> list[str]:
+    """Методичка и пожелания, как их записали со слов клиента; «нет» не показываем, исполнителю — без контактов и цены."""
+    collected, lines = session["collected"], []
+    if role != "admin":
+        collected = {k: agent._for_writer(str(collected.get(k) or ""), session) for k in ("methodics", "wishes")}
+    if methodics := briefs.said(collected.get("methodics")):
+        lines.append(f"📘 Методичка: {_clip(briefs.without_file_name(methodics), limit)}")
+    if wishes := briefs.said(collected.get("wishes")):
+        lines.append(f"💬 Пожелания: {_clip(wishes, limit)}")
+    return lines
+
+
+def _task_block(session: dict, role: str) -> list[str]:
+    """«Что нужно» списком; пока списка нет — слова клиента. Правки — всегда словами клиента."""
+    if items := briefs.todo(session):
+        lines = ["", "Что нужно:", *(f"• {i}" for i in items)]
+    else:
+        lines = ["", *words] if (words := _client_words(session, role, TASK_FIELD_CHARS)) else []
+    return lines + _correction_block(session)
+
+
+def _correction_block(session: dict, limit: int = 1500) -> list[str]:
+    if session["status"] not in ("revision_requested", "revision_in_progress") or not session.get("correction_text"):
+        return []
+    return ["", "🔧 Клиент просит исправить:", _clip(session["correction_text"], limit)]
+
+
+def _files_line(session: dict) -> str:
+    files = _uploaded_files(session["persona"], session["chat_id"], session.get("order_started_at"), session.get("order_id"))
+    return f"📎 Файлов от клиента: {len(files)}" if files else ""
+
+
+def _more_button(key: str, order_id: str):
+    """«📖 Подробнее» под уведомлением: та же карточка в разделе меню, раскрытая."""
+    return Button.inline("📖 Подробнее", _fit_callback(f"m:full:{key}:0:{order_id}", f"m:cat:{key}:0"))
 
 
 def _status_notes(session: dict) -> list[str]:
@@ -489,16 +493,9 @@ async def _register_bot_commands(client: TelegramClient) -> None:
 def _order_line(session: dict) -> str:
     """Однострочная подпись заказа — сейчас только в списке заказов снятого исполнителя
     (_removed_writer_orders_view). Тема обрезается, чтобы строка оставалась короткой."""
-    work_type = session["collected"].get("work_type") or "Без типа"
-    topic = session["collected"].get("topic")
-    deadline = session["collected"].get("deadline")
-    label = work_type
-    if topic:
-        short_topic = topic if len(topic) <= 24 else topic[:23] + "…"
-        label += f": {short_topic}"
-    if deadline and len(label) < 40:
-        label += f" — {deadline}"
-    return label
+    deadline = _parse_deadline(session["collected"].get("deadline"))
+    name = briefs.title(session)
+    return f"{name}, до {_human_day(deadline)}" if deadline and _human_day(deadline) not in name else name
 
 
 async def _display_name(client: TelegramClient, telegram_id: int) -> str:
@@ -565,7 +562,7 @@ async def _apply_claim(client: TelegramClient, order_id: str, sender_id: int) ->
         if telegram_id == sender_id:
             continue
         try:
-            await client.send_message(telegram_id, f"Заказ {order_id} забрал(а) {claimant_name}.")
+            await client.send_message(telegram_id, f"✅ {claimant_name} взял(а) заказ: {briefs.title(order_id)}")
         except _UNREACHABLE_ERRORS as exc:
             await _mark_unreachable(client, telegram_id, exc)
         except Exception:
@@ -573,12 +570,12 @@ async def _apply_claim(client: TelegramClient, order_id: str, sender_id: int) ->
 
     order = db.get_order(order_id)
     if order:
-        admin_text = f"Заказ {order_id} взял(а) в работу {claimant_name}.\n\n{_format_order(order, 'admin')}"
+        admin_text = f"✅ {claimant_name} взял(а) заказ\n\n{_format_order(order, 'admin')}"
         for admin_id in _admin_ids():
             if admin_id == sender_id:
                 continue
             try:
-                await client.send_message(admin_id, admin_text)
+                await client.send_message(admin_id, admin_text, buttons=[[_more_button("active", order_id), Button.inline("🏠 Меню", "m:home")]])
             except Exception:
                 logger.exception("Failed to notify admin=%s about claim order_id=%s", admin_id, order_id)
     await _refresh_payment_cards(client, order_id)
@@ -632,14 +629,15 @@ async def _apply_reassign(client: TelegramClient, order_id: str, new_id: int | N
         order["correction_notified"] = False
     _save(order)
 
+    name = briefs.title(order)
     actor_name = await _display_name(client, actor_id)
     old_name = await _display_name(client, old_id) if old_id else "никто"
     new_name = await _display_name(client, new_id) if new_id else "свободные заказы"
 
     if old_id and old_id != actor_id and _is_authorized(old_id):
-        text = (f"✅ Ваш запрос на отказ принят: заказ {order_id} снят с вас — сдавать по нему больше "
+        text = (f"✅ Ваш запрос на отказ принят, заказ снят с вас: {name}. Сдавать по нему больше "
                 "ничего не нужно." if release_granted else
-                f"Заказ {order_id} снят с вас администратором — сдавать по нему больше ничего не нужно.")
+                f"Администратор снял с вас заказ: {name}. Сдавать по нему больше ничего не нужно.")
         try:
             await client.send_message(old_id, text)
         except Exception:
@@ -647,14 +645,16 @@ async def _apply_reassign(client: TelegramClient, order_id: str, new_id: int | N
 
     if new_id and new_id != actor_id:
         role = _role_for(new_id) or "worker"
-        text = f"Вам передан заказ {order_id}:\n{_format_order(order, role)}"
+        text = f"👉 Вам передан заказ\n\n{_format_order(order, role)}"
+        rows = _my_order_buttons(order, new_id) or []
+        rows.append([_more_button("my", order_id), Button.inline("🏠 Меню", "m:home")])
         if order["status"] == "revision_requested":
             text += "\n\nПо заказу есть правки клиента — они придут следующим сообщением."
         elif order.get("delivered_at") or order.get("worker_replied_at"):
             text += "\n\nПрежний исполнитель уже сдал результат, он на проверке у администратора. " \
                     "Если его вернут на доработку — уведомление придёт вам."
         try:
-            await _send_card(client, new_id, text, _my_order_buttons(order, new_id))
+            await _send_card(client, new_id, text, rows)
         except Exception:
             logger.exception("Failed to notify new claimant=%s about reassign order_id=%s", new_id, order_id)
 
@@ -662,7 +662,7 @@ async def _apply_reassign(client: TelegramClient, order_id: str, new_id: int | N
         if admin_id == actor_id:
             continue
         try:
-            await client.send_message(admin_id, f"Заказ {order_id}: {actor_name} передал(а) его — {old_name} → {new_name}.")
+            await client.send_message(admin_id, f"👉 {actor_name} передал(а) заказ: {name}\n{old_name} → {new_name}")
         except Exception:
             logger.exception("Failed to notify admin=%s about reassign order_id=%s", admin_id, order_id)
 
@@ -710,7 +710,7 @@ async def _apply_pause_payment(client: TelegramClient, order_id: str, note: str 
         try:
             await client.send_message(
                 claimed_by,
-                f"Заказ {order_id}: приостановите работу — оплата клиента пока не "
+                f"⏸ {briefs.title(order)}\nПриостановите работу — оплата клиента пока не "
                 "подтвердилась банком. Сообщим, когда можно будет продолжать.",
             )
         except Exception:
@@ -739,7 +739,7 @@ async def _apply_resume_payment(client: TelegramClient, order_id: str) -> tuple[
     claimed_by = _claimant(order)
     if claimed_by:
         try:
-            await client.send_message(claimed_by, f"Оплата по заказу {order_id} подтверждена — можно продолжать/начинать работу.")
+            await client.send_message(claimed_by, f"▶️ {briefs.title(order)}\nОплата подтверждена — можно продолжать/начинать работу.")
         except Exception:
             logger.exception("Failed to notify claimant=%s about payment resume order_id=%s", claimed_by, order_id)
 
@@ -769,7 +769,7 @@ async def _apply_resume_generic(client: TelegramClient, persona: str, chat_id: i
         try:
             await client.send_message(
                 claimed_by,
-                f"Заказ {', '.join(order_ids)}: спорная ситуация решена, можно продолжать работу.",
+                f"▶️ {', '.join(map(briefs.title, order_ids))}\nСпорная ситуация решена, можно продолжать работу.",
             )
         except Exception:
             logger.exception("Failed to notify claimant=%s about escalation resume chat=%s", claimed_by, chat_id)
@@ -858,7 +858,7 @@ async def _apply_release_withdraw(client: TelegramClient, order_id: str, sender_
     name = await _display_name(client, sender_id)
     for admin_id in _admin_ids():
         try:
-            await client.send_message(admin_id, f"↩️ {name} отозвал(а) запрос на отказ от заказа {order_id} — "
+            await client.send_message(admin_id, f"↩️ {name} отозвал(а) запрос на отказ: {briefs.title(order)} — "
                                                 "заказ остаётся за ним(ней), решать ничего не нужно.")
         except Exception:
             logger.exception("Failed to notify admin=%s about release withdraw order_id=%s", admin_id, order_id)
@@ -975,7 +975,7 @@ async def _apply_reject_deliverable(client: TelegramClient, order_id: str, reaso
             try:
                 await client.send_message(
                     admin_id,
-                    f"⚠️ Заказ {order_id}: вы одобрили сдачу работы, но админ {actor_name} только что "
+                    f"⚠️ {briefs.title(order)}: вы одобрили сдачу работы, но админ {actor_name} только что "
                     "отправил её на доработку раньше, чем это ушло клиенту — отправка отменена.",
                 )
             except Exception:
@@ -986,7 +986,7 @@ async def _apply_reject_deliverable(client: TelegramClient, order_id: str, reaso
         try:
             await client.send_message(
                 claimed_by,
-                f"Заказ {order_id}: работа отправлена на доработку администратором.\n"
+                f"❌ Работу вернули на доработку: {briefs.title(order)}\n"
                 f"Комментарий: {reason}\n\n"
                 "Исправьте и сдайте заново кнопкой ниже.",
                 buttons=[[Button.inline("📤 Сдать заново", f"sub:w:{order_id}")]],
@@ -1037,7 +1037,7 @@ async def _apply_reject_reply(client: TelegramClient, order_id: str, reason: str
             try:
                 await client.send_message(
                     admin_id,
-                    f"⚠️ Заказ {order_id}: вы одобрили ответ на правки, но админ {actor_name} только что "
+                    f"⚠️ {briefs.title(order)}: вы одобрили ответ на правки, но админ {actor_name} только что "
                     "отправил его на доработку раньше, чем это ушло клиенту — отправка отменена.",
                 )
             except Exception:
@@ -1048,7 +1048,7 @@ async def _apply_reject_reply(client: TelegramClient, order_id: str, reason: str
         try:
             await client.send_message(
                 claimed_by,
-                f"Заказ {order_id}: ответ на правки отправлен на доработку администратором.\n"
+                f"❌ Ответ на правки вернули на доработку: {briefs.title(order)}\n"
                 f"Комментарий: {reason}\n\n"
                 "Исправьте и ответьте заново кнопкой ниже.",
                 buttons=[[Button.inline("📤 Ответить заново", f"sub:r:{order_id}")]],
@@ -1240,11 +1240,11 @@ def _submit_draft_view(order_id: str, letter: str, payload: dict, intro: bool = 
             body = ("Пришлите файл и/или текст ответа на правки — можно несколькими сообщениями. "
                     "Новый текст заменяет прежний. ⚠️ Текст ответа после проверки администратором "
                     "уйдёт клиенту как есть — пишите его клиенту, не команде.")
-        text = f"📤 Заказ {order_id} — {what}.\n\n{body}\n\nКогда всё готово — нажмите «Отправить на проверку»."
+        text = f"📤 {briefs.title(order_id)} — {what}.\n\n{body}\n\nКогда всё готово — нажмите «Отправить на проверку»."
     else:
         label = "комментарий" if letter == "w" else "текст ответа"
         text = (
-            f"📤 Заказ {order_id} — {what}.\n"
+            f"📤 {briefs.title(order_id)} — {what}.\n"
             f"Принято файлов: {len(payload.get('paths') or [])}, {label}: {'есть' if payload.get('note') else 'нет'}.\n\n"
             "Ещё файл или текст — или нажмите «Отправить на проверку»."
         )
@@ -1427,7 +1427,7 @@ def _replace_draft_view(order_id: str, letter: str, current: list[str], payload:
                         intro: bool = False) -> tuple[str, list]:
     what = "готовой работы" if letter == "d" else "ответа на правки"
     listing = "\n".join(f"{i}. {Path(p).name}" for i, p in enumerate(current, 1)) or "(файлов нет)"
-    text = f"📝 Заказ {order_id} — замена файлов {what}.\n\nСейчас в сдаче:\n{listing}"
+    text = f"📝 {briefs.title(order_id)} — замена файлов {what}.\n\nСейчас в сдаче:\n{listing}"
     cancel = [Button.inline("✖ Отмена", f"rpl:no:{letter}:{order_id}")]
     if intro:
         if letter == "d":
@@ -1577,14 +1577,14 @@ async def _replace_apply(client: TelegramClient, sender_id: int, action: str, le
             order["deliverable_paths"] = result
             order["deliverable_approved"] = False
             order["deliverable_review_notified"] = True  # карточку разошлём сами, ниже
-            notice = f"Заказ {order_id}: администратор {what} в готовой работе перед отправкой клиенту."
+            notice = f"{briefs.title(order)}: администратор {what} в готовой работе перед отправкой клиенту."
         else:
             order["worker_reply_paths"] = result
             if payload.get("text"):
                 order["worker_reply_text"] = payload["text"]
             order["worker_reply_approved"] = False
             order["worker_reply_review_notified"] = True
-            notice = f"Заказ {order_id}: администратор {what} в ответе на правки перед отправкой клиенту."
+            notice = f"{briefs.title(order)}: администратор {what} в ответе на правки перед отправкой клиенту."
         _save(order)
         db.clear_pending_admin_input(sender_id)
         _discard_draft_files([p for p in current if p not in result])  # заменённые файлы (issues.md #28)
@@ -1653,16 +1653,18 @@ async def _send_card(client: TelegramClient, to: int, text: str, buttons, files=
 
 async def _broadcast_new_orders(client: TelegramClient) -> None:
     for session in db.list_unbroadcast_orders():
+        if briefs.awaited(session):
+            continue
         files = _uploaded_files(session["persona"], session["chat_id"], session.get("order_started_at"), session.get("order_id"))
-        buttons = [Button.inline("✅ Взять заказ", f"claim:{session['order_id']}")]
+        buttons = [[Button.inline("✅ Взять заказ", f"claim:{session['order_id']}")], [_more_button("orders", session["order_id"])]]
         for telegram_id in _reachable_subscribers():
             role = _role_for(telegram_id)
             if role is None:
                 continue
-            text = "Новый оплаченный заказ:\n" + _format_order(session, role)
+            text = "🆕 Новый заказ\n\n" + _format_order(session, role)
             try:
                 await _send_card(client, telegram_id, text, buttons, files,
-                                 f"Файлы клиента к заказу {session['order_id']}")
+                                 f"Файлы клиента: {briefs.title(session)}")
             except _UNREACHABLE_ERRORS as exc:
                 await _mark_unreachable(client, telegram_id, exc)
             except Exception:
@@ -1687,7 +1689,7 @@ async def _notify_corrections(client: TelegramClient) -> None:
                 name = await _display_name(client, claimed_by)
                 await _alert_admins(
                     client,
-                    f"⚠️ По заказу {session['order_id']} пришли правки, но исполнитель {name} больше "
+                    f"⚠️ Пришли правки: {briefs.title(session)}. Но исполнитель {name} больше "
                     "не в команде — правки ему не отправлены. Передайте заказ — правки уйдут новому "
                     "исполнителю.",
                     _hand_over_buttons(session["order_id"]),
@@ -1701,21 +1703,21 @@ async def _notify_corrections(client: TelegramClient) -> None:
             # ответить сейчас нельзя (_submit_precheck), после отправки прежнего ответа
             # клиенту scheduler снова поставит правки в очередь — придёт карточка с кнопкой.
             text = (
-                f"{prefix}Клиент дописал правки по заказу {session['order_id']}, пока ваш ответ "
-                f"на проверке у администратора:\n{session['correction_text']}\n\n"
+                f"🔧 {prefix}Клиент дописал правки: {briefs.title(session)}\n"
+                f"Ваш ответ пока на проверке у администратора.\n\n{session['correction_text']}\n\n"
                 "Ответить на них можно будет после проверки — придёт ещё одно уведомление с кнопкой."
             )
             buttons = None
         else:
             text = (
-                f"{prefix}Правки по заказу {session['order_id']}:\n{session['correction_text']}\n\n"
+                f"🔧 {prefix}Правки: {briefs.title(session)}\n\nКлиент просит исправить:\n{session['correction_text']}\n\n"
                 "Ответить (можно приложить файл) — кнопкой ниже."
             )
             buttons = [[Button.inline("📤 Ответить на правки", f"sub:r:{session['order_id']}")]]
         files = _uploaded_files(session["persona"], session["chat_id"], session.get("order_started_at"), session.get("order_id"))
         try:
             await _send_card(client, claimed_by, text, buttons, files,
-                             f"Файлы клиента к заказу {session['order_id']}")
+                             f"Файлы клиента: {briefs.title(session)}")
         except Exception:
             logger.exception("Failed to notify claimant=%s about correction order_id=%s", claimed_by, session["order_id"])
             # Повторим на следующем тике, но после нескольких неудач подряд говорим админам —
@@ -1725,7 +1727,7 @@ async def _notify_corrections(client: TelegramClient) -> None:
                 name = await _display_name(client, claimed_by)
                 await _alert_admins(
                     client,
-                    f"⚠️ Не удаётся отправить исполнителю {name} правки по заказу {session['order_id']} "
+                    f"⚠️ Не удаётся отправить исполнителю {name} правки: {briefs.title(session)} "
                     f"({CORRECTION_NOTIFY_ALERT_AFTER} попытки подряд). Возможно, он заблокировал бота. "
                     "Попытки продолжаются; заказ можно передать другому.",
                     _hand_over_buttons(session["order_id"]),
@@ -1754,20 +1756,20 @@ async def _notify_new_files(client: TelegramClient) -> None:
         claimed_by = _claimant(order)
         if claimed_by is None:
             if order.get("claimed_by") and not order.get("orphan_alerted"):
-                await _alert_admins(client, f"⚠️ По заказу {order_id} клиент прислал файл, но исполнитель больше не в команде. "
+                await _alert_admins(client, f"⚠️ Клиент прислал файл: {briefs.title(order)}. Но исполнитель больше не в команде. "
                                             "Передайте заказ — файл уйдёт новому исполнителю.", _hand_over_buttons(order_id))
                 order["orphan_alerted"] = True
                 _save(order)
             continue
-        text = (f"📎 Новый файл от клиента по заказу {order_id}. Посмотрите, нет ли в нём новых требований: "
+        text = (f"📎 Новый файл от клиента: {briefs.title(order)}\nПосмотрите, нет ли в нём новых требований: "
                 "если они меняют работу, напишите администратору.")
         try:
-            await _send_card(client, claimed_by, text, None, files, f"Файлы клиента к заказу {order_id}")
+            await _send_card(client, claimed_by, text, None, files, f"Файлы клиента: {briefs.title(order)}")
         except Exception:
             logger.exception("Failed to send new files to claimant=%s order_id=%s", claimed_by, order_id)
             _new_file_failures[order_id] = _new_file_failures.get(order_id, 0) + 1
             if _new_file_failures[order_id] == CORRECTION_NOTIFY_ALERT_AFTER:
-                await _alert_admins(client, f"⚠️ Не удаётся отправить исполнителю новый файл клиента по заказу {order_id} "
+                await _alert_admins(client, f"⚠️ Не удаётся отправить исполнителю новый файл клиента: {briefs.title(order)} "
                                             f"({CORRECTION_NOTIFY_ALERT_AFTER} попытки подряд). Возможно, он заблокировал бота. "
                                             "Попытки продолжаются; заказ можно передать другому.", _hand_over_buttons(order_id))
             continue
@@ -1797,12 +1799,14 @@ def _paused_scope_note(session: dict) -> str:
             "Ниже — заказ, о котором шла речь.\n\n")
 
 
-def _decision_body(session: dict, names: dict | None, full: bool) -> str:
+def _decision_body(session: dict, names: dict | None, full: bool, task: bool = False) -> str:
     """Общая часть карточек «Ждут решения» (эскалация, проверка сдачи/ответа, оплата):
     та же короткая или полная карточка заказа, что и в разделах меню (issues.md #40)."""
     body = (_full_card if full else _short_card)(session, "admin", names)
     # Предупреждения, без которых решение принимать нельзя (клиент дописал правки после
     # ответа, срочно), — и в короткой карточке тоже.
+    if task and not full:
+        body = "\n".join([body, *_task_block(session, "admin"), ""]).rstrip()
     warnings = [line for line in _status_notes(session) if line.startswith(("➕", "🚨")) and line not in body]
     return "\n".join([body, *warnings])
 
@@ -1979,11 +1983,11 @@ async def _notify_escalations(client: TelegramClient) -> None:
 
         if count == 0:
             for claimed_by, order_ids in _chat_claimants(session["persona"], session["chat_id"]).items():
-                ids = ", ".join(order_ids)
+                ids = ", ".join(map(briefs.title, order_ids))
                 try:
                     await client.send_message(
                         claimed_by,
-                        f"Заказ {ids}: по этому заказу возникла спорная ситуация, "
+                        f"⏸ {ids}\nПо заказу возникла спорная ситуация, "
                         "администратор сейчас разбирается с клиентом напрямую. Пожалуйста, "
                         "приостановите работу над заказом — сообщим, когда можно будет продолжать.",
                     )
@@ -1998,20 +2002,13 @@ async def _notify_escalations(client: TelegramClient) -> None:
 def _decline_card(session: dict) -> str:
     """Карточка для админов: персона сама вежливо отказала клиенту по технической теме. Только
     текст без Telegram-разметки — поля свободный ввод клиента (см. _format_order)."""
-    collected = session["collected"]
-    lines = [
-        "🚫 Отказали клиенту: техническая тема",
-        f"Аккаунт: {session['persona']}",
-        f"Клиент: {session.get('client_username') or '(без username)'} (chat_id {session['chat_id']})",
-    ]
-    for field in ("work_type", "topic", "deadline"):
-        if collected.get(field):
-            lines.append(f"{FIELD_ICONS.get(field, '•')} {agent.FIELD_LABELS.get(field, field)}: {collected[field]}")
+    lines = ["🚫 Отказали клиенту: техническая тема", f"📚 {briefs.title(session, subject=True)}", f"👤 {_client_label(session)}",
+             *_essence_lines(session, FULL_FIELD_CHARS)]
     lines.append(f"Причина: {session.get('decline_reason') or 'не указана'}")
     lines.append("")
     lines.append(
         "Бот сам вежливо отказал клиенту, чат не на паузе. Если хотите взять заказ — напишите "
-        f"клиенту вручную из аккаунта {session['persona']}: бот сам замолчит в этом чате."
+        f"клиенту вручную из аккаунта {PERSONA_LABELS.get(session['persona'], session['persona'])}: бот сам замолчит в этом чате."
     )
     return "\n".join(lines)
 
@@ -2069,7 +2066,7 @@ async def _notify_payment_reviews(client: TelegramClient) -> None:
         for admin_id in _admin_ids():
             try:
                 sent = await _send_card(client, admin_id, text, buttons, files,
-                                        f"Чек / файлы клиента к заказу {session['order_id']}")
+                                        f"Чек / файлы клиента: {briefs.title(session)}")
                 delivered += 1
                 if getattr(sent, "id", None) and len(split_text(text)) == 1:
                     cards.append([admin_id, sent.id])   # карточку из одного сообщения можно обновить (#70)
@@ -2098,7 +2095,7 @@ def _money_totals(payment: dict) -> tuple[int, int]:
 def _money_card(payment: dict, confirm: str = "") -> tuple[str, list]:
     """Карточка заявленного перевода. confirm — «yes»/«no»: вопрос перед вторым нажатием. Только для админов."""
     orders = [db.get_order(o["order_id"]) or {"order_id": o["order_id"]} for o in payment["orders"]]
-    labels, (total, before) = agent._order_labels(orders), _money_totals(payment)
+    labels, (total, before) = {o["order_id"]: briefs.title(o if o.get("persona") else None) for o in orders}, _money_totals(payment)
     client = next((o for o in orders if o.get("persona")), payment)
     lines = [f"💰 Проверьте поступление: {total - before} ₽", f"👤 {_client_label(client)}", ""]
     lines += [f"• {labels[o['order_id']]}: {'доплата' if o['final'] else 'предоплата'} {o['due']} ₽" for o in payment["orders"]]
@@ -2206,22 +2203,24 @@ def _ask_card(q: dict, confirm: bool = False) -> tuple[str, list]:
     order = db.get_order(q["order_id"]) or {"order_id": q["order_id"]}
     data = lambda action: f"ask:{action}:{q['id']}"      # noqa: E731
     if q["audience"] == "writer":
-        text = f"⏰ Заказ {q['order_id']}: клиент просит изменить срок. Успеете?\n\n{q['text']}"
+        text = f"⏰ Клиент просит изменить срок. Успеете?\n📚 {briefs.title(q['order_id'])}\n\n{q['text']}"
         yes, no = ASK_YES_NO["deadline"]
         return text, [] if q["decision"] else [[Button.inline(yes, data("yes")), Button.inline(no, data("no"))]]
     title = {**one_loop.WHY_BY_CODE, "money_back": "Клиент просит вернуть деньги", "complaint": "Серьёзная жалоба", "guarantee": "Правки после гарантии",
              "price": "Нужна цена", "fact": "Клиент спрашивает о нас", "other": "Нужен ваш ответ"}.get(q["kind"], "Нужен ваш ответ")
     lines = [f"❓ {title}", f"👤 {_client_label(order if order.get('persona') else q)}"]
     if order.get("status"):
-        lines.append(f"📄 {agent._order_labels([order])[order['order_id']]}: {agent._STATUS_HUMAN.get(order['status'], order['status'])}"
-                     + (f", цена {order['price']} ₽" if order.get("price") else ""))
-        c, paid = order.get("collected") or {}, _paid_amount(order)
-        if about := [f"{agent.FIELD_LABELS[k]}: {agent._human_date(c[k]) or c[k] if k == 'deadline' else _one_line(c[k], 200)}"
-                     for k in ("topic", "deadline", "page_count", "slide_count", "originality") if c.get(k)]:
-            lines.append("📝 " + "; ".join(about))
+        volume, paid = _volume_text(order["collected"]), _paid_amount(order)
+        lines.insert(1, f"📚 {briefs.title(order, subject=True)}" + (f" · {volume}" if volume else ""))
+        status = agent._STATUS_HUMAN.get(order["status"], order["status"])
+        lines.append(f"📍 {status[:1].upper()}{status[1:]}" + (f" · цена {order['price']} ₽" if order.get("price") else ""))
+        lines += _essence_lines(order, SHORT_TOPIC_CHARS)
+        if q["kind"] in ("price", "money_back", "complaint", "guarantee"):
+            lines += _task_block(order, "admin")
         if q["kind"] in ("money_back", "complaint"):
             lines.append(f"💳 Клиент заплатил: {paid or 0} ₽")
-    lines += ["", q["text"]] + ([f"💬 Клиент: «{_one_line(q['words'], 600)}»"] if q["words"] else [])
+    asked = "" if q["kind"] == "price" and q["text"].startswith("Назовите цену: ") else q["text"]       # это уже в заголовке
+    lines += ["", *([asked] if asked else [])] + ([f"💬 Клиент: «{_one_line(q['words'], 600)}»"] if q["words"] else [])
     if q["decision"]:
         return "\n".join([*lines, "", _ask_stamp(q)]), []
     if suggest := q["payload"].get("suggest"):
@@ -2271,7 +2270,7 @@ async def _notify_questions(client: TelegramClient) -> None:
                     db.decide_question(q["id"], "gone", applied=True)
                 continue        # исполнитель ушёл из команды — получит тот, кому передадут заказ
             try:
-                await client.send_message(writer, f"✏️ Заказ {q['order_id']} изменился: {q['text']}")
+                await client.send_message(writer, f"✏️ Заказ изменился: {briefs.title(order)}\n\n{q['text']}")
                 db.decide_question(q["id"], "told", applied=True)
             except Exception:
                 logger.exception("Failed to tell claimant=%s about change of order=%s", writer, q["order_id"])
@@ -2395,9 +2394,8 @@ def _deliverable_review_card(session: dict, names: dict | None = None,
     _send_deliverable_review (пуш и /reviews) и очереди «📥 Ждут решения»."""
     text = (
         f"📦 Работа на проверку\n\n"
-        f"{_decision_body(session, names, full)}\n\n"
-        f"💬 Комментарий исполнителя (только для команды, клиенту не уходит): "
-        f"{session.get('deliverable_note') or '(нет)'}\n\n"
+        f"{_decision_body(session, names, full, task=True)}\n\n"
+        + (f"💬 Комментарий исполнителя (клиенту не уходит): {session['deliverable_note']}\n\n" if session.get("deliverable_note") else "") +
         f"📨 Клиент получит файлы с текстом: «{ready_text(session) if (left := _left_to_pay(session)) else completion_text(session)}»"
         + (f"\n💳 В том же сообщении — реквизиты второй части, {left} ₽: работа уходит до доплаты." if left else "")
     )
@@ -2429,7 +2427,7 @@ async def _send_deliverable_review(client: TelegramClient, session: dict, admin_
     for admin_id in (admin_ids if admin_ids is not None else _admin_ids()):
         try:
             await _send_card(client, admin_id, text, buttons, paths,
-                             f"Сданная работа по заказу {session['order_id']}")
+                             f"Сданная работа: {briefs.title(session)}")
             delivered += 1
         except Exception:
             logger.exception("Failed to notify admin=%s about deliverable review order_id=%s", admin_id, session["order_id"])
@@ -2453,7 +2451,7 @@ def _reply_review_card(session: dict, names: dict | None = None,
     """Тот же принцип, что и _deliverable_review_card, но для ответа на правки."""
     text = (
         f"🔧 Ответ на правки на проверку\n\n"
-        f"{_decision_body(session, names, full)}\n\n"
+        f"{_decision_body(session, names, full, task=True)}\n\n"
         f"📨 Клиент получит этот текст как есть: "
         f"«{session.get('worker_reply_text') or DEFAULT_REVISION_REPLY_TEXT}»"
         f"{'' if session.get('worker_reply_text') else ' (исполнитель текста не написал — стандартный)'}"
@@ -2477,7 +2475,7 @@ async def _send_reply_review(client: TelegramClient, session: dict, admin_ids: l
     for admin_id in (admin_ids if admin_ids is not None else _admin_ids()):
         try:
             await _send_card(client, admin_id, text, buttons, paths,
-                             f"Ответ на правки по заказу {session['order_id']}")
+                             f"Ответ на правки: {briefs.title(session)}")
             delivered += 1
         except Exception:
             logger.exception("Failed to notify admin=%s about reply review order_id=%s", admin_id, session["order_id"])
@@ -2511,7 +2509,7 @@ async def _notify_client_send_failures(client: TelegramClient) -> None:
                 await client.send_message(
                     admin_id,
                     f"⚠️ Аккаунт {session['persona']} не может отправить клиенту {who} "
-                    f"(заказ {session.get('order_id') or '—'}) уже "
+                    f"({briefs.title(session)}) уже "
                     f"{session['client_send_failures']} раз подряд.\n"
                     f"{session.get('client_send_failure_info') or ''}\n\n"
                     "Статус заказа не менялся, попытки продолжаются раз в минуту. Возможно, клиент "
@@ -2664,16 +2662,6 @@ def _deadline_when_text(days_left: int) -> str:
     return f"через {days_left} дн."
 
 
-def _deadline_suffix(value: str) -> str:
-    """Приписка вида ' (через 5 дн.)' к сроку сдачи в карточке заказа (_format_order) —
-    не парсится, просто игнорируется, если модель когда-то сохранила не ГГГГ-ММ-ДД."""
-    deadline = _parse_deadline(value)
-    if deadline is None:
-        return ""
-    days_left = (deadline - date.today()).days
-    return f" ({_deadline_when_text(days_left)})"
-
-
 # Пороги дней-до-срока → номер стадии напоминания (см. db._SESSION_EXTRA_COLUMNS
 # ['deadline_reminder_stage']): чем меньше дней осталось, тем выше стадия. Идём по
 # ним от большей к меньшей, чтобы не отправить два напоминания за один тик, если
@@ -2703,12 +2691,7 @@ async def _notify_deadline_reminders(client: TelegramClient) -> None:
             continue
 
         order_id = session.get("order_id") or f"{session['persona']}-{session['chat_id']}"
-        topic = session["collected"].get("topic") or "(без темы)"
-        work_type = session["collected"].get("work_type") or "?"
-        text = (
-            f"⏰ Срок сдачи по заказу {order_id} ({work_type}, «{topic}») — "
-            f"{deadline.isoformat()} ({_deadline_when_text(days_left)})."
-        )
+        text = f"⏰ Срок сдачи: {_human_day(deadline)} ({_deadline_when_text(days_left)})\n📚 {briefs.title(session)}"
 
         claimed_by = _claimant(session)
         recipients = {claimed_by} if claimed_by else set()
@@ -2771,7 +2754,7 @@ async def _notify_unanswered_corrections(client: TelegramClient) -> None:
             try:
                 await client.send_message(
                     claimed_by,
-                    f"⏰ {prefix}Правки по заказу {order_id} ждут вашего ответа уже {waiting}\n\n{excerpt}",
+                    f"⏰ {prefix}Правки ждут вашего ответа уже {waiting}\n📚 {briefs.title(session)}\n\nКлиент просит исправить:\n{excerpt}",
                     buttons=[[Button.inline("📤 Ответить на правки", f"sub:r:{order_id}")]],
                 )
             except Exception:
@@ -2780,7 +2763,7 @@ async def _notify_unanswered_corrections(client: TelegramClient) -> None:
             who = await _display_name(client, claimed_by) if claimed_by else "исполнитель больше не в команде"
             await _alert_admins(
                 client,
-                f"⏰ {prefix}Правки по заказу {order_id} без ответа уже {waiting} ({who}).",
+                f"⏰ {prefix}Правки без ответа уже {waiting} ({who})\n📚 {briefs.title(session)}",
                 _hand_over_buttons(order_id),
             )
 
@@ -2798,8 +2781,10 @@ async def _notify_unanswered_corrections(client: TelegramClient) -> None:
 
 MONTHS_SHORT = ("янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")
 PERSONA_LABELS = {"irina": "Ирина", "albert": "Альберт"}
+SHORT_TOPIC_CHARS = 300    # тема в короткой карточке: настоящие темы короче
 SHORT_LINE_CHARS = 60      # одна строка короткой карточки (тема и т.п.) — дальше «…»
 FULL_FIELD_CHARS = 1500    # одно поле клиента в полной карточке
+TASK_FIELD_CHARS = 700     # то же в коротких карточках: внизу ещё следующий шаг, он не должен обрезаться
 CARD_TEXT_LIMIT = 4000     # с запасом до 4096 символов сообщения Telegram
 CALLBACK_DATA_LIMIT = 64   # байт callback_data у инлайн-кнопки (лимит Telegram)
 STALE_CARD_TEXT = "Карточка устарела — откройте меню: /start"
@@ -2852,10 +2837,7 @@ def _volume_text(collected: dict) -> str:
 
 def _card_header(session: dict) -> list[str]:
     """Две строки, всегда сверху и в одном порядке: что это за работа и в каком она состоянии."""
-    collected = session["collected"]
-    work_type = _one_line(collected.get("work_type") or "Заказ без типа", 40)
-    title = f"📚 {work_type[:1].upper()}{work_type[1:]}"
-    volume = _volume_text(collected)
+    title, volume = f"📚 {briefs.title(session, subject=True)}", _volume_text(session["collected"])
     if volume:
         title += f" · {volume}"
     if session["status"] == "in_progress" and not session.get("claimed_by"):
@@ -2867,7 +2849,8 @@ def _card_header(session: dict) -> list[str]:
 
 
 def _client_label(session: dict) -> str:
-    client = session.get("client_username") or "клиент без username"
+    # только для админа: без username клиента больше никак не найти, а номера заказа на карточке нет (issues.md #123)
+    client = session.get("client_username") or "клиент без username" + (f" (id {session['chat_id']})" if session.get("chat_id") else "")
     persona = PERSONA_LABELS.get(session.get("persona"), session.get("persona") or "?")
     return f"{client} · {persona}"
 
@@ -2934,7 +2917,6 @@ def _next_step_lines(session: dict) -> list[str]:
 def _short_card(session: dict, role: str, names: dict | None = None) -> str:
     """Короткая карточка: заголовок и по одному факту на строку, пустые поля не показываем."""
     names = names or {}
-    collected = session["collected"]
     lines = _card_header(session)
     if role == "admin":
         lines.append(f"👤 {_client_label(session)}")
@@ -2947,18 +2929,13 @@ def _short_card(session: dict, role: str, names: dict | None = None) -> str:
     multi = _other_orders_lines(session, "worker")
     if multi:
         lines.append(multi[0])
-    if collected.get("deadline"):
-        lines.append(f"⏰ {_human_deadline(collected['deadline'])}")
-    if collected.get("topic"):
-        lines.append(f"📝 {_one_line(collected['topic'])}")
+    lines += _essence_lines(session, SHORT_TOPIC_CHARS, role)
     if role != "admin":
-        if collected.get("originality"):
-            lines.append(f"🎓 {_one_line(collected['originality'], 40)}")
-        files = _uploaded_files(session["persona"], session["chat_id"], session.get("order_started_at"),
-                                session.get("order_id"))
-        if files:
-            lines.append(f"📎 Файлов от клиента: {len(files)}")
-    lines.extend(_next_step_lines(session))
+        if files := _files_line(session):
+            lines.append(files)
+        lines += _task_block(session, role)
+    if steps := _next_step_lines(session):
+        lines += [*([""] if role != "admin" else []), *steps]
     return "\n".join(lines)
 
 
@@ -2976,8 +2953,6 @@ def _full_card(session: dict, role: str, names: dict | None = None) -> str:
     names = names or {}
     collected = session["collected"]
     lines = _card_header(session)
-    if session.get("order_id"):
-        lines.append(f"🔖 Заказ {session['order_id']}")
     if role == "admin":
         lines.append(f"👤 {_client_label(session)}")
     lines.extend(_other_orders_lines(session, role))
@@ -2985,20 +2960,15 @@ def _full_card(session: dict, role: str, names: dict | None = None) -> str:
     if collected.get("topic"):
         lines += ["", "📝 Тема", _clip(collected["topic"], FULL_FIELD_CHARS)]
 
-    requirements = []
-    if collected.get("originality"):
-        requirements.append(f"🎓 Оригинальность: {_clip(collected['originality'], FULL_FIELD_CHARS)}")
-    if collected.get("methodics"):
-        requirements.append(f"📘 Методичка: {_clip(collected['methodics'], FULL_FIELD_CHARS)}")
-    files = _uploaded_files(session["persona"], session["chat_id"], session.get("order_started_at"),
-                            session.get("order_id"))
-    if files:
-        requirements.append(f"📎 Файлов от клиента: {len(files)}")
-    if requirements:
-        lines += ["", "📋 Требования", *requirements]
-
-    if collected.get("wishes"):
-        lines += ["", "💬 Пожелания", _clip(collected["wishes"], FULL_FIELD_CHARS)]
+    if briefs.said(collected.get("originality")):
+        lines += ["", f"🎓 Оригинальность: {_clip(collected['originality'], FULL_FIELD_CHARS)}"]
+    if items := briefs.todo(session):
+        lines += ["", "Что нужно:", *(f"• {i}" for i in items)]
+    if words := _client_words(session, role, FULL_FIELD_CHARS):
+        lines += ["", *(["Со слов клиента полностью:"] if items else []), *words]
+    lines += _correction_block(session)
+    if files := _files_line(session):
+        lines += ["", files]
 
     timing = []
     if collected.get("deadline"):
@@ -3012,9 +2982,9 @@ def _full_card(session: dict, role: str, names: dict | None = None) -> str:
     if timing:
         lines += ["", *timing]
 
-    if collected.get("referral"):
+    if role == "admin" and collected.get("referral"):       # кто привёл клиента — исполнителю это знать незачем
         lines += ["", f"🤝 Реферал: {_clip(collected['referral'], 200)}"]
-        if role == "admin" and session.get("chat_id") is not None:
+        if session.get("chat_id") is not None:
             # issues.md #63: нашёлся ли рекомендатель — кредит ему начисляется сам, без админа
             ref = db.get_referral(session["chat_id"])
             if ref:
@@ -3032,8 +3002,8 @@ def _full_card(session: dict, role: str, names: dict | None = None) -> str:
         if money:
             lines += ["", *money]
 
-    icon, label = STATUS_LABELS.get(session["status"], ("🔘", session["status"]))
-    lines += ["", f"{icon} Статус: {label}", *_status_notes(session)]
+    if notes := _status_notes(session):
+        lines += ["", *notes]
     if role == "admin" and session.get("claimed_by") and _claimant(session) is None:
         lines.append("⚠️ Исполнитель больше не в команде — передайте заказ кнопкой «👉 Передать»")
     return _clip("\n".join(lines), CARD_TEXT_LIMIT)
@@ -3821,7 +3791,7 @@ def run_control_bot() -> None:
             if error:
                 await event.respond(error)
                 return
-            await event.respond(f"Заказ {order_id} возвращён исполнителю на доработку.")
+            await event.respond(f"Возвращено исполнителю на доработку: {briefs.title(order)}")
             return
 
         if kind in (ASK_TEXT_KIND, ASK_PRICE_KIND, ASK_RULE_KIND):
@@ -3859,7 +3829,7 @@ def run_control_bot() -> None:
             if error:
                 await event.respond(error)
                 return
-            await event.respond(f"Готово — текст клиенту по заказу {order_id} сохранён. Карточка с ним "
+            await event.respond(f"Готово — текст клиенту сохранён: {briefs.title(order)}. Карточка с ним "
                                 "разослана админам заново — проверьте и одобрите.")
             return
 
@@ -4031,7 +4001,7 @@ def run_control_bot() -> None:
                 return
             await event.answer()
             try:
-                await send_files(client, event.sender_id, files, f"Чек по заказу {order_id}")
+                await send_files(client, event.sender_id, files, f"Чек: {briefs.title(order)}")
             except Exception:
                 logger.exception("Failed to resend payment proof for order_id=%s", order_id)
             return
@@ -4045,7 +4015,7 @@ def run_control_bot() -> None:
                 return
             await event.answer()
             try:
-                await send_files(client, event.sender_id, files, f"Файл по заказу {order_id}")
+                await send_files(client, event.sender_id, files, f"Файл: {briefs.title(order)}")
             except Exception:
                 logger.exception("Failed to resend review file for order_id=%s kind=%s", order_id, kind)
             return
@@ -4394,7 +4364,7 @@ def run_control_bot() -> None:
             return
         await event.answer()
         try:
-            await send_files(client, event.sender_id, files, f"Файлы по заказу {order_id}")
+            await send_files(client, event.sender_id, files, f"Файлы: {briefs.title(order_id)}")
         except Exception:
             logger.exception("Failed to resend files for order_id=%s to sender=%s", order_id, event.sender_id)
 
@@ -4425,7 +4395,7 @@ def run_control_bot() -> None:
         if error:
             await event.answer(error[:200], alert=True)
             return
-        await event.answer(f"Заказ {order_id} возвращён в свободные.")
+        await event.answer(f"Возвращён в свободные: {briefs.title(order_id)}")
 
     @client.on(events.NewMessage(pattern=r"^/deliver (\S+)"))
     async def _deliver(event: events.NewMessage.Event) -> None:
@@ -4576,7 +4546,7 @@ def run_control_bot() -> None:
         db.set_pending_admin_input(event.sender_id, CLIENT_TEXT_KIND, order_id)
         await event.answer()
         await event.respond(
-            f"Напишите следующим сообщением текст для клиента по заказу {order_id} — например, "
+            f"Напишите следующим сообщением текст для клиента ({briefs.title(order_id)}) — например, "
             "«отчёт об антиплагиате во втором файле». Он уйдёт вместе с файлами, перед стандартным "
             f"текстом: «{DEFAULT_COMPLETION_TEXT}»\n\nДо {CLIENT_DELIVERY_TEXT_LIMIT} символов.",
             buttons=[_cancel_row(CLIENT_TEXT_KIND)],
@@ -4670,10 +4640,11 @@ def run_control_bot() -> None:
 
         claimed_by = _claimant(order)
         await event.respond(
-            f"Заказ {order_id} поставлен на паузу. Клиенту (от лица {order['persona']}) уйдёт "
+            f"⏸ На паузе: {briefs.title(order)}. Клиенту (от лица {order['persona']}) уйдёт "
             "просьба уточнить оплату"
             + (", исполнитель уведомлён, что нужно приостановиться." if claimed_by else " (заказ пока никем не взят).")
-            + f"\nКогда оплата найдётся: /resume_payment {order_id}"
+            + "\nКогда оплата найдётся, нажмите кнопку.",
+            buttons=[[Button.inline("▶️ Оплата нашлась", f"resume_payment:{order_id}")]],
         )
 
     @client.on(events.CallbackQuery(pattern=rb"^money:([a-z]+!?):(\d+)$"))
@@ -4804,7 +4775,7 @@ def run_control_bot() -> None:
 
         claimed_by = _claimant(order)
         await event.respond(
-            f"Заказ {order_id} снят с паузы. Клиенту (от лица {order['persona']}) уйдёт "
+            f"▶️ Снят с паузы: {briefs.title(order)}. Клиенту (от лица {order['persona']}) уйдёт "
             "подтверждение, что всё в порядке"
             + (", исполнитель уведомлён, что можно продолжать." if claimed_by else ".")
         )

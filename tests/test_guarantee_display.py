@@ -119,16 +119,17 @@ class StaffCard(MultiHarness):
         admin = control_bot._format_order(db.get_order("A"), "admin")
         self.assertNotIn("Открытых заказов у клиента", admin)
         self.assertIn("🗂 Другие заказы клиента:", admin)
-        self.assertIn("«эссе» E — ✅ Завершён", admin)
+        self.assertIn("• Эссе «Философия Канта» — ✅ Завершён", admin)
         worker = control_bot._format_order(db.get_order("A"), "worker")
         self.assertNotIn("🗂", worker)
-        self.assertNotIn("«эссе» E", worker)
+        self.assertNotIn("Эссе", worker)
 
     def test_card_with_two_delivered_orders(self):
         self.order("E", ESSAY, "completed", price=3000, prepaid_amount=3000, delivered_at=hours_ago(24))
         self.order("A", COURSE, "completed", price=10000, prepaid_amount=10000, delivered_at=hours_ago(2), focus="A")
         admin = control_bot._format_order(db.get_order("A"), "admin")
-        self.assertIn("🗂 Сданных заказов на гарантии у клиента: 2 — это «курсовая»", admin)
+        self.assertTrue(admin.startswith("📚 Курсовая «Маркетинг в соцсетях»"), admin)
+        self.assertIn("🗂 Сданных заказов на гарантии у клиента: 2", admin)
 
 
 if __name__ == "__main__":

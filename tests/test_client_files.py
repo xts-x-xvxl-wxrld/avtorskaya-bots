@@ -431,7 +431,7 @@ class SeveralUnpaid(Files):
         _, session = await self.send("всё оплатила", [self.photo()], self.pay("всё оплатила", "B", "C"),
                                      text_resp("Проверяем поступление"), says(comes_back=True))
         card = control_bot._money_card(self.claims()[0])[0]
-        for part in ("эссе: предоплата 500 ₽", "реферат: предоплата 2250 ₽", "на чеке 2000 ₽, а ждём 2750 ₽".capitalize()):
+        for part in ("Эссе «Философия Канта»: предоплата 500 ₽", "Реферат «Философия Канта»: предоплата 2250 ₽", "на чеке 2000 ₽, а ждём 2750 ₽".capitalize()):
             self.assertIn(part, card)
         session.update(paused=True, escalation_reason="нужна помощь")      # пауза, начатая до #114
         session["messages"][-1]["promised"] = True
