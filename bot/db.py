@@ -1466,7 +1466,7 @@ def list_unclaimed_orders() -> list[dict]:
 def list_claimed_orders(telegram_id: int) -> list[dict]:
     """Все ещё не завершённые заказы, взятые этим исполнителем/админом — дашборд
     /myorders в control_bot.py (может быть несколько сразу)."""
-    return _orders_where("claimed_by=? AND status != 'completed'", (telegram_id,))
+    return _orders_where("claimed_by=? AND status NOT IN ('completed', 'cancelled', 'declined')", (telegram_id,))
 
 
 def list_active_orders() -> list[dict]:
@@ -2023,6 +2023,12 @@ def open_questions(audience: str | None = None) -> list[dict]:
 
 def questions_to_apply(persona: str) -> list[dict]:
     return _questions_where("persona=? AND decision IS NOT NULL AND applied_at IS NULL", (persona,))
+
+
+def named_prices(limit: int = 15) -> list[tuple[dict, int]]:
+    """Последние цены, которые назвали админы: (детали работы, цена). Без клиента."""
+    asked = _questions_where("kind='price' AND decision='price' AND amount > 0")[-limit:]
+    return [(q["payload"].get("details") or {}, q["amount"]) for q in asked]
 
 
 def update_question(question_id: int, **fields) -> None:

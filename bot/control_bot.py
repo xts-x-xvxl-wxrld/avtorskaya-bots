@@ -19,7 +19,7 @@ from .scheduler import (CLIENT_DELIVERY_TEXT_LIMIT, DEFAULT_COMPLETION_TEXT, DEF
                         MANUAL_NUDGE_AFTER_HOURS, completion_text, files_first, manual_nudge_blocker, manual_nudge_text,
                         ready_text)
 from .pricing import _EMPTY_TEXT_MARKERS, writer_payout
-from .tg_limits import send_long_message, split_text
+from .tg_limits import send_files, send_long_message, split_text
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -175,6 +175,10 @@ def _save(session: dict) -> None:
     db.persist_session(session["persona"], session["chat_id"], session)
 
 
+# «не сообщила», «не указаны», «неизвестно» — ответа нет, сверять нечего (issues.md #122)
+_NOTHING_SAID_RE = re.compile(r"(?:(?:клиент\w*\s+)?(?:пока\s+)?не\s+(?:сообщ|указ|назв|уточн|говор|предостав|прис)\w*|неизвестн\w*|нет\s+данных)$", re.IGNORECASE)
+
+
 def _price_check_lines(collected: dict) -> list[str]:
     """Ручная сверка цены по правилам 23-28 (bot/pricing.py): бот файлы не читает, а комментарий
     calculate_price «сверьте вручную» видит только модель. Здесь — тому, кто может сверить: только
@@ -182,7 +186,7 @@ def _price_check_lines(collected: dict) -> list[str]:
     точкой тоже считается ответом «нет» (issues.md #34)."""
     def given(field: str) -> bool:
         value = (collected.get(field) or "").strip().rstrip(".!").strip()
-        return bool(value) and value.lower() not in _EMPTY_TEXT_MARKERS
+        return bool(value) and value.lower() not in _EMPTY_TEXT_MARKERS and not _NOTHING_SAID_RE.match(value)
     lines = []
     if given("methodics"):
         lines.append("⚠️ Есть методичка — сверьте её требования (объём, оригинальность, структура) с ценой")
@@ -1635,12 +1639,13 @@ async def _send_card(client: TelegramClient, to: int, text: str, buttons, files=
     Если файлы не ушли, карточка всё равно отправляется — с пометкой об этом."""
     if files:
         try:
-            await client.send_file(to, list(files), caption=files_caption)
+            failed = await send_files(client, to, list(files), files_caption, fatal=_UNREACHABLE_ERRORS)
         except _UNREACHABLE_ERRORS:
             raise   # карточка тоже не дойдёт — пусть вызывающий отметит человека (issues.md #57)
-        except Exception:
-            logger.exception("Failed to send card files to=%s", to)
+        if len(failed) == len(files):
             text += "\n\n⚠️ Файлы к этой карточке отправить не удалось."
+        elif failed:
+            text += "\n\n⚠️ Не отправились файлы: " + ", ".join(_one_line(Path(p).name, 60) for p in failed) + "."
     # Длинная тема/пожелания/правки клиента могли не влезть и в 4096 — тогда
     # карточка не уходила совсем (issues.md #26); кнопки остаются на последнем куске.
     return await send_long_message(client, to, text, buttons=buttons)   # последнее сообщение — с кнопками
@@ -2205,7 +2210,7 @@ def _ask_card(q: dict, confirm: bool = False) -> tuple[str, list]:
         yes, no = ASK_YES_NO["deadline"]
         return text, [] if q["decision"] else [[Button.inline(yes, data("yes")), Button.inline(no, data("no"))]]
     title = {**one_loop.WHY_BY_CODE, "money_back": "Клиент просит вернуть деньги", "complaint": "Серьёзная жалоба", "guarantee": "Правки после гарантии",
-             "price": "Нужна цена", "other": "Нужен ваш ответ"}.get(q["kind"], "Нужен ваш ответ")
+             "price": "Нужна цена", "fact": "Клиент спрашивает о нас", "other": "Нужен ваш ответ"}.get(q["kind"], "Нужен ваш ответ")
     lines = [f"❓ {title}", f"👤 {_client_label(order if order.get('persona') else q)}"]
     if order.get("status"):
         lines.append(f"📄 {agent._order_labels([order])[order['order_id']]}: {agent._STATUS_HUMAN.get(order['status'], order['status'])}"
@@ -2219,6 +2224,9 @@ def _ask_card(q: dict, confirm: bool = False) -> tuple[str, list]:
     lines += ["", q["text"]] + ([f"💬 Клиент: «{_one_line(q['words'], 600)}»"] if q["words"] else [])
     if q["decision"]:
         return "\n".join([*lines, "", _ask_stamp(q)]), []
+    if suggest := q["payload"].get("suggest"):
+        lines.append(f"💡 Предлагаю {suggest} ₽" + (f": {_one_line(q['payload'].get('why') or '', 200)}" if q["payload"].get("why") else "")
+                     + "\nЭто прикидка модели, клиент её не видел.")
     if confirm:
         return "\n".join([*lines, "", "❓ Деньги клиенту уже переведены? Заказ закроется, исполнителю напишем остановить работу, клиенту — что деньги отправлены."]), [
             [Button.inline("Да, переведены", data("refunded!"))], [Button.inline("◀️ Назад", data("back"))]]
@@ -2227,12 +2235,14 @@ def _ask_card(q: dict, confirm: bool = False) -> tuple[str, list]:
     buttons = []
     if yes_no := ASK_YES_NO.get(q["kind"]):
         buttons.append([Button.inline(label, data(action)) for label, action in zip(yes_no, ("yes", "no")) if label])
+    if q["payload"].get("suggest") and order.get("status") not in (None, "cancelled", "declined"):
+        buttons.append([Button.inline(f"✅ Назначить {q['payload']['suggest']} ₽", data(f"take{q['payload']['suggest']}"))])
     if order.get("status") and order["status"] not in ("cancelled", "declined") and q["kind"] in ("price", "guarantee", "other", "complaint", "promise"):
         buttons.append([Button.inline("💰 Назвать цену", data("price"))])
     if q["kind"] in ("money_back", "complaint") and order.get("status") not in (None, "cancelled"):
         buttons.append([Button.inline("💸 Деньги вернули, закрыть заказ", data("refunded"))])
     buttons.append([Button.inline("✍️ Ответить", data("text"))])
-    if q["kind"] not in ("failed", "price", "payment"):
+    if q["kind"] not in ("failed", "price", "payment", "fact"):
         buttons.append([Button.inline("✋ Обычные условия, без исключений", data("refuse"))])
     if q["payload"].get("files"):
         buttons.append([Button.inline("🧾 Чек", data("show"))])
@@ -4021,7 +4031,7 @@ def run_control_bot() -> None:
                 return
             await event.answer()
             try:
-                await client.send_file(event.sender_id, files, caption=f"Чек по заказу {order_id}")
+                await send_files(client, event.sender_id, files, f"Чек по заказу {order_id}")
             except Exception:
                 logger.exception("Failed to resend payment proof for order_id=%s", order_id)
             return
@@ -4035,7 +4045,7 @@ def run_control_bot() -> None:
                 return
             await event.answer()
             try:
-                await client.send_file(event.sender_id, files, caption=f"Файл по заказу {order_id}")
+                await send_files(client, event.sender_id, files, f"Файл по заказу {order_id}")
             except Exception:
                 logger.exception("Failed to resend review file for order_id=%s kind=%s", order_id, kind)
             return
@@ -4384,7 +4394,7 @@ def run_control_bot() -> None:
             return
         await event.answer()
         try:
-            await client.send_file(event.sender_id, files, caption=f"Файлы по заказу {order_id}")
+            await send_files(client, event.sender_id, files, f"Файлы по заказу {order_id}")
         except Exception:
             logger.exception("Failed to resend files for order_id=%s to sender=%s", order_id, event.sender_id)
 
@@ -4678,7 +4688,7 @@ def run_control_bot() -> None:
             return
         if action == "file":
             await event.answer()
-            await client.send_file(event.sender_id, payment["receipts"], caption="Чек клиента")
+            await send_files(client, event.sender_id, payment["receipts"], "Чек клиента")
             return
         if payment["decision"]:
             await event.answer(f"Уже решено: {_money_stamp(payment, await _display_name(client, payment['decided_by']))}", alert=True)
@@ -4702,7 +4712,7 @@ def run_control_bot() -> None:
         text, buttons = _money_card(payment, action if action in ("yes", "no") else "")
         await event.edit(text, buttons=buttons + menu)
 
-    @client.on(events.CallbackQuery(pattern=rb"^ask:([a-z]+!?):(\d+)$"))
+    @client.on(events.CallbackQuery(pattern=rb"^ask:([a-z]+!?|take\d+):(\d+)$"))
     async def _cb_ask(event: events.CallbackQuery.Event) -> None:
         action, question_id = event.pattern_match.group(1).decode(), int(event.pattern_match.group(2))
         q, sender_id = db.get_question(question_id), event.sender_id
@@ -4718,7 +4728,7 @@ def run_control_bot() -> None:
             return
         if action == "show":
             await event.answer()
-            await client.send_file(sender_id, q["payload"].get("files") or [], caption="Чек клиента")
+            await send_files(client, sender_id, q["payload"].get("files") or [], "Чек клиента")
             return
         if q["decision"]:
             await event.answer(f"Уже решено: {_ask_stamp(q)}"[:200], alert=True)
@@ -4732,8 +4742,17 @@ def run_control_bot() -> None:
             await event.respond(prompt, buttons=[_cancel_row(kind)])
             return
         menu = [[Button.inline("🏠 Меню", "m:homenew")]] if is_admin else []
-        if action in ("yes", "no", "refuse", "self", "refunded!"):
-            stamp = await _ask_decide(client, question_id, action.rstrip("!"), sender_id)
+        price = None
+        if action.startswith("take"):       # сумма — с нажатой кнопки: у старой карточки она могла быть за другой объём
+            price, error = _ask_price_error(q, action[4:])
+            if price and price != q["payload"].get("suggest"):
+                error = "Детали заказа изменились. Посмотрите новую карточку."
+            if error:
+                await event.answer(error, alert=True)
+                return
+            action = "price!"
+        if action in ("yes", "no", "refuse", "self", "refunded!", "price!"):
+            stamp = await _ask_decide(client, question_id, action.rstrip("!"), sender_id, amount=price)
             await event.answer(stamp[:200])
             text = _ask_card(db.get_question(question_id))[0]
             try:

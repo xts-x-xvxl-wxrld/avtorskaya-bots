@@ -19,7 +19,7 @@ from telethon.errors import MessageNotModifiedError  # noqa: E402
 from bot import agent, control_bot, db, one_loop, outcomes, scheduler  # noqa: E402
 from test_inbox import ADMIN, Queue  # noqa: E402
 from test_multi_order_agent import CHAT, COURSE  # noqa: E402
-from test_one_loop import PAY, act, says  # noqa: E402
+from test_one_loop import PAY, act, says, suggests  # noqa: E402
 from test_submit_button import FakeCallbackEvent, FakeTelegramClient, _button_data, _StopLoop  # noqa: E402
 from test_tool_skip_guards import text_resp, tool_resp  # noqa: E402
 
@@ -88,10 +88,94 @@ class Team(Queue):
         return await self.tick(*responses)
 
 
+class SuggestedPrice(Team):
+    """Работы нет в прайсе: цену предлагает модель, назначает админ (issues.md #122)."""
+    TYPING = {"work_type": "набор текста с рукописи", "topic": "дневник", "deadline": FAR, "page_count": "40"}
+
+    async def asked_price(self, *more):
+        self.order("A", self.TYPING, "collecting", focus="A")
+        await self.client_writes("сколько стоит?", act("count_price"), suggests(), *more, text_resp("Узнаю по цене и напишу"), says(comes_back=True))
+        return db.open_questions()[-1]
+
+    async def test_one_tap_and_the_client_hears_the_price(self):
+        q = await self.asked_price()
+        text, buttons = control_bot._ask_card(q)
+        self.assertIn("💡 Предлагаю 3000 ₽: 40 страниц, перепечатка без написания", text)
+        self.assertIn(f"ask:take3000:{q['id']}", [d.decode() for d in _button_data(buttons)])
+        await self.tap("take3000")
+        await self.news(text_resp("Набор 40 страниц 3000 ₽, предоплата 1500 ₽"), says())
+        order = db.get_order("A")
+        self.assertEqual((order["status"], order["price"], order["admin_price"]), ("quoted", 3000, 3000))
+        self.assertEqual(self.sent, ["Набор 40 страниц 3000 ₽, предоплата 1500 ₽"])
+        await self.client_writes("давайте", act("request_prepayment", "давайте"), text_resp(PAY.replace("3500", "1500")), says())
+        self.assertEqual((db.get_order("A")["status"], len(self.sent)), ("awaiting_prepayment", 1))
+        self.assertEqual(db.named_prices(), [(self.TYPING, 3000)], "следующему предложению — образец")
+
+    async def test_another_price_is_typed(self):
+        await self.asked_price()
+        await self.tap("price")
+        await self.type("4500")
+        await self.news(text_resp("Набор 4500 ₽, предоплата 2250 ₽"), says())
+        self.assertEqual(db.get_order("A")["price"], 4500)
+
+    async def test_old_card_cannot_set_the_price_of_other_details(self):
+        q = await self.asked_price()
+        db.update_question(q["id"], notify_count=1)
+        await self.client_writes("ой, там 80 страниц", act("save_details", "80 страниц", page_count="80"), act("count_price"), suggests(6000, "80 страниц"),
+                                 text_resp("Записала, узнаю и напишу"), says(comes_back=True))
+        again, = db.open_questions()
+        self.assertEqual((again["id"], again["payload"]["suggest"], again["notify_count"]), (q["id"], 6000, 0), "карточка придёт заново")
+        await self.tap("take3000")
+        self.assertIsNone(db.get_question(q["id"])["decision"])
+        await self.tap("take6000", sender=WRITER)
+        self.assertIsNone(db.get_question(q["id"])["decision"], "цену назначает только админ")
+        await self.tap("take6000")
+        self.assertEqual(db.get_question(q["id"])["amount"], 6000)
+
+    async def test_earlier_prices_help_the_next_suggestion(self):
+        q = await self.asked_price()
+        db.decide_question(q["id"], "price", ADMIN, amount=2700, applied=True)
+        self.seen_messages.clear()
+        await self.asked_price()
+        self.assertIn("2700 ₽", next(m[-1]["content"] for m in self.seen_messages if "[Прайс]" in m[-1]["content"]))
+
+
 class Questions(Team):
     async def asked_for_money(self, status="in_progress"):
         self.work(status)
         await self.client_writes("верните деньги", ask("money_back", "Клиент просит возврат"), text_resp("Узнаю и напишу"), says(comes_back=True))
+
+    async def test_refund_made_by_staff_may_be_told(self):
+        """После «Деньги вернули» проверка запрещала сказать это клиенту, и команду спрашивали снова (#122)."""
+        await self.asked_for_money()
+        await self.tap("refunded!")
+        await self.news(text_resp("Деньги вернули переводом"), says(agreed_to="refund"))
+        self.assertEqual((self.sent, db.open_questions("admin")), (["Деньги вернули переводом"], []))
+        await self.client_writes("точно вернули?", ask("money_back", "возврат"), text_resp("Да, вернули"), says(agreed_to="refund", about_orders=[1]))
+        self.assertEqual((self.sent, db.open_questions("admin")), (["Да, вернули"], []))
+
+    async def test_refund_of_one_order_allows_nothing_about_another(self):
+        self.work()
+        self.order("B", COURSE, "in_progress", price=7000, prepaid_amount=3500)
+        turn = one_loop.Turn("irina", "Ирина", CHAT, None, db.get_session("irina", CHAT), {}, "", [], None)
+        turn.questions = [{"order_id": "A", "kind": "money_back", "decision": "refunded", "text": "возврат", "answer": None, "amount": None}]
+        numbers = {o["order_id"]: n for n, o in enumerate(turn.orders(), 1)}
+        self.assertEqual(turn.claims_problem({"agreed_to": "refund", "about_orders": [numbers["A"]]}), "")
+        self.assertIn("вернуть деньги", turn.claims_problem({"agreed_to": "refund", "about_orders": [numbers["B"]]}))
+
+    async def test_question_about_us_has_no_usual_conditions_button(self):
+        self.course()
+        await self.client_writes("чек самозанятого дадите?", ask("fact", "Даём ли чек самозанятого?"), text_resp("Узнаю по чеку и напишу"), says(comes_back=True))
+        text, buttons = control_bot._ask_card(db.open_questions()[-1])
+        data = [d.decode().split(":")[1] for d in _button_data(buttons)]
+        self.assertIn("Клиент спрашивает о нас", text)
+        self.assertEqual(data, ["text", "self", "mute"])
+
+    async def test_cancelled_order_leaves_the_writers_list(self):
+        self.work()
+        self.assertEqual(len(db.list_claimed_orders(WRITER)), 1)
+        db.save_order_state("A", status="cancelled")
+        self.assertEqual(db.list_claimed_orders(WRITER), [])
 
     async def test_card_reaches_the_admin_and_the_answer_reaches_the_client(self):
         await self.asked_for_money()

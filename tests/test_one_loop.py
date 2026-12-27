@@ -31,6 +31,10 @@ def act(name, words=None, order=1, **args):
     return tool_resp(name, {"order": order, **({"client_words": words} if words else {}), **args})
 
 
+def suggests(price=3000, why="40 страниц, перепечатка без написания"):
+    return tool_resp("suggest_price", {"price": price, "why": why})
+
+
 def paid(value):
     return tool_resp("read_payment", {"paid": value})
 
@@ -147,8 +151,55 @@ class Price(Harness):
             with self.subTest(work=work, originality=originality):
                 self.assertEqual(one_loop.person_names_price({"work_type": work, "originality": originality}), expected)
         self.order("A", {**COURSE, "work_type": "научная статья"}, "collecting", focus="A")
-        event, session = await self.run_turn("сколько?", act("count_price"), text_resp("Узнаю цену и напишу"), says(comes_back=True))
+        event, session = await self.run_turn("сколько?", act("count_price"), suggests(), text_resp("Узнаю цену и напишу"), says(comes_back=True))
         self.assertEqual((session["price"], session["paused"], self.asked(), len(event.sent)), (None, 0, ["price"], 1))
+
+    async def test_work_outside_the_price_list_is_never_counted_by_volume(self):
+        """«Набор текста, 40 страниц» стоил как курсовая или конспект (#122). Вид не назван — по-прежнему по объёму, правило 29."""
+        for work, expected in (("набор текста с рукописи", True), ("шпаргалки", True), ("контрольная работа", True), ("письменная работа", False),
+                               ("работа", False), ("выпускная квалификационная работа", False), ("бакалаврская работа", False), ("", False),
+                               ("конспект", False), ("дипломная работа", False)):
+            with self.subTest(work):
+                self.assertEqual(one_loop.person_names_price({"work_type": work, "page_count": "40"}), expected)
+        self.order("A", {"work_type": "набор текста с рукописи", "topic": "дневник", "deadline": COURSE["deadline"], "page_count": "40"}, "collecting", focus="A")
+        event, session = await self.run_turn("сколько?", act("count_price"), suggests(), text_resp("Узнаю по цене и напишу"), says(comes_back=True))
+        self.assertEqual((session["price"], self.asked(), event.sent), (None, ["price"], ["Узнаю по цене и напишу"]), "и без оригинальности")
+        self.assertEqual(db.open_questions()[0]["payload"]["suggest"], 3000)
+        self.assertNotIn("3000", json.dumps(self.seen_messages[-2], ensure_ascii=False), "та, что пишет клиенту, предложения не видит")
+
+    async def test_her_own_guess_does_not_reach_the_client(self):
+        self.order("A", {"work_type": "набор текста", "topic": "дневник", "deadline": COURSE["deadline"], "page_count": "40"}, "collecting", focus="A")
+        event, _ = await self.run_turn("сколько?", act("count_price"), suggests(), text_resp("Примерно 3000 ₽"),
+                                       text_resp("Узнаю по цене и напишу"), says(comes_back=True))
+        self.assertEqual(event.sent, ["Узнаю по цене и напишу"])
+
+    async def test_volume_of_unlisted_work_is_asked_once(self):
+        self.order("A", {"work_type": "шпаргалки", "topic": "история", "deadline": COURSE["deadline"]}, "collecting", focus="A")
+        _, session = await self.run_turn("не знаю сколько", act("count_price"), act("count_price"), suggests(), text_resp("Узнаю и напишу"), says(comes_back=True))
+        self.assertIn("узнай, сколько её", self.results(session)[0][1]["error"])
+        self.assertEqual(self.asked(), ["price"])
+
+    async def test_bad_or_failed_suggestion_leaves_a_plain_question(self):
+        for bad in (suggests(0), suggests(10 ** 7), suggests("дорого"), suggests(True), text_resp("3000")):
+            self.order("A", {"work_type": "набор текста", "topic": "дневник", "deadline": COURSE["deadline"], "page_count": "40"}, "collecting", focus="A")
+            for q in db.open_questions():
+                db.decide_question(q["id"], "gone", applied=True)
+            await self.run_turn("сколько?", act("count_price"), bad, text_resp("Узнаю и напишу"), says(comes_back=True))
+            self.assertEqual([q["payload"].get("suggest") for q in db.open_questions()], [None])
+
+    async def test_similar_kind_is_not_written_instead_of_the_clients_one(self):
+        """Клиент просил набрать рукопись, а записался конспект из прайса (#122)."""
+        self.order("A", {}, "collecting", focus="A")
+        text = "надо набрать текст с рукописи"
+        _, session = await self.run_turn(text, act("save_details", text, work_type="конспект"), act("save_details", text, work_type="набор текста"),
+                                         text_resp("Сколько страниц?"), says())
+        self.assertIn("клиент не говорил", self.results(session)[0][1]["error"])
+        self.assertEqual(session["collected"]["work_type"], "набор текста")
+        for text, kind in (("нужен курсач", "курсовая"), ("преза нужна", "презентация"), ("вкр надо", "диплом"), ("Конспект лекции", "конспект")):
+            with self.subTest(text):
+                self.order("A", {}, "collecting", focus="A")
+                _, session = await self.run_turn(text, act("save_details", text, work_type=kind), text_resp("Какая тема?"), says())
+                self.assertEqual(session["collected"]["work_type"], kind)
 
     async def test_no_originality_needed_has_its_own_price(self):
         self.order("A", {k: v for k, v in COURSE.items() if k != "originality"}, "collecting", focus="A")
@@ -184,6 +235,19 @@ class Price(Harness):
                                              text_resp("Предоплата только 3500 ₽, помочь могу я"), says())
         self.assertIn("отклони сама", self.results(session)[0][1]["error"])
         self.assertEqual((event.sent, self.asked()), (["Предоплата только 3500 ₽, помочь могу я"], []))
+
+    async def test_question_about_us_goes_to_the_team_at_once(self):
+        """«Дадите чек самозанятого?» — «не смогу», никого не спросив (#122). Особые условия она по-прежнему решает сама."""
+        self.course()
+        call = tool_resp("ask_team", {"why": "fact", "question": "Даём ли чек самозанятого?"})
+        event, _ = await self.run_turn("чек самозанятого дадите?", call, text_resp("Узнаю по чеку и напишу"), says(comes_back=True))
+        self.assertEqual((event.sent, self.asked()), (["Узнаю по чеку и напишу"], ["fact"]))
+
+    async def test_marks_of_the_model_are_removed(self):
+        for text, clean in (("Деньги вернули\n@endsection", "Деньги вернули"), ("Хорошо</p>", "Хорошо"), ("<|im_end|>Да", "Да"), ("Да\n```", "Да"),
+                            ("Пишите на ivan@end.ru", "Пишите на ivan@end.ru"), ("Наш канал @endorfin", "Наш канал @endorfin"), ("5 < 6 и 7 > 3", "5 < 6 и 7 > 3")):
+            with self.subTest(text):
+                self.assertEqual(one_loop.plain(text), clean)
 
     async def test_client_hears_that_somebody_looks_into_it(self):
         """Спросила команду, а клиенту отказала: он не знал, что ответа надо ждать (сравнение 2026-12-26). Подсказка — один раз."""

@@ -5070,7 +5070,7 @@ Not covered: an order changed past `payments` and `questions` leaves only its ne
 
 ---
 
-## 122. Live test on an empty database: what broke — OPEN
+## 122. Live test on an empty database: what broke — FIXED 2026-12-27 (offline tests, not deployed)
 
 Production, 2026-12-27 14:42-15:30 MSK, the real database set aside and put back unchanged (13 orders). One test account played new and old clients; dates
 were moved back in the test database to stand for time passing.
@@ -5095,6 +5095,24 @@ Broke, worst first:
 6. Small: a new order's card warns of guidelines and wishes when both are «не сообщила»; a cancelled order stays in the writer's «У вас в работе».
 
 Not tried: several clients at once, Альберт.
+
+**Fixed** (owner agreed to each point):
+
+1. A named kind that the price list does not have (`one_loop.unlisted`) is always priced by an admin, never by volume; rule 29 stays for work whose kind is
+   not named. Originality is not required for it. A listed kind the client never mentioned is refused once («конспект» for retyping). The admin's card
+   carries a price suggested by a separate model call with the price list and the last prices admins set; one press accepts it, or another is typed. The
+   suggestion lives in the question's `payload`, the model that writes to the client does not see it. Changed details bring a new card, and the
+   old card's button no longer works. `config/pricing.json` and `bot/pricing.py` are unchanged. Side effect: «контрольная работа» is not in the price
+   list either, so it goes to an admin too; before it was priced by volume.
+2. What staff decided may be said: `Outcome.allows` in `bot/outcomes.py`, read by the check of the reply. A second refund question for the same order is refused.
+3. `@endsection`, stray tags and code fences are removed before sending (`one_loop.plain`).
+4. Files to the team go as separate albums of photos, documents and audio; a refused album goes one by one, and the card names what did not go
+   (`tg_limits.send_files`). Finished work for a client that mixes photos and documents goes as documents, still all or nothing. The cause
+   is Telegram's rule about albums; the original failure was not reproduced on live Telegram.
+5. Questions about us (`ask_team`, `fact`) go to staff at once, without the «откажи сама» step, and she promises nothing.
+6. «не сообщила» and the like no longer raise the ⚠️ lines; cancelled orders leave the writer's list.
+
+Not checked: the real model with the new prompt (which kind it writes down, how good the suggested prices are), and live Telegram.
 
 ---
 
@@ -5201,3 +5219,4 @@ date, the total owed (6300 ₽), «is the article cancelled already» while the 
 answer asked about again four questions later, and an old staff answer (crypto, contract) that was no longer in the history. All correct, nothing asked of
 staff twice. Not tried live: a new payment and its refusal, a partial payment, a writer's answer, a file, pause and resume.
 #122 found 2026-12-27 by the live test on an empty database; nothing in it is fixed yet.
+#122 fixed 2026-12-27 (offline tests, not deployed): staff price for unlisted work with a suggestion, refund may be told, separate albums, stray marks, questions about us.

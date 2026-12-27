@@ -19,6 +19,7 @@ class Outcome:
     fact: str               # что произошло: и в новости, и в памяти
     now: str = ""           # что сделать, сообщая об этом клиенту
     later: str = ""         # что об этом помнить потом; действует, пока о том же не решили заново
+    allows: str = ""        # какое обещание из one_loop.CONDITIONS после этого — правда: проверка ответа его не запрещает
 
     def __post_init__(self):
         if not self.fact.strip():
@@ -87,7 +88,7 @@ def of_question(q: dict, orders: list[dict]) -> Outcome:
         return Outcome(f"Цена есть ({about}): {price} ₽, предоплата {one_loop._halves(price)[0]} ₽.",
                        "Назови её клиенту и предложи начать; оплатить он сможет, когда согласится.")
     if decision == "refunded":
-        return Outcome(f"Деньги клиенту вернули переводом, заказ закрыт ({name}).", "Сообщи ему об этом.")
+        return Outcome(f"Деньги клиенту вернули переводом, заказ закрыт ({name}).", "Сообщи ему об этом.", allows="refund")
     if decision == "refuse":
         return Outcome(f"По вопросу «{about}» ({name}) решили: исключения нет, действуют обычные условия.", "Скажи это клиенту мягко, без слова «решили».",
                        "О том же второй раз не спрашивай.")
@@ -117,6 +118,15 @@ def _deadline(q: dict, order: dict, about: str, name: str) -> Outcome:
 def news(payments: list[dict], questions: list[dict], orders: list[dict], all_payments: list[dict]) -> list[str]:
     """О чём сейчас написать клиенту."""
     return [of_payment(p, orders, all_payments).news() for p in payments] + [of_question(q, orders).news() for q in questions]
+
+
+def allows(questions: list[dict]) -> dict[str, set[str]]:
+    """Что люди уже разрешили и по каким заказам: {условие: заказы}. Проверка ответа смотрит сюда же, куда новость и память (issues.md #122)."""
+    allowed: dict[str, set[str]] = {}
+    for q in questions:
+        if q["decision"] and q["decision"] not in SILENT and (condition := of_question(q, []).allows):
+            allowed.setdefault(condition, set()).add(q["order_id"])
+    return allowed
 
 
 def history(payments: list[dict], questions: list[dict], orders: list[dict], news_now: str = "") -> list[str]:
