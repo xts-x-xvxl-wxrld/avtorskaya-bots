@@ -5070,6 +5070,34 @@ Not covered: an order changed past `payments` and `questions` leaves only its ne
 
 ---
 
+## 122. Live test on an empty database: what broke — OPEN
+
+Production, 2026-12-27 14:42-15:30 MSK, the real database set aside and put back unchanged (13 orders). One test account played new and old clients; dates
+were moved back in the test database to stand for time passing.
+
+Worked: a new client's greeting, a refused technical work, a killed process and messages sent while the bot was down, a paid order and its refund, silence
+of a paused chat and the answer after «Включить бота», one nudge to a silent client, an unpaid order a month old with a passed deadline (she asks for a new
+date before any money), corrections after the guarantee (asked staff; «Обычные условия» and «Исправить бесплатно» both carried out), a rule saved from an
+answer and used with a new client on an empty database.
+
+Broke, worst first:
+
+1. **A price for work that is not in the price list.** «Набор текста с рукописи, 40 страниц» became a «конспект» and was priced at 8000 ₽; staff were not asked.
+   `person_names_price` looks only at the saved work type, and the model had put the nearest known one there. She also insisted on an originality percent
+   for retyping.
+2. **After staff pressed «Деньги вернули» the client was told «Узнаю по возврату» and staff got the same question again.** The check of the reply forbids
+   agreeing to a refund (`claims_problem`, `agreed_to`) and does not look at whether staff have just made one, so the correct sentence was blocked.
+3. **A stray «@endsection» reached the client** at the end of that reply. It came from the model; nothing cleans such marks.
+4. **The writer got none of the client's files with a correction** (`MediaInvalidError`). Nine files, a photo among documents, went as one album; probably
+   Telegram refuses the mix (not reproduced separately). The card says so, but nobody gets the files. The files were old test uploads.
+5. **She refuses what she cannot know.** «Дадите чек самозанятого?» got «не смогу» without asking staff. That follows the rule «чего нет в условиях, отклони»,
+   but it is a fact about the business; the owner has to say which such questions should be asked.
+6. Small: a new order's card warns of guidelines and wishes when both are «не сообщила»; a cancelled order stays in the writer's «У вас в работе».
+
+Not tried: several clients at once, Альберт.
+
+---
+
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
 confirmed via live testing on both 2026-09-25 (bug reproduced, two
 insufficient fix attempts) and 2026-09-26 (final fix verified live against
@@ -5172,3 +5200,4 @@ Live test of #119-#121, 2026-12-27, 10 client messages and one staff answer, no 
 date, the total owed (6300 ₽), «is the article cancelled already» while the cancel was unconfirmed, the cancel itself, the refund staff had refused, a staff
 answer asked about again four questions later, and an old staff answer (crypto, contract) that was no longer in the history. All correct, nothing asked of
 staff twice. Not tried live: a new payment and its refusal, a partial payment, a writer's answer, a file, pause and resume.
+#122 found 2026-12-27 by the live test on an empty database; nothing in it is fixed yet.
