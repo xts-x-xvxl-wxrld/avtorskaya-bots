@@ -134,6 +134,22 @@ class Checks(Base):
                 self.assertEqual(briefs.todo(order), [])
                 self.assertEqual(briefs.short_name(order), "Игра и дошкольники")
 
+    async def test_volume_unlike_the_order_is_pointed_out(self):
+        self.order(collected={"page_count": 55, "methodics": "photo_1.jpg: объём 40 страниц, не менее 25 источников", "wishes": None})
+        await self.write({"name": "Игра", "todo": ["Не менее 25 источников"]})
+        order = await self.write({"name": "Игра", "todo": ["Не менее 25 источников", "В методичке 40 страниц, в заказе 55"]})
+        self.assertNotIn("не хватило", self.calls[0])
+        self.assertTrue(self.calls[1].endswith("не хватило требований с числами: 40."), self.calls[1])
+        self.assertIn("• В методичке 40 страниц, в заказе 55", control_bot._short_card(order, "worker"))
+
+    async def test_missing_name_is_asked_for_once_more_and_the_list_is_kept(self):
+        self.order()
+        await self.write({**GOOD, "name": "Очень длинное имя, которое на карточку совсем не помещается"})
+        order = await self.write({"name": "Игра и дошкольники", "todo": []})
+        self.assertEqual((briefs.short_name(order), briefs.todo(order)), ("Игра и дошкольники", GOOD["todo"]))
+        await self.write()
+        self.assertEqual(len(self.calls), 2)
+
     async def test_contacts_and_price_never_reach_the_list(self):
         self.order(collected={"wishes": "пишите @client_me, цена 5200"})
         order = await self.write({"name": "Игра", "todo": ["25 источников", "Писать @client_me", "Уложиться в 5200"]})
