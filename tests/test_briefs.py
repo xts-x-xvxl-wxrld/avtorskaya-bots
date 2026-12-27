@@ -142,6 +142,12 @@ class Checks(Base):
         self.assertTrue(self.calls[1].endswith("не хватило требований с числами: 40."), self.calls[1])
         self.assertIn("• В методичке 40 страниц, в заказе 55", control_bot._short_card(order, "worker"))
 
+    def test_dates_and_volumes_are_not_phone_numbers(self):
+        for text in ("сдать до 2027-02-28", "объём 12 000 - 15 000 слов", "данные за 2019 2020 2021 годы", "ГОСТ Р 7.0.100-2018"):
+            self.assertEqual(agent._for_writer(text, {}), text)
+        for phone in ("+7 900 000-00-00", "89000000000", "900 000 00 00", "8 (900) 000 00 00", "2027-02-28 89000000000"):
+            self.assertEqual(agent._for_writer(f"звоните {phone}", {}), "звоните [скрыто]")
+
     async def test_missing_name_is_asked_for_once_more_and_the_list_is_kept(self):
         self.order()
         await self.write({**GOOD, "name": "Очень длинное имя, которое на карточку совсем не помещается"})

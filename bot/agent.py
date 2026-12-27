@@ -3762,6 +3762,10 @@ def _reset_nudges(persona_key: str, chat_id: int, session: dict) -> None:
 _CONTACT_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+|(?:https?://)?t(?:elegram)?\.me/\S+|(?<!\w)@\w{4,}", re.IGNORECASE)
 
 
+# Похоже на телефон, но это требование к работе (issues.md #123): дата, годы подряд, «12 000 - 15 000 слов»
+_NOT_PHONE_RE = re.compile(r"(?:19|20)\d\d-\d\d-\d\d|(?:19|20)\d\d(?:[\s-]+(?:19|20)\d\d){2,}|\d{1,3} 000\s*-\s*\d{1,3} 000")
+
+
 def _for_writer(text: str, order: dict) -> str:
     """Слова клиента для исполнителя: без контактов и без сумм этого заказа — исполнитель не видит ни
     клиента, ни цену (issues.md #2, #11). Другие числа не трогаем: они могут быть частью замечания."""
@@ -3772,7 +3776,7 @@ def _for_writer(text: str, order: dict) -> str:
         return "[скрыто]" if int(re.sub(r"\D", "", m.group(0))) in money else m.group(0)
 
     text = _CONTACT_RE.sub("[скрыто]", text)
-    text = _PHONE_LIKE_RE.sub("[скрыто]", text)
+    text = _PHONE_LIKE_RE.sub(lambda m: m.group(0) if _NOT_PHONE_RE.fullmatch(m.group(0)) else "[скрыто]", text)
     return _NUMBER_RE.sub(hide_amount, text).strip()
 
 
