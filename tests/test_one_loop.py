@@ -387,6 +387,12 @@ class ChangeAndCancel(Harness):
         _, session = await self.run_turn("добавьте главу", act("save_details", "добавьте главу", wishes="ещё глава"), text_resp("Минуту"), says())
         self.assertNotIn("wishes", session["collected"])
 
+    async def test_old_wishes_repeated_by_the_model_are_not_doubled(self):
+        self.order("A", {**COURSE, "wishes": "30 страниц"}, "in_progress", focus="A", price=7000, prepaid_amount=3500)
+        change = lambda: act("save_details", "добавьте анкету", wishes="30 страниц; анкета")    # noqa: E731
+        _, session = await self.run_turn("добавьте анкету", change(), change(), text_resp("Записала"), says())
+        self.assertEqual(session["collected"]["wishes"], "30 страниц; анкета")
+
     async def test_cancel_only_after_the_second_yes(self):
         for status in ("collecting", "quoted", "awaiting_prepayment"):
             with self.subTest(status):

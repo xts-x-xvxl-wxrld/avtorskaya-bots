@@ -241,5 +241,51 @@ class Cards(Base):
             self.assertNotIn("Пожелания", text)
 
 
+class LiveTest(Base):
+    """Что оказалось нечитаемым в живом тесте 28.12.2026."""
+    OLD = {"methodics": "Требования клиента: ГОСТ 7.32-2017, шрифт 14, интервал 1,5, не менее 20 источников, SWOT-анализ.", "wishes": "30 страниц"}
+
+    def test_change_card_shows_only_what_changed(self):
+        fields = {"methodics": self.OLD["methodics"].replace("20 источников", "25 источников"), "wishes": "30 страниц; анализ трёх конкурентов", "deadline": "2027-01-20"}
+        self.assertEqual(one_loop._change_lines({**self.OLD, "deadline": "2027-01-25"}, fields, {}).split("\n"), [
+            "• Методичка: не менее 25 источников (было: не менее 20 источников)", "• Пожелания: анализ трёх конкурентов",
+            f"• Срок: {agent._human_date('2027-01-20')} (было: {agent._human_date('2027-01-25')})"])
+        self.assertEqual(one_loop._change_lines(self.OLD, {"methodics": self.OLD["methodics"].replace(", SWOT-анализ", "")}, {}),
+                         "• Методичка: больше не нужно: SWOT-анализ")
+        self.assertEqual(one_loop._change_lines({"wishes": "нет"}, {"wishes": "анкета"}, {}), "• Пожелания: анкета")
+
+    def test_change_card_hides_contacts_and_price_in_the_old_words_too(self):
+        text = one_loop._change_lines({"wishes": "писать @client_name; уложиться в 5200"}, {"wishes": "анкета"}, {"price": 5200})
+        self.assertNotIn("client_name", text)
+        self.assertNotIn("5200", text)
+
+    async def test_no_reminder_to_check_wishes_once_they_are_listed(self):
+        self.assertIn("⚠️ Есть", control_bot._format_order(self.order(), "admin"))
+        self.assertNotIn("⚠️ Есть", control_bot._format_order(await self.write(GOOD), "admin"))
+
+    async def test_change_card_has_buttons(self):
+        self.order(claimed_by=WRITER)
+        db.add_question("irina", CHAT, OID, "change", "• Пожелания: анкета", audience="writer")
+        bot = Bot()
+        await control_bot._notify_questions(bot)
+        self.assertEqual([b.text for b in bot.sent[0][2][0]], ["📖 Подробнее", "🏠 Меню"])
+
+    def test_claimed_card_leads_to_handing_in(self):
+        text, rows = control_bot._claimed_card(self.order(claimed_by=WRITER), WRITER)
+        self.assertNotIn("Свободен", text)
+        self.assertNotIn("5200", text)
+        self.assertTrue(text.endswith("✅ Взято вами."))
+        self.assertIn("📤 Сдать работу", [b.text for row in rows for b in row])
+
+    async def test_google_error_page_is_not_shown(self):
+        for _ in range(control_bot.SHEET_SYNC_ALERT_THRESHOLD):
+            db.record_sheet_sync_result(False, "<!DOCTYPE html><html><title>Error 502 (Server Error)!!1</title><style>*{margin:0}</style></html>")
+        bot = Bot()
+        await control_bot._check_sheet_sync_health(bot)
+        self.assertIn("Google временно не отвечает (ошибка 502)", bot.text(ADMIN))
+        self.assertNotIn("<", bot.text(ADMIN))
+        self.assertEqual(control_bot._plain_error("PERMISSION_DENIED"), "PERMISSION_DENIED")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -5070,7 +5070,7 @@ Not covered: an order changed past `payments` and `questions` leaves only its ne
 
 ---
 
-## 122. Live test on an empty database: what broke — FIXED 2026-12-27 (offline tests, not deployed)
+## 122. Live test on an empty database: what broke — DEPLOYED 2026-12-27 (branch `code-decides`)
 
 Production, 2026-12-27 14:42-15:30 MSK, the real database set aside and put back unchanged (13 orders). One test account played new and old clients; dates
 were moved back in the test database to stand for time passing.
@@ -5114,7 +5114,7 @@ Not tried: several clients at once, Альберт.
 
 Not checked: the real model with the new prompt (which kind it writes down, how good the suggested prices are), and live Telegram.
 
-## 123. Staff cards nobody could read — FIXED 2026-12-27 (offline tests, not deployed)
+## 123. Staff cards nobody could read — DEPLOYED 2026-12-27 (branch `code-decides`)
 
 What was wrong, seen by rendering every staff message from recorded order data:
 
@@ -5137,7 +5137,27 @@ What was done:
 - Admins see the client's ID only when the client has no username: there is no other way to find them. The text commands `/reassign`, `/pause_payment` and
   `/resume_payment` still take the order number, but cards no longer show it; the buttons do the same.
 
-Not checked: names and lists written by the real model, and live Telegram.
+Checked afterwards with the real model on three real orders and on live Telegram: see #124.
+
+## 124. Live test of #122 and #123 — items 2-5 FIXED 2026-12-28 (offline tests, not deployed), item 1 OPEN
+
+Production, 2026-12-28 02:18-02:43 MSK, an empty test database; the real one was put back unchanged (13 orders). One account played the client, the
+admin and the writer.
+
+Worked: one order from the first message to `completed` (prepayment by a receipt, claim, a change to paid work, hand-in, review, delivery, a correction
+round, the second payment); cards name the work and list «Что нужно», and the list followed the change; retyping a manuscript went to an admin with a
+suggested price, and the typed price reached the client; an order cancelled after a second yes; «чек самозанятого дадите?» went to staff without a promise.
+No errors in the log.
+
+1. **A business plan was priced as an outline: 30 pages × 200 = 6000 ₽.** `bot/pricing.py` looks for the word «план» inside the kind of work, and «бизнес-план»
+   contains it. OPEN: a money rule, the owner decides.
+2. The writer's card «Заказ изменился» repeated the whole text of the requirements twice; the one change (20 → 25 sources) was lost in it, and wishes were
+   doubled. Now `one_loop._change_lines` shows only the parts that differ, hides contacts and prices in the old words too, and the card has buttons.
+3. After «✅ Взять заказ» the card still said «Свободен» and had no buttons. Now it is the taken order's card with «📤 Сдать работу», «📖 Подробнее», «🏠 Меню».
+4. During a Google outage the staff chat got Google's whole error page. Now one line (`control_bot._plain_error`).
+5. The lines «⚠️ Есть методичка / пожелания» stayed on cards that already list the requirements. Now they show only while there is no such list.
+
+Not tried live: several clients at once, Альберт, files from the client in this run.
 
 ---
 
@@ -5246,3 +5266,5 @@ staff twice. Not tried live: a new payment and its refusal, a partial payment, a
 #122 found 2026-12-27 by the live test on an empty database; nothing in it is fixed yet.
 #122 fixed 2026-12-27 (offline tests, not deployed): staff price for unlisted work with a suggestion, refund may be told, separate albums, stray marks, questions about us.
 #123 fixed 2026-12-27 (offline tests 1281/1281, not deployed): order names, «Что нужно» and one layout for all staff cards.
+#122 and #123 deployed 2026-12-27 at the owner's request (branch code-decides 6f378ed, not master; both bots restarted; column active_orders.brief added on start; backup /root/predeploy-123-20261227). Live test 2026-12-28: #124.
+#124 items 2-5 fixed 2026-12-28 (offline tests 1291/1291, not deployed): the change card, the card after taking an order, Google's error page, spare ⚠️ lines. Item 1 (business plan priced as an outline) waits for the owner.

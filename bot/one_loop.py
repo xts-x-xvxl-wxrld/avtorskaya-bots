@@ -575,7 +575,8 @@ class Turn:
             return {"error": "другой вид работы — это новый заказ: open_order"}
         fields = {k: v for k, v in fields.items() if k != "work_type" and str(v) != str(old.get(k) or "")}
         if fields.get("wishes") and old.get("wishes") and not agent._PLAIN_NO_RE.match(str(old["wishes"])):
-            fields["wishes"] = f"{old['wishes']}; {fields['wishes']}"
+            if str(old["wishes"]) not in str(fields["wishes"]):     # модель и сама могла повторить прежнее
+                fields["wishes"] = f"{old['wishes']}; {fields['wishes']}"
         result = agent._tool_update_order(new, fields)
         if result.get("error") or result.get("not_saved"):
             return {"error": f"{result.get('error') or result['note']}. Ничего не изменено"}
@@ -610,10 +611,10 @@ class Turn:
             for q in self.questions:        # клиент передумал: прежний вопрос исполнителю больше не нужен
                 if q["kind"] == "deadline" and q["order_id"] == s["order_id"] and q["decision"] is None:
                     db.decide_question(q["id"], "gone", applied=True)
-            db.add_question(self.key, self.chat_id, s["order_id"], "deadline", _change_lines(old, fields), payload=change, audience="writer")
+            db.add_question(self.key, self.chat_id, s["order_id"], "deadline", _change_lines(old, fields, s), payload=change, audience="writer")
             self.questions = db.chat_questions(self.key, self.chat_id)
             return {"ok": True, "order_id": s["order_id"], "state": "спросили исполнителя, успеет ли он. Пока ничего не изменено: скажи, что узнаешь и напишешь"}
-        text = _change_lines(old, fields)
+        text = _change_lines(old, fields, s)
         apply_change(s, change)
         self.changed.add(s["order_id"])
         if s.get("claimed_by"):
@@ -1290,11 +1291,29 @@ _CHANGE_LABELS = {"topic": "Тема", "deadline": "Срок", "page_count": "С
                   "methodics": "Методичка", "wishes": "Пожелания"}
 
 
-def _change_lines(old: dict, fields: dict) -> str:
-    """То же, что _change_text, но для карточки исполнителя: по строке на изменение (issues.md #123)."""
-    show = lambda k, v: (agent._human_date(v) or v) if k == "deadline" else v     # noqa: E731
-    return "\n".join(f"• {_CHANGE_LABELS.get(k, agent.FIELD_LABELS[k])}: {agent._for_writer(str(show(k, v)), {})}"
-                     + (f" (было: {show(k, old[k])})" if old.get(k) else "") for k, v in fields.items())
+def _parts_of(value) -> list[str]:
+    """Требования по одному: «ГОСТ, 20 источников; SWOT-анализ» — три части; «1,5 интервала» и «7.32-2017» не режем."""
+    return [p.strip().rstrip(".") for p in re.split(r"[;\n]+|,\s+|\.\s+", str(value or "")) if p.strip(" .")]
+
+
+def _change_lines(old: dict, fields: dict, order: dict) -> str:
+    """То же, что _change_text, но для карточки исполнителя: по строке на изменение, а в требованиях и пожеланиях —
+    только то, чем новый текст отличается от прежнего (issues.md #123)."""
+    from bot import briefs     # briefs сам берёт отсюда _chat
+    lines = []
+    for k, v in fields.items():
+        now, was = str(v), str(old.get(k) or "")
+        if k == "deadline":
+            now, was = agent._human_date(now) or now, agent._human_date(was) or was
+        elif k in ("methodics", "wishes"):
+            new, before = _parts_of(now), _parts_of(briefs.said(was))
+            known, left = {p.lower() for p in before}, {p.lower() for p in new}
+            now = "; ".join(p for p in new if p.lower() not in known)
+            was = "; ".join(p for p in before if p.lower() not in left)
+        now, was = agent._for_writer(now, order), agent._for_writer(was, order)
+        if now or was:
+            lines.append(f"• {_CHANGE_LABELS.get(k, agent.FIELD_LABELS[k])}: " + (f"{now} (было: {was})" if now and was else now or f"больше не нужно: {was}"))
+    return "\n".join(lines) or "• Требования записаны другими словами, по сути то же"
 
 
 def apply_change(order: dict, change: dict) -> None:

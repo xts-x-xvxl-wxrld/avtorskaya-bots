@@ -189,7 +189,7 @@ def _format_order(session: dict, role: str) -> str:
         lines += ["", files]
     if role == "admin" and session.get("claimed_by") and _claimant(session) is None:
         lines += ["", "⚠️ Исполнитель больше не в команде — передайте заказ: 🗂 Заказы → ⚠️ Проблемные"]
-    if role == "admin" and (checks := _price_check_lines(collected)):
+    if role == "admin" and not briefs.todo(session) and (checks := _price_check_lines(collected)):    # в «Что нужно» это уже есть
         lines += ["", *checks]
     if notes := _status_notes(session):
         lines += ["", *notes]
@@ -1214,6 +1214,12 @@ def _my_order_buttons(session: dict, sender_id: int) -> list[list] | None:
     if release is not None:
         rows.append([release])
     return rows or None
+
+
+def _claimed_card(order: dict, sender_id: int) -> tuple[str, list[list]]:
+    """Карточка после «Взять заказ»: уже не «Свободен», и сдать работу можно с неё же (issues.md #123)."""
+    return (f"{_format_order(order, _role_for(sender_id))}\n\n✅ Взято вами.",
+            (_my_order_buttons(order, sender_id) or []) + [[_more_button("my", order["order_id"]), Button.inline("🏠 Меню", "m:home")]])
 
 
 def _release_button(session: dict, sender_id: int):
@@ -2270,7 +2276,8 @@ async def _notify_questions(client: TelegramClient) -> None:
                     db.decide_question(q["id"], "gone", applied=True)
                 continue        # исполнитель ушёл из команды — получит тот, кому передадут заказ
             try:
-                await client.send_message(writer, f"✏️ Заказ изменился: {briefs.title(order)}\n\n{q['text']}")
+                await client.send_message(writer, f"✏️ Заказ изменился: {briefs.title(order)}\n\n{q['text']}",
+                                          buttons=[[_more_button("my", order["order_id"]), Button.inline("🏠 Меню", "m:homenew")]])
                 db.decide_question(q["id"], "told", applied=True)
             except Exception:
                 logger.exception("Failed to tell claimant=%s about change of order=%s", writer, q["order_id"])
@@ -2620,6 +2627,15 @@ async def _sync_referrals() -> None:
 SHEET_SYNC_ALERT_THRESHOLD = 3  # подряд неудачных попыток синхронизации, прежде чем бить тревогу
 
 
+def _plain_error(error: str | None) -> str:
+    """Ошибка для людей: Google при сбое отвечает целой веб-страницей (issues.md #123)."""
+    text = str(error or "неизвестна")
+    if re.search(r"<(?:!doctype|html|title|style|p)\b", text, re.IGNORECASE):
+        code = re.search(r"\b[45]\d\d\b", text)
+        return "Google временно не отвечает" + (f" (ошибка {code.group(0)})" if code else "") + ", обычно это проходит само"
+    return _clip(text, 300)
+
+
 async def _check_sheet_sync_health(client: TelegramClient) -> None:
     """Google Таблица — не источник истины для бота (это data/bot.db), но на
     неё смотрят люди; молчаливое расхождение иначе никто не заметит (см.
@@ -2631,7 +2647,7 @@ async def _check_sheet_sync_health(client: TelegramClient) -> None:
     text = (
         f"⚠️ Синхронизация с Google Таблицей не работает уже {state['consecutive_failures']} "
         f"попыток подряд (с {state['last_failure_at']}).\n"
-        f"Последняя ошибка: {state['last_error']}\n\n"
+        f"Последняя ошибка: {_plain_error(state['last_error'])}\n\n"
         "Заказы в самом боте (data/bot.db) продолжают обрабатываться нормально — "
         "проблема только с отражением в таблице."
     )
@@ -4380,8 +4396,8 @@ def run_control_bot() -> None:
             return
         await event.answer("Заказ закреплён за вами.")
         try:
-            msg = await event.get_message()
-            await event.edit(f"{msg.text}\n\n✅ Взято вами.", buttons=None)
+            text, buttons = _claimed_card(db.get_order(order_id), event.sender_id)
+            await event.edit(text, buttons=buttons)
         except Exception:
             logger.exception("Failed to edit claim message for order_id=%s", order_id)
 
