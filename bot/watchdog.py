@@ -146,11 +146,11 @@ def check_database(personas: list[str], now: float) -> dict[str, str]:
             for persona in personas:
                 waiting += conn.execute(
                     "SELECT COUNT(DISTINCT w.chat_id) FROM ("
-                    "SELECT chat_id, created_at FROM events WHERE persona=?1 AND closed_at IS NULL UNION ALL "
-                    "SELECT chat_id, created_at FROM outgoing WHERE persona=?1 AND sent_at IS NULL AND dropped_at IS NULL) w "
-                    "LEFT JOIN sessions s ON s.persona=?1 AND s.chat_id=w.chat_id "
-                    "WHERE COALESCE(s.paused, 0)=0 AND w.created_at BETWEEN ?2 AND ?3",
-                    (persona, now - STUCK_MAX_SECONDS, now - STUCK_SECONDS)).fetchone()[0]
+                    "SELECT chat_id, created_at FROM events WHERE persona=:persona AND closed_at IS NULL UNION ALL "
+                    "SELECT chat_id, created_at FROM outgoing WHERE persona=:persona AND sent_at IS NULL AND dropped_at IS NULL) w "
+                    "LEFT JOIN sessions s ON s.persona=:persona AND s.chat_id=w.chat_id "
+                    "WHERE COALESCE(s.paused, 0)=0 AND w.created_at BETWEEN :oldest AND :newest",
+                    {"persona": persona, "oldest": now - STUCK_MAX_SECONDS, "newest": now - STUCK_SECONDS}).fetchone()[0]
     except sqlite3.Error as exc:
         return {"database": f"База заказов не читается ({type(exc).__name__}). Боты не могут работать, нужна помощь разработчика."}
     if waiting:
