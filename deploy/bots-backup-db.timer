@@ -1,0 +1,11 @@
+# /etc/systemd/system/bots-backup-db.timer
+[Unit]
+Description=Avtorskaya bots database backup, every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+Unit=bots-backup@db.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,17 @@
+# /etc/systemd/system/bots-backup@.service — bots-backup@db: база; bots-backup@full: всё (deploy/backup.sh, issues.md #130)
+[Unit]
+Description=Avtorskaya bots backup (%i)
+
+[Service]
+Type=oneshot
+User=bots
+Group=bots
+ExecStart=/bin/bash /opt/avtorskaya-bots/deploy/backup.sh %i
+TimeoutStartSec=600
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+# data — потому что SQLite в режиме WAL пишет рядом с базой служебный файл, даже когда её только читают
+ReadWritePaths=/var/backups/avtorskaya-bots /opt/avtorskaya-bots/data

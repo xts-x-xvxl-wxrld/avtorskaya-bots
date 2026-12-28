@@ -33,7 +33,10 @@ class Base(unittest.TestCase):
                       mock.patch.object(watchdog.shutil, "disk_usage", lambda _: SimpleNamespace(free=self.free))):
             patch.start()
             self.addCleanup(patch.stop)
-        self.free, self.now = 10 * 1024 ** 3, NOW
+        self.free, self.now, self.copying = 10 * 1024 ** 3, NOW, True
+        self.backups = Path(temp.name) / "backups"
+        (self.backups / "db").mkdir(parents=True)
+        os.environ["BACKUP_DIR"] = str(self.backups)
         db.list_staff()         # создаёт таблицы
 
     def get(self, url, headers=None, data=None):
@@ -54,6 +57,10 @@ class Base(unittest.TestCase):
         before = len(self.sent)
         for _ in range(count):
             self.now += 60
+            if self.copying:
+                for name in ("db/bot-1.db.gz", "bots-1.tar.gz"):
+                    (self.backups / name).touch()
+                    os.utime(self.backups / name, (self.now, self.now))
             for name in self.alive:
                 health._write(name, {"at": self.now})
             watchdog.run(self.now)
@@ -158,6 +165,22 @@ class Alarms(Base):
         self.assertNotIn("TEST-TOKEN", "".join(logs.output))
         self.online = True
         self.assertEqual(len(self.minutes(3)), 1)
+
+    def test_backups_stopped(self):
+        self.minutes()
+        self.copying = False
+        self.assertEqual(self.minutes(60), [])
+        text, = self.minutes(5)
+        self.assertIn("⚠️ ВНИМАНИЕ\nНе делаются резервные копии: базы заказов.", text)
+        self.copying = True
+        self.assertIn("✅ Решено", self.minutes()[0])
+
+    def test_no_backup_alarm_right_after_the_server_was_off(self):
+        self.minutes()
+        self.now, self.copying = self.now + 3 * 86400, False
+        texts = self.minutes(30)
+        self.assertEqual(len(texts), 1)
+        self.assertIn("Сервер не работал", texts[0])
 
     def test_server_was_off(self):
         self.minutes(3)

@@ -36,6 +36,7 @@ NO_MONEY, BAD_KEY = 402, 401        # ответы модели, после ко
 BALANCE_EVERY_SECONDS = 600
 BALANCE_EMPTY_USD = 0.1
 DISK_FREE_BYTES = 1024 ** 3
+BACKUP_LATE_SECONDS = {"db/bot-*.db.gz": 3600, "bots-*.tar.gz": 30 * 3600}      # каждые 15 минут и каждую ночь (issues.md #130)
 DOWNTIME_SECONDS = 300
 REPEAT_SECONDS = (900, 3600, 10800)     # напоминания: через 15 минут, час, дальше каждые 3 часа
 REPEAT_CALM_SECONDS = 86400             # деньги кончаются, но ещё есть: раз в сутки
@@ -165,6 +166,19 @@ def check_disk() -> dict[str, str]:
     return {"disk": f"На сервере заканчивается место: свободно {free // 1024 ** 2} МБ. Когда оно кончится, боты перестанут работать."}
 
 
+def check_backups(state: dict, now: float) -> dict[str, str]:
+    folder, since = Path(os.environ.get("BACKUP_DIR") or "/var/backups/avtorskaya-bots"), state.setdefault("backups_since", now)
+    late = []
+    for pattern, limit in BACKUP_LATE_SECONDS.items():
+        newest = max((f.stat().st_mtime for f in folder.glob(pattern)), default=0)
+        if now - max(newest, since) > limit:
+            late.append("базы заказов" if pattern.startswith("db/") else "ночные полные")
+    if not late:
+        return {}
+    return {"backup": f"Не делаются резервные копии: {', '.join(late)}. Боты работают, но при поломке сервера данные можно потерять.\n"
+                      "На сервере: journalctl -u 'bots-backup@*' -n 50"}
+
+
 def admin_ids() -> list[int]:
     ids = {int(x) for x in (os.environ.get("ADMIN_TELEGRAM_IDS") or "").split(",") if x.strip()}
     try:
@@ -196,7 +210,7 @@ def report(problems: dict[str, str], state: dict, now: float) -> bool:
     open_ = state.setdefault("open", {})
     for key, text in problems.items():
         known = open_.get(key)
-        calm = key == "money_low" or key.startswith("crash:")
+        calm = key in ("money_low", "backup") or key.startswith("crash:")
         if known:
             gap = REPEAT_CALM_SECONDS if calm else REPEAT_SECONDS[min(known["sent"], len(REPEAT_SECONDS)) - 1]
             if now - known["last"] < gap:
@@ -224,11 +238,12 @@ def run(now: float | None = None) -> bool:
     last = state.get("ran")
     if last and now - last > DOWNTIME_SECONDS and not state.get("downtime"):
         state["downtime"] = [last, now]
-        state["units"] = {}         # счёт заново: пока сервер лежал, боты и не могли отмечаться
+        state["units"] = {}         # счёт заново: пока сервер лежал, боты и не могли отмечаться, а копии — делаться
+        state.pop("backups_since", None)
     if state.get("downtime") and send("⚠️ ВНИМАНИЕ\nСервер не работал с {} до {}. Сейчас снова включён.".format(
             *map(_clock, state["downtime"]))):
         del state["downtime"]
-    checks = (lambda: check_units(state, now), check_disk, lambda: check_balance(state, now), lambda: check_model(state, now))
+    checks = (lambda: check_units(state, now), check_disk, lambda: check_backups(state, now), lambda: check_balance(state, now), lambda: check_model(state, now))
     for check in checks:
         try:
             problems = {**problems, **check()}

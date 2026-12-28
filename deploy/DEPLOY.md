@@ -139,16 +139,29 @@ Before stopping the bots for longer than two minutes, `sudo systemctl stop bots-
 
 ## 6. Backups
 
+The database is copied every 15 minutes (kept 2 days), everything else every night (kept 14 days). Every copy of a database is
+checked before it counts. The watchdog (step 5a) warns admins when copies stop.
+
 ```bash
 sudo mkdir -p /var/backups/avtorskaya-bots && sudo chown bots: /var/backups/avtorskaya-bots
-sudo -u bots chmod +x /opt/avtorskaya-bots/deploy/backup.sh
-sudo -u bots /opt/avtorskaya-bots/deploy/backup.sh          # test run
-echo '0 4 * * * /opt/avtorskaya-bots/deploy/backup.sh' | sudo -u bots crontab -
+sudo cp deploy/bots-backup@.service deploy/bots-backup-db.timer deploy/bots-backup-full.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start bots-backup@db bots-backup@full      # test run
+sudo systemctl enable --now bots-backup-db.timer bots-backup-full.timer
 ```
 
-The archive holds sessions, `.env` and the Google key. It stays on the same box, so also
-pull it off-server (and keep that copy encrypted) — a dead VPS otherwise takes the
-only backup with it.
+The nightly archive holds sessions, `.env` and the Google key, and a dead VPS takes its own copies with it. So also pull it to
+a computer: `deploy/pull_backup.ps1 -Server user@host` copies the newest one to `%USERPROFILE%\avtorskaya-backups` (kept 30 days,
+result in `log.txt`); run it daily from the Windows Task Scheduler.
+
+Restore the database (stop the watchdog too, or it reports the stopped bots):
+
+```bash
+sudo systemctl stop bots-watchdog.timer bots@irina bots@control
+cd /opt/avtorskaya-bots/data && sudo mkdir /root/broken-db && sudo mv bot.db* /root/broken-db/
+sudo sh -c 'gunzip -c /var/backups/avtorskaya-bots/db/bot-<stamp>.db.gz > bot.db' && sudo chown bots: bot.db
+sudo systemctl start bots@control bots@irina bots-watchdog.timer
+```
 
 ## 7. Smoke test before real clients
 

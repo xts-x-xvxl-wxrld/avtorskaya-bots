@@ -1,0 +1,11 @@
+# /etc/systemd/system/bots-backup-full.timer
+[Unit]
+Description=Avtorskaya bots full backup, every night
+
+[Timer]
+OnCalendar=*-*-* 04:05:00
+Persistent=true
+Unit=bots-backup@full.service
+
+[Install]
+WantedBy=timers.target

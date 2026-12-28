@@ -5291,6 +5291,14 @@ crashes, the OpenRouter balance, model failures in a row, clients unanswered for
 **Limit.** With the whole server off it is off too. It pings `WATCHDOG_PING_URL` every minute, so an outside service can raise the alarm; the owner
 has to create that account. Without it, admins learn about the outage when the server is back.
 
+## 130. No automatic backups — BUILT 2026-12-28 (not deployed)
+
+`deploy/backup.sh` existed, but nothing on the server ran it: the last copy was from a deploy on 2026-12-26.
+
+**Done.** Two systemd timers: the database every 15 minutes (kept 2 days), everything every night (kept 14 days). A copy gets its name only after an
+integrity check; a file that grows while it is read no longer fails the archive. `deploy/pull_backup.ps1` brings the nightly archive to the owner's
+computer. The watchdog (#129) warns when copies stop. How to restore: `deploy/DEPLOY.md`, step 6.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -5414,3 +5422,4 @@ staff twice. Not tried live: a new payment and its refusal, a partial payment, a
 #128 fixed 2026-12-28 (offline tests 1352/1352, not deployed): the file nobody mentioned, the first pause card, no «stop» to the writer when an admin writes by hand.
 #128 deployed 2026-12-28 22:54 MSK at the owner's request (branch code-decides 08ca2eb, not master; bot/one_loop.py and bot/control_bot.py; both bots restarted, no errors in the log; backup /root/predeploy-128-20261228-225440). Not tested on live Telegram.
 #129 built 2026-12-28 (offline tests 1369/1369, not deployed): the watchdog, urgent messages to admins.
+#130 built 2026-12-28 (offline tests 1371/1371, not deployed): automatic backups.
