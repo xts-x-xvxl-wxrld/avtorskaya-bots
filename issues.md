@@ -5299,7 +5299,7 @@ has to create that account. Without it, admins learn about the outage when the s
 integrity check; a file that grows while it is read no longer fails the archive. `deploy/pull_backup.ps1` brings the nightly archive to the owner's
 computer. The watchdog (#129) warns when copies stop. How to restore: `deploy/DEPLOY.md`, step 6.
 
-## 131. An update can silently break the alarms — FIXED 2026-12-28 (branch `code-decides`)
+## 131. An update can silently break the alarms — DEPLOYED 2026-12-29 (branch `code-decides`)
 
 The alarms (#129) were tested by hand once; the next update could break them and nobody would know until a real failure.
 
@@ -5437,3 +5437,5 @@ staff twice. Not tried live: a new payment and its refusal, a partial payment, a
 #130 built 2026-12-28 (offline tests 1371/1371, not deployed): automatic backups.
 #129 and #130 deployed 2026-12-28 23:44 MSK at the owner's request (branch code-decides 8bec50c, not master; five bot files, deploy/, five systemd units; both bots restarted, no errors in the log; backup /root/predeploy-130-20261228-234447). The test message was accepted for both admins; both kinds of copies restored into a test folder with the same rows in all 15 tables; the nightly archive is copied to the owner's computer daily at 12:00. No real alarm seen yet; `WATCHDOG_PING_URL` is not set, so an outage of the whole server is reported only afterwards.
 #131 built 2026-12-28 (offline tests 1380/1380): the alarm check after every deploy.
+#131 deployed 2026-12-29 01:43 MSK at the owner's request (branch code-decides 2954fb9, not master; only the script and DEPLOY.md, no bot code changed, nothing restarted). First run on the server: 23 of 23 passed, the message was accepted for every admin.
+The outside alarm of #129 is on since 2026-12-29: `WATCHDOG_PING_URL` is set; two live tests with the signal paused raised the alarm in about 6 minutes and closed it after the signal returned.
