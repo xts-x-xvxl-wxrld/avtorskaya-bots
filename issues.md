@@ -2823,7 +2823,7 @@ an admin still sees it in the chat. Tests: `tests/test_held_files.py` (8; withou
 «отдельная работа» case keeps the file on the diploma). Not tested on the real model or live
 Telegram.
 
-## 56. A message typed by hand from the persona account does not pause the chat — DEPLOYED 2026-12-28 (branch `code-decides`, not tested live)
+## 56. A message typed by hand from the persona account does not pause the chat — DEPLOYED 2026-12-28 (branch `code-decides`, tested live 2026-12-28)
 
 By design (`bot/userbot.py` `_outgoing_handler` → `agent.handle_manual_admin_message`), when an
 admin writes to a client by hand from the persona account, the chat is paused and the admins get a
@@ -5224,7 +5224,7 @@ A repeat with the same `random_id`, 47 s and 232 s later: Telegram makes no new 
 left a «this is ours» mark for an event that never comes, and the next words of an admin in that chat would have been taken for the bot's. Fixed: a
 resend leaves no mark, the reply is recognised by its text (`outbox.ours`), also when it waited for more than a day. The fix went live before the last test.
 
-## 126. A crash could send the finished work twice and leave an old row in the Sheet — DEPLOYED 2026-12-28 (branch `code-decides`, not tested live)
+## 126. A crash could send the finished work twice and leave an old row in the Sheet — DEPLOYED 2026-12-28 (branch `code-decides`, tested live 2026-12-28)
 
 **What was wrong.** `scheduler` sent the files, then updated Google Sheets, then saved «sent». Killed in between, it sent everything
 again after the restart: the finished work, the balance request, the release after the second payment, the answer to corrections. An
@@ -5250,7 +5250,7 @@ Checked: `tests/test_delivery.py` (20 tests, 17 fail on the old code), whole sui
 - Reminders to clients and staff cards are still sent directly.
 - An order completed and archived (the client starts a new one) before the next tick, or while Google is down, keeps its old row.
 
-## 127. The client is told that somebody else does the work — DEPLOYED 2026-12-28 (branch `code-decides`, not tested live)
+## 127. The client is told that somebody else does the work — DEPLOYED 2026-12-28 (branch `code-decides`, tested live 2026-12-28)
 
 Irina wrote «Деньги пришли, реферат передала исполнителю». The owner: the client does not need to know that; say «приступаю к работе».
 This replaces the «Persona honesty» rule of the tone guide.
@@ -5377,3 +5377,8 @@ staff twice. Not tried live: a new payment and its refusal, a partial payment, a
 #125 deployed 2026-12-28 16:29 MSK, follow-up 16:43, at the owner's request (branch code-decides, not master; agent, db, inbox, one_loop, outbox, userbot; both bots restarted; offline tests 1315/1315; backup /root/predeploy-125-20261228): replies survive a crash, new table `outgoing`. Open: several model calls at once.
 #126 and #127 fixed 2026-12-28 (offline tests 1339/1339, not deployed): the finished work is sent once, the Sheet catches up, the writer is never mentioned to a client. #56 fixed the same day.
 #56, #126, #127 deployed 2026-12-28 17:19 MSK at the owner's request (branch code-decides 490ea22, not master; nine bot files and the tone guide; both bots restarted; offline tests 1348/1348; backup /root/predeploy-126-20261228). Not tested on live Telegram yet.
+#56, #126, #127 tested live 2026-12-28 19:01-19:18 MSK in the owner's own chat, on an empty test database (the real one was restored afterwards: 13 orders, integrity ok).
+- #127 passed: asked who writes the work, Irina said she is responsible for it; after the payment «Приступаю к эссе»; to a change request «внесу правки».
+- #126 passed: the bot was killed four times during a delivery of three files and a long text: twice before anything arrived, once after everything arrived but before it was saved, once after the end. One copy each time. Not hit live: files arrived and the text not (a gap of milliseconds; covered by tests/test_delivery.py). The Sheet fingerprint followed every status change, no errors logged; the Sheet itself was not opened.
+- #56 passed: a message typed from Irina's account paused the chat at once, the admin card came within about a minute, the client's next message got no answer.
+- Seen, open: to a change request written as text Irina also asked for «файл с замечаниями», which the client never mentioned. The first card about the pause is titled «НАПОМИНАНИЕ #1».
