@@ -28,6 +28,8 @@ MISSED_DIALOGS = 50
 
 _receiving: Counter = Counter()                 # файлы скачиваются: ход подождёт
 _failed: dict[tuple[str, int], tuple[int, float, float]] = {}       # (сбоев подряд, когда пробовать снова, когда был сбой)
+_taking_over: Counter = Counter()               # человек написал сам и ждёт конца хода: ответ этого хода уже не нужен (issues.md #56)
+
 
 class Taken:
     """Открытые события чата, на которые отвечает этот ход."""
@@ -48,6 +50,10 @@ class Taken:
             self.presence.see(_last_message(new))
         db.mark_events_seen([e["id"] for e in new])
         return _text(new), _files(new)
+
+    def person_wrote(self) -> bool:
+        """Пока готовился ответ, клиенту из аккаунта персоны написал человек."""
+        return _taking_over[(self.key, self.chat_id)] > 0
 
     async def typed(self, text: str) -> None:
         """Ответ готов: «допечатать» его (issues.md #117)."""
@@ -151,17 +157,23 @@ async def catch_up(client, persona_key: str) -> None:
 
 async def person_took_over(persona_key: str, persona_name: str, chat_id: int) -> None:
     """Админ сам написал клиенту: всё, что клиент написал до этого, — в переписку, отвечать на это уже не нам."""
-    async with agent._chat_locks[(persona_key, chat_id)]:
-        for row in db.waiting_outgoing(persona_key, chat_id):       # поверх слов человека не отвечаем
-            db.drop_outgoing(row)
-        events = db.open_events(persona_key, chat_id)
-        if unseen := [e for e in events if e["kind"] in ("message", "edit") and not e["seen"]]:
-            await _messages(None, persona_key, persona_name, chat_id, unseen, Taken(persona_key, chat_id, unseen, store_only=True))
-        if events:
-            db.close_events([e["id"] for e in events])
-        for q in db.chat_questions(persona_key, chat_id):
-            if q["decision"] is None and q["audience"] == "admin":
-                db.decide_question(q["id"], "self", applied=True)
+    key = (persona_key, chat_id)
+    _taking_over[key] += 1
+    try:
+        async with agent._chat_locks[key]:
+            _failed.pop(key, None)
+            for row in db.waiting_outgoing(persona_key, chat_id):       # поверх слов человека не отвечаем
+                db.drop_outgoing(row)
+            events = db.open_events(persona_key, chat_id)
+            if unseen := [e for e in events if e["kind"] in ("message", "edit") and not e["seen"]]:
+                await _messages(None, persona_key, persona_name, chat_id, unseen, Taken(persona_key, chat_id, unseen, store_only=True))
+            if events:
+                db.close_events([e["id"] for e in events])
+            for q in db.chat_questions(persona_key, chat_id):
+                if q["decision"] is None and q["audience"] == "admin":
+                    db.decide_question(q["id"], "self", applied=True)
+    finally:
+        _taking_over[key] -= 1
 
 
 # ---- решения админа об оплате ----------------------------------------------------------------------

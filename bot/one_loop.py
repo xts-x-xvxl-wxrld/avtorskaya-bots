@@ -1449,6 +1449,10 @@ async def handle(persona_key: str, persona_name: str, event, session: dict, user
         finish()
         await agent._deliver(persona_key, event, session, user_msg, reply, tag_files=False, **marks)
         return True
+    if queue.person_wrote():     # отвечает человек: ответ не уходит, остальное закончит inbox.person_took_over (issues.md #56)
+        queue.trouble = "клиенту написал человек"
+        agent._persist(persona_key, chat_id, session)
+        return False
     reply = agent._hide_system(reply)     # issues.md #93
     with db.transaction():      # конец хода, ответ и «на это ответили» — разом (issues.md #125): после сбоя не бывает половины
         finish()

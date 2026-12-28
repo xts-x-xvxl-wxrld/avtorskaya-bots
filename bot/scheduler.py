@@ -235,17 +235,14 @@ async def _send_work(client, persona_key: str, session: dict, what: str, paths: 
                         persona_key, chat_id, session["order_id"], len(left), len(parts))
             sent = SimpleNamespace(id=last)
             if left:
-                agent.mark_bot_send(persona_key, chat_id)
                 sent = await client.send_file(chat_id, left, **as_one_kind(paths))
             for part in parts:
-                agent.mark_bot_send(persona_key, chat_id)
                 sent = await client.send_message(chat_id, part)
             session["client_sending"] = {}
             return sending["text"], sent
     session["client_sending"] = {"what": what, "paths": list(paths), "text": text, "at": time.time(),
                                  "after": max((m.get("tg_id") or 0 for m in session["messages"]), default=0)}
     _persist(persona_key, session)
-    agent.mark_bot_send(persona_key, chat_id)
     sent = await send_files_with_text(client, chat_id, paths, text)
     session["client_sending"] = {}
     return text, sent
@@ -277,9 +274,9 @@ async def check_silence(client: TelegramClient, persona_key: str, persona_name: 
         text = _SILENCE_NUDGE_TEXT_BY_STATUS[target["status"]]
         if len(stalled) == 1:
             text = _named(text, _work_label(persona_key, target))
-        agent.mark_bot_send(persona_key, chat_id)
         try:
-            sent = await client.send_message(chat_id, text)
+            with agent.own_send(persona_key, chat_id, text):
+                sent = await client.send_message(chat_id, text)
         except Exception:
             logger.exception("Failed to send silence nudge persona=%s chat=%s", persona_key, chat_id)
             continue
@@ -461,9 +458,9 @@ async def check_payment_pause_notices(client: TelegramClient, persona_key: str, 
                 continue
             chat_id = session["chat_id"]
             text = _named(base_text, _work_label(persona_key, session))
-            agent.mark_bot_send(persona_key, chat_id)
             try:
-                sent = await client.send_message(chat_id, text)
+                with agent.own_send(persona_key, chat_id, text):
+                    sent = await client.send_message(chat_id, text)
             except Exception:
                 logger.exception("Failed to send %s persona=%s chat=%s", what, persona_key, chat_id)
                 continue
@@ -500,9 +497,9 @@ async def check_manual_nudges(client: TelegramClient, persona_key: str, persona_
             db.save_order_state(session["order_id"], manual_nudge_requested_at=None)
             continue
         text = manual_nudge_text(persona_key, session)
-        agent.mark_bot_send(persona_key, chat_id)
         try:
-            sent = await client.send_message(chat_id, text)
+            with agent.own_send(persona_key, chat_id, text):
+                sent = await client.send_message(chat_id, text)
         except Exception as exc:
             logger.exception("Failed to send manual nudge persona=%s chat=%s", persona_key, chat_id)
             _send_failed(persona_key, session, "ручное напоминание клиенту", exc)

@@ -11,6 +11,7 @@ from telethon import errors, functions, types
 from telethon.extensions import markdown
 
 from . import agent, db
+from .tg_limits import goes_as_photo, split_text
 
 logger = logging.getLogger(__name__)
 
@@ -49,30 +50,22 @@ async def send(client, row: dict, again: bool = False) -> None:
     persona_key, chat_id = row["persona"], row["chat_id"]
     tg_id = await _find(client, row) if again else None
     if tg_id is None:
-        # Повтор Telegram может принять молча: вернёт номер прежнего сообщения, а нового события не будет. Метка осталась бы и
-        # досталась админу, поэтому повтор узнаёт ours()
-        marks = 0 if again else 1
-        if marks:
-            agent.mark_bot_send(persona_key, chat_id)
         try:
             tg_id = await _send(client, row)
         except errors.RandomIdDuplicateError:
-            if marks:
-                agent.consume_bot_send(persona_key, chat_id)       # нового сообщения не будет: метка досталась бы админу
             logger.info("outbox persona=%s chat=%s reply=%s was already sent", persona_key, chat_id, row["id"])
             tg_id = await _find(client, row)
-        except BaseException:
-            if marks:
-                agent.consume_bot_send(persona_key, chat_id)       # всё-таки ушло — его узнает ours()
-            raise
     db.outgoing_sent(row, tg_id)
 
 
 def ours(persona_key: str, event) -> bool:
-    """Исходящее сообщение — наш ответ, а не слова админа из этого же аккаунта."""
-    text = (event.raw_text or "").strip()
-    if any(_as_sent(row["text"]) == text for row in db.recent_outgoing(persona_key, event.chat_id)):
-        return True
-    name = getattr(getattr(event, "file", None), "name", None)
-    return any(name in {Path(p).name for p in s["paths"]} if name else text and _as_sent(s["text"]) == text
-               for o in db.list_chat_orders(persona_key, event.chat_id) if (s := o["client_sending"]))      # работа по заказу (issues.md #126)
+    """Исходящее сообщение — наше, а не слова человека из этого же аккаунта. Обычно свои отправки событием не приходят, только если
+    связь оборвалась посреди отправки (issues.md #56). Ушедший ответ узнаём ещё и по номеру: те же слова может написать человек."""
+    chat_id, text = event.chat_id, (event.raw_text or "").strip()
+    texts = [row["text"] for row in db.recent_outgoing(persona_key, chat_id) if row["tg_id"] in (None, event.id)] + agent.own_sends(persona_key, chat_id)
+    name = event.file.name if event.file else None
+    for sending in (o["client_sending"] for o in db.list_chat_orders(persona_key, chat_id) if o["client_sending"]):      # работа по заказу (issues.md #126)
+        texts += split_text(sending["text"])
+        if name in {Path(p).name for p in sending["paths"]} or event.photo and any(goes_as_photo(p, sending["paths"]) for p in sending["paths"]):
+            return True
+    return bool(text) and any(_as_sent(t) == text for t in texts)

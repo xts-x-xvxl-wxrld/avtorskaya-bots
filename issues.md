@@ -2823,7 +2823,7 @@ an admin still sees it in the chat. Tests: `tests/test_held_files.py` (8; withou
 «отдельная работа» case keeps the file on the diploma). Not tested on the real model or live
 Telegram.
 
-## 56. A message typed by hand from the persona account does not pause the chat — OPEN (cause confirmed 2026-12-28)
+## 56. A message typed by hand from the persona account does not pause the chat — FIXED 2026-12-28 (offline tests, not deployed)
 
 By design (`bot/userbot.py` `_outgoing_handler` → `agent.handle_manual_admin_message`), when an
 admin writes to a client by hand from the persona account, the chat is paused and the admins get a
@@ -2849,8 +2849,14 @@ accounts.
 **Cause confirmed 2026-12-28 (read in Telethon 1.45.0 and run offline, not on a live account).** `_store_own_updates` marks the result of
 the client's own requests «only process, but not dispatch», and `MessageBox.process_updates` drops them before the handlers. An own
 message gives 0 events, a message from another device gives 1. So every `mark_bot_send()` stays, and as many of the admin's messages
-are ignored as the bot has sent in that chat since its start. The #125 follow-up removed the mark only for repeats. **Fix idea:**
-drop the counter; own messages are recognised by `outbox.ours`.
+are ignored as the bot has sent in that chat since its start. The #125 follow-up removed the mark only for repeats.
+
+**Done.** The counter is gone: an outgoing event is a person. The exception is a connection lost in the middle of a send, when the
+bot's own message may come back as an event. `outbox.ours` knows those: saved replies (a sent one by its number, so the same words typed
+by a person still count), a delivery in progress (#126), and reminders (`agent.own_send`, remembered for an hour after a failure).
+Also: a person who writes while Irina prepares an answer stops that answer; several messages at once no longer overwrite each other.
+Checked: `tests/test_person_writes.py`; one test pins the Telethon behaviour, so an upgrade that changes it is noticed.
+**Not covered:** an answer already being sent at that moment still arrives.
 
 **Why it matters:** an admin stepping into a real client's chat (the intended way to take over)
 gets talked over by the bot, and admins get no card.
@@ -5369,4 +5375,4 @@ staff twice. Not tried live: a new payment and its refusal, a partial payment, a
 #124 item 6 fixed 2026-12-28 (offline tests 1292/1292, not deployed): requirements joined by «и» no longer look changed.
 #124 item 6 deployed 2026-12-28 15:26 MSK at the owner's request (branch code-decides 4da24db, not master; only bot/one_loop.py; both bots restarted; 96 affected tests passed in a server copy; backup /root/predeploy-124b-20261228).
 #125 deployed 2026-12-28 16:29 MSK, follow-up 16:43, at the owner's request (branch code-decides, not master; agent, db, inbox, one_loop, outbox, userbot; both bots restarted; offline tests 1315/1315; backup /root/predeploy-125-20261228): replies survive a crash, new table `outgoing`. Open: several model calls at once.
-#126 and #127 fixed 2026-12-28 (offline tests 1339/1339, not deployed): the finished work is sent once, the Sheet catches up, the writer is never mentioned to a client. #56: cause confirmed, still open.
+#126 and #127 fixed 2026-12-28 (offline tests 1339/1339, not deployed): the finished work is sent once, the Sheet catches up, the writer is never mentioned to a client. #56 fixed the same day.

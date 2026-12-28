@@ -8,7 +8,6 @@ import sqlite3
 import sys
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -18,6 +17,7 @@ from bot import agent, db, outbox, scheduler, sheets  # noqa: E402
 from fake_telegram import Telegram  # noqa: E402
 from test_multi_order_agent import CHAT, COURSE  # noqa: E402
 from test_one_loop import Harness  # noqa: E402
+from test_person_writes import outgoing  # noqa: E402
 
 DONE = {"price": 7000, "prepaid_amount": 3500, "delivered_at": "2026-12-28 10:00:00", "deliverable_approved": True, "claimed_by": 5}
 
@@ -139,7 +139,7 @@ class Delivery(Harness):
     async def test_own_file_is_not_taken_for_a_person(self):
         self.work()
         await self.killed()
-        event = lambda name, text="": SimpleNamespace(chat_id=CHAT, raw_text=text, file=SimpleNamespace(name=name))      # noqa: E731
+        event = lambda name: outgoing("", file=name)      # noqa: E731
         self.assertTrue(outbox.ours("irina", event("work.docx")))
         self.assertFalse(outbox.ours("irina", event("другое.docx")))
         await self.tick()

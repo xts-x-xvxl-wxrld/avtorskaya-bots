@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import copy
 import difflib
 import hashlib
@@ -447,28 +448,26 @@ _pending_texts: dict[tuple[str, int], list[tuple[str, str | None]]] = defaultdic
 _pending_tasks: dict[tuple[str, int], asyncio.Task] = {}
 _pending_events: dict[tuple[str, int], NewMessage.Event] = {}
 
-# Каждый раз, когда наш код сам отправляет сообщение клиенту через персональный
-# аккаунт (event.respond здесь, client.send_message в scheduler.py), это тоже
-# исходящее сообщение с точки зрения Telethon — неотличимое от того, что админ
-# вручную набрал в самом Telegram-клиенте персоны. mark_bot_send() ставит метку
-# непосредственно перед отправкой; исходящий обработчик в userbot.py вызывает
-# consume_bot_send() и, если метка нашлась, считает сообщение своим и не трогает
-# паузу. Если метки нет — это ручное сообщение админа (см. handle_manual_admin_message).
-_pending_bot_sends: dict[tuple[str, int], int] = defaultdict(int)
+# Свои отправки Telethon нам событием не отдаёт, поэтому исходящее событие — это слова человека из аккаунта персоны (issues.md #56).
+# Исключение: связь оборвалась посреди отправки, и своё же сообщение приходит уже как чужое. Такие тексты узнаёт outbox.ours; здесь —
+# те, что уходят мимо таблицы outgoing: текст помним, пока отправка не закончилась, а после сбоя ещё час.
+_OWN_SEND_SECONDS = 3600
+_own_sends: dict[tuple[str, int], list[tuple[str, float]]] = defaultdict(list)
 
 
-def mark_bot_send(persona_key: str, chat_id: int) -> None:
-    _pending_bot_sends[(persona_key, chat_id)] += 1
+@contextlib.contextmanager
+def own_send(persona_key: str, chat_id: int, text: str):
+    entry = (text, time.time())
+    _own_sends[(persona_key, chat_id)].append(entry)
+    yield
+    _own_sends[(persona_key, chat_id)] = [e for e in _own_sends[(persona_key, chat_id)] if e is not entry]
 
 
-def consume_bot_send(persona_key: str, chat_id: int) -> bool:
-    key = (persona_key, chat_id)
-    if _pending_bot_sends.get(key, 0) <= 0:
-        return False
-    _pending_bot_sends[key] -= 1
-    if _pending_bot_sends[key] <= 0:
-        del _pending_bot_sends[key]
-    return True
+def own_sends(persona_key: str, chat_id: int) -> list[str]:
+    fresh = [(text, at) for text, at in _own_sends[(persona_key, chat_id)] if time.time() - at < _OWN_SEND_SECONDS]
+    _own_sends[(persona_key, chat_id)] = fresh
+    return [text for text, _ in fresh]
+
 
 REQUIRED_FIELDS = ["work_type", "topic", "deadline", "originality"]
 FIELD_LABELS = {
@@ -2639,13 +2638,22 @@ def _manual_message(event, session: dict) -> dict:
 async def handle_manual_admin_message(persona_key: str, persona_name: str, event: NewMessage.Event) -> None:
     """Админ написал клиенту напрямую из аккаунта персоны (в самом Telegram, не
     через control-бота) — событие ловит исходящий обработчик в userbot.py, отсеяв
-    собственные отправки бота через consume_bot_send(). Ставим чат на паузу тем же
+    собственные отправки бота (outbox.ours). Ставим чат на паузу тем же
     механизмом, что и escalate_to_admin, чтобы бот не отвечал поверх админа и не
     сбивал его с толку, пока тот сам не включит бота обратно (см. control_bot.py
     _escalation_card / resume_esc / keep_off_esc)."""
     chat_id = event.chat_id
     if _one_loop_enabled(chat_id):
         await inbox.person_took_over(persona_key, persona_name, chat_id)
+    client_name = None      # до чтения сессии: дальше без ожиданий, и сообщения, пришедшие разом, не затрут друг друга
+    try:
+        chat = await event.get_chat()
+        client_name = (
+            getattr(chat, "username", None)
+            or " ".join(filter(None, [getattr(chat, "first_name", None), getattr(chat, "last_name", None)]))
+        )
+    except Exception:
+        logger.exception("Failed to resolve chat name for manual takeover persona=%s chat=%s", persona_key, chat_id)
     session = db.get_session(persona_key, chat_id) | {"persona": persona_key, "chat_id": chat_id}
 
     if session["paused"]:
@@ -2656,17 +2664,6 @@ async def handle_manual_admin_message(persona_key: str, persona_name: str, event
             session["messages"].append(_manual_message(event, session))
             _persist(persona_key, chat_id, session)
         return
-
-    client_name = session.get("client_username")
-    try:
-        chat = await event.get_chat()
-        client_name = (
-            getattr(chat, "username", None)
-            or " ".join(filter(None, [getattr(chat, "first_name", None), getattr(chat, "last_name", None)]))
-            or client_name
-        )
-    except Exception:
-        logger.exception("Failed to resolve chat name for manual takeover persona=%s chat=%s", persona_key, chat_id)
 
     session["paused"] = True
     session["escalation_reason"] = (
@@ -4160,8 +4157,8 @@ async def _collect_turn(persona_key: str, persona_name: str, event, session: dic
     text = _humanize_iso_dates(text)
 
     _reset_nudges(persona_key, chat_id, session)
-    mark_bot_send(persona_key, chat_id)
-    sent = await event.respond(text)
+    with own_send(persona_key, chat_id, text):
+        sent = await event.respond(text)
     reply_msg = {"role": "assistant", "content": text}
     if isinstance(getattr(sent, "id", None), int):
         reply_msg["tg_id"] = sent.id
@@ -4774,8 +4771,8 @@ async def _deliver(persona_key: str, event, session: dict, user_msg: dict, text:
     хода уже разложены по заказам (один путь, issues.md #99)."""
     chat_id = event.chat_id
     text = _hide_system(text)     # issues.md #93
-    mark_bot_send(persona_key, chat_id)
-    sent = await event.respond(text)
+    with own_send(persona_key, chat_id, text):
+        sent = await event.respond(text)
     _record_reply(persona_key, chat_id, session, user_msg, text, sent, **marks)
     if tag_files:
         _tag_uploads(persona_key, chat_id, session.get("order_id"), attachment_paths, text)
@@ -5969,8 +5966,8 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         cancel_sent = bool(cancel_question) and not reply_text.startswith("Секунду")
         if cancel_sent:
             reply_text = f"{reply_text}\n\n{cancel_question}"
-        mark_bot_send(persona_key, chat_id)
-        sent = await event.respond(reply_text)
+        with own_send(persona_key, chat_id, reply_text):
+            sent = await event.respond(reply_text)
         reply_msg = {"role": "assistant", "content": reply_text}
         if isinstance(getattr(sent, "id", None), int):
             reply_msg["tg_id"] = sent.id

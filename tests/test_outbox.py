@@ -9,7 +9,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -19,6 +18,7 @@ from bot import agent, db, inbox, one_loop, outbox  # noqa: E402
 from test_inbox import Queue  # noqa: E402
 from test_multi_order_agent import CHAT  # noqa: E402
 from test_one_loop import act, says  # noqa: E402
+from test_person_writes import outgoing  # noqa: E402
 from test_tool_skip_guards import text_resp  # noqa: E402
 
 PRICE = "7000 ₽"
@@ -48,7 +48,7 @@ class Case(Queue):
 
     def restart(self):
         agent._chat_locks.clear()
-        agent._pending_bot_sends.clear()
+        agent._own_sends.clear()
         inbox._failed.clear()
 
     def replies(self):
@@ -96,22 +96,22 @@ class Replies(Case):
         with mock.patch.object(outbox, "_find", return_value=None), self.assertLogs("bot.outbox", "INFO"):
             await self.tick()
         self.assertEqual((self.sent, self.waiting()), ([PRICE], []))
-        self.assertEqual(agent._pending_bot_sends, {}, "следующее сообщение — уже слова админа")
+        self.assertFalse(outbox.ours("irina", outgoing("Здравствуйте, это менеджер")), "следующее сообщение — уже слова админа")
 
     async def test_telegram_quietly_accepts_the_repeat(self):
-        """Живой Telegram на повтор отдал номер прежнего сообщения, без ошибки. Нового события нет — нет и метки для него."""
+        """Живой Telegram на повтор отдал номер прежнего сообщения, без ошибки. Слова человека после этого — всё равно слова человека."""
         await self.killed(text_resp(PRICE), says(), at=(db, "outgoing_sent", False))
         self.client.refuses = False
         with mock.patch.object(outbox, "_find", return_value=None):
             await self.tick()
         await self.assertAnsweredOnce()
-        self.assertEqual(agent._pending_bot_sends, {}, "следующее сообщение — уже слова админа")
+        self.assertFalse(outbox.ours("irina", outgoing("Здравствуйте, это менеджер")), "следующее сообщение — уже слова админа")
 
     async def test_a_reply_that_waited_for_days_is_not_taken_for_a_person(self):
         await self.killed(text_resp(PRICE), says(), at=(db, "add_outgoing", True))
         row = db.add_outgoing("irina", CHAT, "Ответ из прошлой недели", [])
         db._execute("UPDATE outgoing SET created_at=created_at-7*86400 WHERE id=?", (row["id"],))
-        event = SimpleNamespace(chat_id=CHAT, raw_text="Ответ из прошлой недели")
+        event = outgoing("Ответ из прошлой недели", 950)
         self.assertTrue(outbox.ours("irina", event))
         db.outgoing_sent(row, 950)
         self.assertTrue(outbox.ours("irina", event), "событие пришло сразу после отправки")
@@ -130,7 +130,6 @@ class Replies(Case):
                     await self.tick(*([text_resp(PRICE), says()] if moment == "fail_before" else []))
                 setattr(self.client, moment, None)
                 self.assertEqual(self.waiting(), [PRICE])
-        self.assertEqual(agent._pending_bot_sends, {})
         inbox._failed.clear()
         await self.tick()
         await self.assertAnsweredOnce()
@@ -175,9 +174,8 @@ class Replies(Case):
         self.client.fail_after = ConnectionError("нет связи")
         with self.assertLogs("bot.inbox", "ERROR"):
             await self.tick(text_resp(PRICE), says())
-        event = lambda text: SimpleNamespace(chat_id=CHAT, raw_text=text)     # noqa: E731
-        self.assertTrue(outbox.ours("irina", event(PRICE)))
-        self.assertFalse(outbox.ours("irina", event("Здравствуйте, это менеджер")))
+        self.assertTrue(outbox.ours("irina", outgoing(PRICE)))
+        self.assertFalse(outbox.ours("irina", outgoing("Здравствуйте, это менеджер")))
 
     async def test_actions_before_the_kill_are_remembered(self):
         await self.write("и нужно 15 источников")

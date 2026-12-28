@@ -59,14 +59,11 @@ def run_persona(persona_key: str, phone_env: str, name_env: str) -> None:
 
     @client.on(events.NewMessage(outgoing=True, func=lambda e: e.is_private))
     async def _outgoing_handler(event: events.NewMessage.Event) -> None:
-        # Наши же отправки (agent.py/scheduler.py) тоже приходят сюда как исходящие
-        # события — consume_bot_send() отфильтровывает их по метке, оставленной
-        # mark_bot_send() непосредственно перед отправкой. Всё, что осталось —
-        # админ напечатал это вручную прямо в Telegram, зайдя в аккаунт персоны.
-        # outbox.ours: ответ ушёл, хотя отправка закончилась ошибкой связи и метку сняли (issues.md #125).
-        if agent.consume_bot_send(persona_key, event.chat_id) or outbox.ours(persona_key, event):
-            return
+        # Наши отправки Telethon сюда не отдаёт: это админ напечатал вручную прямо в Telegram,
+        # зайдя в аккаунт персоны. Исключение — связь оборвалась посреди отправки (issues.md #56).
         try:
+            if outbox.ours(persona_key, event):
+                return
             await agent.handle_manual_admin_message(persona_key, persona_name, event)
         except Exception:
             logging.getLogger(__name__).exception(
