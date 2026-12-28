@@ -5139,7 +5139,7 @@ What was done:
 
 Checked afterwards with the real model on three real orders and on live Telegram: see #124.
 
-## 124. Live test of #122 and #123 — items 2-5 FIXED 2026-12-28 (offline tests, not deployed), item 1 OPEN
+## 124. Live test of #122 and #123 — items 2-5 DEPLOYED 2026-12-28 (branch `code-decides`), item 1 OPEN
 
 Production, 2026-12-28 02:18-02:43 MSK, an empty test database; the real one was put back unchanged (13 orders). One account played the client, the
 admin and the writer.
@@ -5150,7 +5150,7 @@ suggested price, and the typed price reached the client; an order cancelled afte
 No errors in the log.
 
 1. **A business plan was priced as an outline: 30 pages × 200 = 6000 ₽.** `bot/pricing.py` looks for the word «план» inside the kind of work, and «бизнес-план»
-   contains it. OPEN: a money rule, the owner decides.
+   contains it. OPEN: a money rule; on 2026-12-28 the owner left it as it is for now.
 2. The writer's card «Заказ изменился» repeated the whole text of the requirements twice; the one change (20 → 25 sources) was lost in it, and wishes were
    doubled. Now `one_loop._change_lines` shows only the parts that differ, hides contacts and prices in the old words too, and the card has buttons.
 3. After «✅ Взять заказ» the card still said «Свободен» and had no buttons. Now it is the taken order's card with «📤 Сдать работу», «📖 Подробнее», «🏠 Меню».
@@ -5267,4 +5267,5 @@ staff twice. Not tried live: a new payment and its refusal, a partial payment, a
 #122 fixed 2026-12-27 (offline tests, not deployed): staff price for unlisted work with a suggestion, refund may be told, separate albums, stray marks, questions about us.
 #123 fixed 2026-12-27 (offline tests 1281/1281, not deployed): order names, «Что нужно» and one layout for all staff cards.
 #122 and #123 deployed 2026-12-27 at the owner's request (branch code-decides 6f378ed, not master; both bots restarted; column active_orders.brief added on start; backup /root/predeploy-123-20261227). Live test 2026-12-28: #124.
-#124 items 2-5 fixed 2026-12-28 (offline tests 1291/1291, not deployed): the change card, the card after taking an order, Google's error page, spare ⚠️ lines. Item 1 (business plan priced as an outline) waits for the owner.
+#124 items 2-5 fixed 2026-12-28 (offline tests 1291/1291, not deployed): the change card, the card after taking an order, Google's error page, spare ⚠️ lines. Item 1 (business plan priced as an outline) stays as it is for now, by the owner's decision.
+#124 items 2-5 deployed 2026-12-28 12:06 MSK at the owner's request (branch code-decides eca6280, not master; bot/control_bot.py and bot/one_loop.py; both bots restarted; 162 affected tests passed in a server copy; backup /root/predeploy-124-20261228). Not yet seen on live Telegram.
