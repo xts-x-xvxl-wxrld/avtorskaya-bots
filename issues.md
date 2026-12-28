@@ -5299,6 +5299,18 @@ has to create that account. Without it, admins learn about the outage when the s
 integrity check; a file that grows while it is read no longer fails the archive. `deploy/pull_backup.ps1` brings the nightly archive to the owner's
 computer. The watchdog (#129) warns when copies stop. How to restore: `deploy/DEPLOY.md`, step 6.
 
+## 131. An update can silently break the alarms — FIXED 2026-12-28 (branch `code-decides`)
+
+The alarms (#129) were tested by hand once; the next update could break them and nobody would know until a real failure.
+
+**Done.** `scripts/check_alarms.py`, the required last step of every deploy (`deploy/DEPLOY.md`). It plays every failure in a temporary folder
+with the installed code and expects the alarm and the all-clear, then checks on the real server that the watchdog runs by its timer, sees the
+bots and the balance, and that the outside service accepts the signal. Each admin gets one silent message with the result. A test fails when
+the watchdog gets an alarm without a drill.
+
+**Limit.** Deploys are done by hand, so nothing starts the check by itself. The alarm healthchecks.io raises is not covered: that takes 7 minutes and
+alerts the group.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -5424,3 +5436,4 @@ staff twice. Not tried live: a new payment and its refusal, a partial payment, a
 #129 built 2026-12-28 (offline tests 1369/1369, not deployed): the watchdog, urgent messages to admins.
 #130 built 2026-12-28 (offline tests 1371/1371, not deployed): automatic backups.
 #129 and #130 deployed 2026-12-28 23:44 MSK at the owner's request (branch code-decides 8bec50c, not master; five bot files, deploy/, five systemd units; both bots restarted, no errors in the log; backup /root/predeploy-130-20261228-234447). The test message was accepted for both admins; both kinds of copies restored into a test folder with the same rows in all 15 tables; the nightly archive is copied to the owner's computer daily at 12:00. No real alarm seen yet; `WATCHDOG_PING_URL` is not set, so an outage of the whole server is reported only afterwards.
+#131 built 2026-12-28 (offline tests 1380/1380): the alarm check after every deploy.

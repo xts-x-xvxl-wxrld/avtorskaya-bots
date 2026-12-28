@@ -173,6 +173,21 @@ sudo systemctl start bots@control bots@irina bots-watchdog.timer
 4. Repeat steps 2–3 once through Albert.
 5. `sudo systemctl restart bots@irina` mid-conversation — the chat should carry on.
 
+## After every update: check the alarms (required)
+
+The last step of every deploy, after the bots are restarted and `bots-watchdog.timer` is running again:
+
+```bash
+cd /opt/avtorskaya-bots && sudo -u bots .venv/bin/python scripts/check_alarms.py
+```
+
+It takes a minute or two and stops nothing. It plays every failure the watchdog knows in a temporary folder, with the code just
+installed, then checks the real watchdog, the balance and the outside signal. Fake alarms go nowhere; every admin gets one silent
+message «✅ Обновление установлено, тревоги проверены», or a list of what failed. Exit code 1 means the deploy is not finished:
+fix it or roll back.
+
+Not covered: healthchecks.io raising its own alarm. No update changes it; every month or two, test it by hand (it alerts the group).
+
 ## After deployment: things to verify
 
 **Possible lost updates (`issues.md` #20).** The code logs every time a save overwrites
