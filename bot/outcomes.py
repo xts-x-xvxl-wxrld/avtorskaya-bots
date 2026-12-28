@@ -47,7 +47,7 @@ def of_payment(payment: dict, orders: list[dict], payments: list[dict]) -> Outco
     if decision == "yes":
         labels, status = agent._order_labels(orders), {o["order_id"]: o["status"] for o in orders if o.get("order_id")}
         after = [f"{labels.get(o['order_id'], 'заказ')}: " + (
-            "работа передана исполнителю" if not o["final"] else "файлы придут отдельным сообщением" if status.get(o["order_id"]) == "awaiting_final_release"
+            "можно приступать, скажи, что приступаешь к работе" if not o["final"] else "файлы придут отдельным сообщением" if status.get(o["order_id"]) == "awaiting_final_release"
             else "оплачено полностью, работа уже у клиента") for o in items]
         thanks = " Поблагодари и коротко напомни о скидке за приведённых клиентов." if any(o["final"] for o in items) else ""
         return Outcome(f"Деньги пришли: {total} ₽ ({name}).", f"{'; '.join(after)}. Сообщи это клиенту.{thanks}")
@@ -78,8 +78,8 @@ def of_question(q: dict, orders: list[dict]) -> Outcome:
         return Outcome(f"Перевод, о котором писал клиент ({name}), проверили и не нашли.", "Скажи спокойно, без обвинений, и попроси чек.",
                        "Настаивает или прислал чек — payment_sent, проверят ещё раз.")
     if kind == "guarantee" and decision == "yes":
-        return Outcome(f"Правки после гарантии ({name}) разрешили сделать бесплатно.", "Передай их через request_correction и скажи об этом клиенту.",
-                       "Передаёт их request_correction.")
+        return Outcome(f"Правки после гарантии ({name}) разрешили сделать бесплатно.", "Оформи их через request_correction и скажи клиенту, что внесёшь.",
+                       "Оформляет их request_correction.")
     if decision == "price":
         price = q["amount"]
         if order.get("status") in one_loop.PAID and order.get("price") == price:
@@ -103,16 +103,16 @@ def _deadline(q: dict, order: dict, about: str, name: str) -> Outcome:
     date = agent._human_date(fields.get("deadline")) or "этой дате"
     if q["decision"] == "yes" and (payload.get("written") or one_loop.has_change(order, payload)):
         extra = payload.get("extra")
-        return Outcome(f"Исполнитель успевает, изменения записаны ({name}): {about}." + (
+        return Outcome(f"Успеваем, изменения записаны ({name}): {about}." + (
             f" Доплата {extra} ₽ — вместе с остатком, когда работа будет готова." if extra else ""), "Сообщи клиенту.")
     if q["decision"] == "yes":      # пока он отвечал, работу уже сдали или закрыли
-        return Outcome(f"Исполнитель успевал к {date} ({name}), но в заказе уже ничего не меняется.", "Скажи клиенту, что срок прежний, доплаты нет.")
+        return Outcome(f"К {date} успевали ({name}), но в заказе уже ничего не меняется.", "Скажи клиенту, что срок прежний, доплаты нет.")
     now = (f"Срок прежний: {agent._human_date(collected.get('deadline'))}, доплаты за срочность нет. Скажи клиенту прямо и мягко, что к {date} не успеть.")
     rest = {k: v for k, v in fields.items() if k != "deadline" and str(collected.get(k) or "") != str(v)}
     if rest:        # отказ — только о сроке: остальное клиенту по-прежнему нужно (issues.md #118)
         now += (f" Вместе со сроком он просил и другое, это пока не записано: {one_loop._change_text({}, rest)}. Вызови save_details без нового "
                 "срока (в client_words его прежние слова, где он об этом просил) и в том же ответе скажи, что это сделать можно и сколько доплатить; доплаты нет — что записала.")
-    return Outcome(f"Исполнитель ответил: к {date} не успеет ({name}).", now, "Срок тогда не изменился; спросит об этой дате — так и скажи.")
+    return Outcome(f"К {date} не успеваем ({name}).", now, "Срок тогда не изменился; спросит об этой дате — так и скажи.")
 
 
 def news(payments: list[dict], questions: list[dict], orders: list[dict], all_payments: list[dict]) -> list[str]:

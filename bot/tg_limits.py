@@ -97,6 +97,17 @@ async def send_files(client: TelegramClient, to, paths, caption: str | None = No
     return failed
 
 
+def as_one_kind(paths) -> dict:
+    """Фото вместе с документом альбом не принимает (issues.md #122): тогда всё уходит документами, по-прежнему целиком или никак,
+    чтобы повтор после сбоя не прислал клиенту часть работы второй раз."""
+    return {"force_document": True} if len({_album_kind(p) for p in paths}) > 1 else {}
+
+
+def goes_as_photo(path, paths) -> bool:
+    """Уйдёт фотографией: у неё в Telegram нет имени файла."""
+    return not as_one_kind(paths) and str(path).lower().endswith((".png", ".jpg", ".jpeg"))
+
+
 async def send_files_with_text(client: TelegramClient, to, paths, text: str):
     """Файлы клиенту и текст к ним. Влезает в подпись — одним запросом, как
     раньше; не влезает — файлы без подписи, потом текст отдельным сообщением
@@ -104,9 +115,7 @@ async def send_files_with_text(client: TelegramClient, to, paths, text: str):
     последнее отправленное сообщение (или то, что вернул Telethon)."""
     if not paths:
         return await send_long_message(client, to, text)
-    # Фото вместе с документом альбом не принимает (issues.md #122): тогда всё уходит документами, по-прежнему целиком или никак,
-    # чтобы повтор после сбоя не прислал клиенту часть работы второй раз
-    as_documents = {"force_document": True} if len({_album_kind(p) for p in paths}) > 1 else {}
+    as_documents = as_one_kind(paths)
     if tg_len(text) <= CAPTION_LIMIT:
         return await client.send_file(to, list(paths), caption=text, **as_documents)
     await client.send_file(to, list(paths), **as_documents)

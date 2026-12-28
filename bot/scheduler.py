@@ -1,11 +1,14 @@
 import asyncio
 import logging
 import time
+from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
 
 from telethon import TelegramClient
 
-from . import agent, db
-from .tg_limits import send_files_with_text, send_long_message
+from . import agent, db, outbox
+from .tg_limits import as_one_kind, goes_as_photo, send_files_with_text, split_text
 
 logger = logging.getLogger(__name__)
 
@@ -186,6 +189,68 @@ def _record_outbound(session: dict, text: str, sent=None) -> None:
     session["focus_set_at"] = _now()
 
 
+SEEN_LIMIT = 100        # сообщений чата, среди которых ищем уже отправленное
+
+
+async def _already_sent(client, chat_id: int, sending: dict) -> tuple[list, list[str], int | None]:
+    """Прошлая попытка оборвалась: каких файлов и текста клиент ещё не получил и номер последнего, что получил (None — ничего)."""
+    parts = {outbox._as_sent(part): part for part in split_text(sending["text"])}
+    photo = {path: goes_as_photo(path, sending["paths"]) for path in sending["paths"]}
+    expected = {Path(path).name for path in photo if not photo[path]}
+    names, photos, texts, last = Counter(), 0, set(), None
+    async for message in client.iter_messages(chat_id, limit=SEEN_LIMIT):
+        if message.id <= sending["after"] or message.date.timestamp() < sending["at"] - outbox.CLOCK_SLACK:
+            break
+        if not message.out:
+            continue
+        name, words = message.file.name if message.file else None, (message.raw_text or "").strip()
+        a_photo = bool(message.photo) and any(photo.values())
+        if name in expected or a_photo or words in parts:
+            last = last or message.id           # от новых к старым
+            names[name] += 1
+            photos += a_photo
+            texts.add(words)
+    paths = []
+    for path in sending["paths"]:
+        if photo[path]:
+            photos -= 1
+            missing = photos < 0
+        else:
+            names[Path(path).name] -= 1
+            missing = names[Path(path).name] < 0
+        if missing:
+            paths.append(path)
+    return paths, [part for sent_as, part in parts.items() if sent_as not in texts], last
+
+
+async def _send_work(client, persona_key: str, session: dict, what: str, paths: list, text: str) -> tuple[str, object]:
+    """Работа, реквизиты или ответ на правки клиенту — один раз, даже если процесс погибнет посередине (issues.md #126). Что
+    отправляем, записано в заказе заранее (client_sending); осталось с прошлого раза — смотрим в чат и досылаем только то, чего
+    там нет. Возвращает текст и последнее сообщение; client_sending вызывающий сохранит пустым вместе с итогом."""
+    chat_id, sending = session["chat_id"], session["client_sending"]
+    if sending and (sending["what"], sending["paths"]) == (what, list(paths)):
+        left, parts, last = await _already_sent(client, chat_id, sending)
+        if last is not None:
+            logger.info("delivery persona=%s chat=%s order=%s was interrupted: %s files and %s texts left",
+                        persona_key, chat_id, session["order_id"], len(left), len(parts))
+            sent = SimpleNamespace(id=last)
+            if left:
+                agent.mark_bot_send(persona_key, chat_id)
+                sent = await client.send_file(chat_id, left, **as_one_kind(paths))
+            for part in parts:
+                agent.mark_bot_send(persona_key, chat_id)
+                sent = await client.send_message(chat_id, part)
+            session["client_sending"] = {}
+            return sending["text"], sent
+    session["client_sending"] = {"what": what, "paths": list(paths), "text": text, "at": time.time(),
+                                 "after": max((m.get("tg_id") or 0 for m in session["messages"]), default=0)}
+    _persist(persona_key, session)
+    agent.mark_bot_send(persona_key, chat_id)
+    sent = await send_files_with_text(client, chat_id, paths, text)
+    session["client_sending"] = {}
+    return text, sent
+
+
 async def check_silence(client: TelegramClient, persona_key: str, persona_name: str) -> None:
     """Напоминание о тишине — одно на чат, а не на заказ (issues.md #36): если у клиента два
     заказа ждут решения/оплаты, второе сообщение подряд было бы лишним. Текст — про оплату,
@@ -257,9 +322,8 @@ async def check_deliveries(client: TelegramClient, persona_key: str, persona_nam
             # ничего не осталось к доплате (например скидка покрыла остаток) — сразу отдаём работу
             paths = session["deliverable_paths"]
             note = _named(completion_text(session), label)
-            agent.mark_bot_send(persona_key, chat_id)
             try:
-                sent = await send_files_with_text(client, chat_id, paths, note)
+                note, sent = await _send_work(client, persona_key, session, "work", paths, note)
             except Exception as exc:
                 # Раньше заказ всё равно становился 'completed' — клиент так и не получал
                 # работу, а повторной попытки не было (issues.md #26).
@@ -269,7 +333,6 @@ async def check_deliveries(client: TelegramClient, persona_key: str, persona_nam
             _send_succeeded(session)
             _record_outbound(session, note, sent)
             session["status"] = "completed"
-            agent.sync_order_to_sheet(persona_name, chat_id, None, session)
             _persist(persona_key, session)
             continue
 
@@ -288,10 +351,8 @@ async def check_deliveries(client: TelegramClient, persona_key: str, persona_nam
             "Пришлите, пожалуйста, чек",
             label,
         )
-        agent.mark_bot_send(persona_key, chat_id)
         try:
-            sent = (await send_files_with_text(client, chat_id, session["deliverable_paths"], text) if first
-                    else await send_long_message(client, chat_id, text))
+            text, sent = await _send_work(client, persona_key, session, "requisites", session["deliverable_paths"] if first else [], text)
         except Exception as exc:
             # Раньше статус всё равно уходил в 'awaiting_final_payment': клиент не видел
             # реквизитов, а через 20 ч check_silence спрашивал, получилось ли оплатить
@@ -307,7 +368,6 @@ async def check_deliveries(client: TelegramClient, persona_key: str, persona_nam
         session["payment_proof_paths"] = []
         session["payment_receipt_rerequested"] = False
         _record_outbound(session, text, sent)
-        agent.sync_order_to_sheet(persona_name, chat_id, None, session)
         _persist(persona_key, session)
 
 
@@ -329,9 +389,8 @@ async def check_final_release(client: TelegramClient, persona_key: str, persona_
         # Работа уже у клиента: файлы второй раз не шлём (#115)
         paths = [] if session["owes_balance"] else session["deliverable_paths"]
         note = _named(PAID_TEXT if session["owes_balance"] else completion_text(session), _work_label(persona_key, session))
-        agent.mark_bot_send(persona_key, chat_id)
         try:
-            sent = await send_files_with_text(client, chat_id, paths, note)
+            note, sent = await _send_work(client, persona_key, session, "release", paths, note)
         except Exception as exc:
             logger.exception("Failed to release final deliverable persona=%s chat=%s", persona_key, chat_id)
             _send_failed(persona_key, session, "сданная работа после доплаты", exc)
@@ -340,7 +399,6 @@ async def check_final_release(client: TelegramClient, persona_key: str, persona_
         _record_outbound(session, note, sent)
         session["status"] = "completed"
         session["owes_balance"] = False
-        agent.sync_order_to_sheet(persona_name, chat_id, None, session)
         _persist(persona_key, session)
 
 
@@ -358,11 +416,10 @@ async def check_correction_replies(client: TelegramClient, persona_key: str, per
         chat_id = session["chat_id"]
         text = _named(session["worker_reply_text"] or DEFAULT_REVISION_REPLY_TEXT, _work_label(persona_key, session))
         paths = session["worker_reply_paths"]
-        agent.mark_bot_send(persona_key, chat_id)
         try:
             # Длинный ответ исполнителя раньше не влезал в подпись (1024) и падал
             # на каждом тике вечно (issues.md #26) — теперь уходит отдельным сообщением.
-            sent = await send_files_with_text(client, chat_id, paths, text)
+            text, sent = await _send_work(client, persona_key, session, "corrections", paths, text)
         except Exception as exc:
             logger.exception("Failed to relay worker reply persona=%s chat=%s", persona_key, chat_id)
             _send_failed(persona_key, session, "ответ на правки", exc)
@@ -383,7 +440,6 @@ async def check_correction_replies(client: TelegramClient, persona_key: str, per
             session["correction_notified"] = False
         else:
             session["status"] = "awaiting_final_payment" if session["owes_balance"] else "completed"
-        agent.sync_order_to_sheet(persona_name, chat_id, None, session)
         _persist(persona_key, session)
 
 
@@ -458,6 +514,28 @@ async def check_manual_nudges(client: TelegramClient, persona_key: str, persona_
         _persist(persona_key, session)
 
 
+SHEET_RETRY_SECONDS = 300           # Google не ответил: столько не пробуем снова
+_sheet_retry_at: dict[str, float] = {}
+
+
+async def check_sheet(persona_key: str, persona_name: str) -> None:
+    """Google Таблица догоняет заказы (issues.md #126): у каждого помним, каким он записан, и переписываем изменившиеся. Поэтому
+    строка не остаётся старой, что бы ни случилось: сбой Google, гибель процесса или правка заказа из бота команды."""
+    if time.time() < _sheet_retry_at.get(persona_key, 0):
+        return
+    for row in db.sheet_rows(persona_key):
+        state = agent.sheet_state(row)
+        if row["sheet_synced"] == state or agent.chat_is_busy(persona_key, row["chat_id"]):
+            continue
+        if row["sheet_synced"] == db.SHEET_UNKNOWN:
+            db.set_sheet_synced(row["order_id"], state)
+            continue
+        order = db.get_order(row["order_id"])
+        if order and not await asyncio.to_thread(agent.sync_order_to_sheet, persona_name, row["chat_id"], order.get("client_username"), order):
+            _sheet_retry_at[persona_key] = time.time() + SHEET_RETRY_SECONDS
+            return
+
+
 async def run_loop(client: TelegramClient, persona_key: str, persona_name: str) -> None:
     logger.info("Scheduler started for persona=%s", persona_key)
     while True:
@@ -469,6 +547,7 @@ async def run_loop(client: TelegramClient, persona_key: str, persona_name: str) 
             await check_payment_pause_notices(client, persona_key, persona_name)
             await check_resumed_chats(client, persona_key, persona_name)
             await check_manual_nudges(client, persona_key, persona_name)
+            await check_sheet(persona_key, persona_name)
         except Exception:
             logger.exception("Scheduler tick failed for persona=%s", persona_key)
         await asyncio.sleep(SCHEDULER_INTERVAL_SECONDS)

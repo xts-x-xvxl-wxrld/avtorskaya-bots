@@ -2823,7 +2823,7 @@ an admin still sees it in the chat. Tests: `tests/test_held_files.py` (8; withou
 «отдельная работа» case keeps the file on the diploma). Not tested on the real model or live
 Telegram.
 
-## 56. A message typed by hand from the persona account does not pause the chat — OPEN (cause unconfirmed)
+## 56. A message typed by hand from the persona account does not pause the chat — OPEN (cause confirmed 2026-12-28)
 
 By design (`bot/userbot.py` `_outgoing_handler` → `agent.handle_manual_admin_message`), when an
 admin writes to a client by hand from the persona account, the chat is paused and the admins get a
@@ -2845,6 +2845,12 @@ possibilities: the outgoing updates from another device are not delivered to the
 all. **Check first:** with a spare account, log the outgoing handler's calls and the counter while
 the bot replies and an admin types from a second device. AGENTS.md: not against the production
 accounts.
+
+**Cause confirmed 2026-12-28 (read in Telethon 1.45.0 and run offline, not on a live account).** `_store_own_updates` marks the result of
+the client's own requests «only process, but not dispatch», and `MessageBox.process_updates` drops them before the handlers. An own
+message gives 0 events, a message from another device gives 1. So every `mark_bot_send()` stays, and as many of the admin's messages
+are ignored as the bot has sent in that chat since its start. The #125 follow-up removed the mark only for repeats. **Fix idea:**
+drop the counter; own messages are recognised by `outbox.ours`.
 
 **Why it matters:** an admin stepping into a real client's chat (the intended way to take over)
 gets talked over by the bot, and admins get no card.
@@ -5212,6 +5218,44 @@ A repeat with the same `random_id`, 47 s and 232 s later: Telegram makes no new 
 left a «this is ours» mark for an event that never comes, and the next words of an admin in that chat would have been taken for the bot's. Fixed: a
 resend leaves no mark, the reply is recognised by its text (`outbox.ours`), also when it waited for more than a day. The fix went live before the last test.
 
+## 126. A crash could send the finished work twice and leave an old row in the Sheet — FIXED 2026-12-28 (offline tests, not deployed)
+
+**What was wrong.** `scheduler` sent the files, then updated Google Sheets, then saved «sent». Killed in between, it sent everything
+again after the restart: the finished work, the balance request, the release after the second payment, the answer to corrections. An
+album over 10 files that broke halfway was also repeated from the start. The Sheet was written after the order was saved and nothing
+remembered an unfinished update; changes made by the control bot (a cancelled order) did not reach the Sheet at all.
+
+**Done.**
+- `scheduler._send_work`: what is being sent is saved in the order first (`client_sending`), and cleared together with the result. If it
+  is still there on the next tick, `_already_sent` reads the chat after the last known message and sends only what is missing: files by name,
+  photos by count, texts by their words. The chat cannot be read: nothing is sent, the next tick tries again. The work was replaced by a
+  new version meanwhile: the new one is sent.
+- `scheduler.check_sheet`, every tick: `sheet_synced` holds a fingerprint (stage, price, details) of the order as last written, and a row
+  that differs is written again, in a thread. Google fails: again in 5 minutes, admins are told after 3 failures as before. The direct
+  writes stay, for speed; the scheduler's own ones, which blocked the event loop, are gone. The discount column no longer empties when
+  only the stage changes.
+- Database: two new columns in `active_orders`, added on startup. Existing orders count as already written, so their rows are left alone
+  until the order changes.
+
+Checked: `tests/test_delivery.py` (20 tests, 17 fail on the old code), whole suite 1339/1339.
+
+**Not covered.**
+- Nothing was tried on the real Telegram or Google.
+- Reminders to clients and staff cards are still sent directly.
+- An order completed and archived (the client starts a new one) before the next tick, or while Google is down, keeps its old row.
+
+## 127. The client is told that somebody else does the work — FIXED 2026-12-28 (offline tests, not deployed)
+
+Irina wrote «Деньги пришли, реферат передала исполнителю». The owner: the client does not need to know that; say «приступаю к работе».
+This replaces the «Persona honesty» rule of the tone guide.
+
+**Done (`one_loop`, `outcomes`).** The prompt says to speak for herself, with an example. The facts, stages and news she reads no longer
+mention the writer. A reply with «исполнитель» is not sent and is rewritten (unless the word is in the order's own topic); «передала»,
+«наш автор» go back to her as a hint. Asked directly who writes it, she says she is responsible for the work, without details and without
+inventing anyone.
+
+**Not covered.** The real model was not run: only the code around it is tested. The old loop (`ONE_LOOP` off) keeps its old wording.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -5325,3 +5369,4 @@ staff twice. Not tried live: a new payment and its refusal, a partial payment, a
 #124 item 6 fixed 2026-12-28 (offline tests 1292/1292, not deployed): requirements joined by «и» no longer look changed.
 #124 item 6 deployed 2026-12-28 15:26 MSK at the owner's request (branch code-decides 4da24db, not master; only bot/one_loop.py; both bots restarted; 96 affected tests passed in a server copy; backup /root/predeploy-124b-20261228).
 #125 deployed 2026-12-28 16:29 MSK, follow-up 16:43, at the owner's request (branch code-decides, not master; agent, db, inbox, one_loop, outbox, userbot; both bots restarted; offline tests 1315/1315; backup /root/predeploy-125-20261228): replies survive a crash, new table `outgoing`. Open: several model calls at once.
+#126 and #127 fixed 2026-12-28 (offline tests 1339/1339, not deployed): the finished work is sent once, the Sheet catches up, the writer is never mentioned to a client. #56: cause confirmed, still open.

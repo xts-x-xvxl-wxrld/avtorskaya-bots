@@ -122,7 +122,7 @@ class Guidelines(Files):
     async def test_writer_already_working_is_said_to_the_model(self):
         self.course("in_progress", claimed_by=11, prepaid_amount=3500)
         _, session = await self.send("вот ещё требования", [self.docx()], describe(),
-                                     text_resp("Спасибо, передам"), says(passed_to_writer=True))
+                                     text_resp("Спасибо, учту"), says(passed_to_writer=True))
         self.assertIn("Исполнителю он уйдёт сам", self.now(1))
         self.assertFalse(session["paused"])
         self.assertEqual(self.of("A"), ["metod.docx"])
@@ -258,7 +258,7 @@ class ToTheWriter(Files):
 
     async def file(self, *responses, **fields):
         return await self.send("вот ещё материалы", [self.docx()], describe(**fields),
-                               *(responses or (text_resp("Спасибо, передам исполнителю"), says(passed_to_writer=True))))
+                               *(responses or (text_resp("Спасибо, учту в работе"), says(passed_to_writer=True))))
 
     async def test_new_file_is_sent_once_and_the_chat_goes_on(self):
         self.working()
@@ -311,7 +311,7 @@ class ToTheWriter(Files):
         self.order("B", ESSAY, "in_progress", focus="B", price=1000, claimed_by=self.WRITER, broadcast_sent=True)
         await self.file(text_resp("Это к курсовой или к эссе?"), says())
         self.assertEqual(db.files_for_writers(), {})
-        await self.run_turn("к эссе", act("file_for_order", order=2, file="metod.docx"), text_resp("Спасибо, передам"), says())
+        await self.run_turn("к эссе", act("file_for_order", order=2, file="metod.docx"), text_resp("Спасибо, учту"), says())
         self.assertEqual(list(db.files_for_writers()), ["B"])
 
     async def test_failed_sending_is_repeated_and_reported(self):

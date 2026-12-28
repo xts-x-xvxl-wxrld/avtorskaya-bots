@@ -73,6 +73,37 @@ class Harness(MultiHarness):
         self.assertEqual((event.sent, session["paused"]), ([], 0))
 
 
+class SpeaksForHerself(Harness):
+    """Клиент не знает, что работу пишет кто-то другой (решение владельца 2026-12-28, issues.md #127)."""
+    def turn(self):
+        return one_loop.Turn("irina", "Ирина", CHAT, "client", db.get_session("irina", CHAT), {}, "", [], None)
+
+    def test_the_writer_is_never_mentioned(self):
+        self.course("in_progress")
+        turn = self.turn()
+        for reply in ("Деньги пришли, реферат передала исполнителю", "Работа у исполнителя", "Исполнитель успеет"):
+            self.assertIn("кто-то другой", turn.facts_problem(reply), reply)
+        self.assertEqual(turn.facts_problem("Деньги пришли, спасибо! Приступаю к работе"), "")
+
+    def test_the_word_is_fine_when_it_is_the_topic(self):
+        self.order("A", {**COURSE, "topic": "Права исполнителя по договору"}, "in_progress", focus="A", price=7000)
+        self.assertEqual(self.turn().facts_problem("Приступаю к курсовой про права исполнителя"), "")
+
+    def test_handing_over_is_noticed(self):
+        self.course("in_progress")
+        turn = self.turn()
+        for reply in ("Передала в работу", "Правки передам", "Этим займётся наш автор"):
+            self.assertTrue(any("кому-то передали" in h for h in turn.text_hints(reply)), reply)
+        for reply in ("Правки внесу", "Приступаю", "Можете передать мне методичку"):
+            self.assertEqual(turn.text_hints(reply), [], reply)
+
+    def test_she_is_not_told_about_the_writer(self):
+        for status in ("in_progress", "revision_requested", "revision_in_progress"):
+            self.course(status)
+            self.assertNotIn("исполнител", self.turn().facts().lower(), status)
+        self.assertNotIn("исполнител", one_loop.SYSTEM.replace("реферат передала исполнителю", "").lower())
+
+
 class Switch(Harness):
     def test_off_by_default(self):
         self.assertEqual(agent._loop_mode(None), "off")
@@ -567,7 +598,7 @@ class Corrections(Harness):
     async def test_writer_never_sees_contacts_or_sums(self):
         self.course("completed", prepaid_amount=3500, claimed_by=11)
         _, session = await self.run_turn("исправьте введение", act("request_correction", "исправьте введение",
-                                         text="Введение, пишите на @client, платила 7000"), text_resp("Передала"), says(passed_to_writer=True))
+                                         text="Введение, пишите на @client, платила 7000"), text_resp("Приняла"), says(passed_to_writer=True))
         self.assertEqual(session["status"], "revision_requested")
         self.assertNotIn("@client", session["correction_text"])
         self.assertNotIn("7000", session["correction_text"])

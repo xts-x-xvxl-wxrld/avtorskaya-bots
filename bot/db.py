@@ -191,6 +191,9 @@ _ORDER_COLUMNS = {
     "client_send_failures": ("INTEGER NOT NULL DEFAULT 0", "int", 0),
     "client_send_failure_info": ("TEXT", "text", None),
     "client_send_alerted": ("INTEGER NOT NULL DEFAULT 0", "bool", False),
+    # Что сейчас отправляем клиенту по заказу (scheduler._send_work, issues.md #126): {what, paths, text, at, after}. Записано до
+    # отправки, стёрто вместе с её итогом. Осталось после сбоя — прошлая попытка могла дойти, сначала смотрим в чат.
+    "client_sending": ("TEXT NOT NULL DEFAULT '{}'", "json", {}),
     # Исполнитель попросил снять с него заказ («🙅 Отказаться» в боте команды, issues.md #40,
     # шаг 5): когда и почему. Решает админ (в свободные / передать / оставить) — до тех пор
     # заказ остаётся за исполнителем. NULL — запроса нет; решение или отзыв обнуляют оба поля.
@@ -523,6 +526,7 @@ def _connect() -> sqlite3.Connection:
     )
     _ensure_columns(conn, "sessions", {_chat_col(name): spec[0] for name, spec in _CHAT_COLUMNS.items()})
     _ensure_columns(conn, "active_orders", {name: spec[0] for name, spec in _ORDER_COLUMNS.items()})
+    _ensure_sheet_synced(conn)
     _migrate_to_active_orders(conn)
     return conn
 
@@ -533,6 +537,27 @@ def _ensure_columns(conn: sqlite3.Connection, table: str, columns: dict) -> None
         if name not in existing:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
     conn.commit()
+
+
+SHEET_UNKNOWN = "unknown"
+
+
+def _ensure_sheet_synced(conn: sqlite3.Connection) -> None:
+    """sheet_synced — каким заказ последний раз записан в Google Таблицу (agent.sheet_state, issues.md #126); NULL — ещё не записан.
+    Не в _ORDER_COLUMNS: сохранение заказа её не трогает. О заказах, которые были до неё, известно только, что их строки уже
+    есть: их не переписываем, пока заказ не изменится."""
+    has = lambda: "sheet_synced" in {row[1] for row in conn.execute("PRAGMA table_info(active_orders)")}      # noqa: E731
+    if has():
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if not has():       # другой процесс успел раньше
+            conn.execute("ALTER TABLE active_orders ADD COLUMN sheet_synced TEXT")
+            conn.execute("UPDATE active_orders SET sheet_synced=?", (SHEET_UNKNOWN,))
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
 
 
 def _chat_col(name: str) -> str:
@@ -1852,6 +1877,17 @@ def clear_pending_admin_input(telegram_id: int) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+def sheet_rows(persona: str) -> list[dict]:
+    """Оформленные заказы и то, какими они последний раз попали в Google Таблицу."""
+    names = ("order_id", "chat_id", "status", "price", "collected", "sheet_synced")
+    rows = _query(f"SELECT {', '.join(names)} FROM active_orders WHERE persona=? AND saved=1 ORDER BY order_id", (persona,))
+    return [{**(row := dict(zip(names, r))), "collected": json.loads(row["collected"] or "{}")} for r in rows]
+
+
+def set_sheet_synced(order_id: str, state: str) -> None:
+    _execute("UPDATE active_orders SET sheet_synced=? WHERE order_id=?", (state, order_id))
 
 
 def record_sheet_sync_result(ok: bool, error: str | None = None) -> None:

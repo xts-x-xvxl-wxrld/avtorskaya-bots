@@ -29,6 +29,10 @@ class TelegramLikeClient:
             raise ValueError("MediaCaptionTooLongError")
         self.files.append((to, paths, caption))
 
+    async def iter_messages(self, chat_id, limit=None):
+        for message in ():      # неудачные отправки до клиента не дошли
+            yield message
+
     async def send_message(self, to, text, buttons=None, **kwargs):
         if self.fail:
             raise ConnectionError("boom")

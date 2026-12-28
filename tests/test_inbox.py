@@ -257,8 +257,8 @@ class Money(Queue):
         self.assertIn("3500 ₽", self.cards()[0][1])
         self.assertIn("Деньги пришли", await control_bot._money_decide(self.bot, payment, "yes", ADMIN))
         self.assertEqual(db.get_order("A")["status"], "awaiting_prepayment", "бот команды сам заказ не трогает")
-        session = await self.tick(text_resp("Деньги пришли, работа у исполнителя"), says(payment_noted=True, payment_orders=[1]))
-        self.assertEqual((session["status"], self.sent, self.open()), ("in_progress", ["Деньги пришли, работа у исполнителя"], []))
+        session = await self.tick(text_resp("Деньги пришли, приступаю к работе"), says(payment_noted=True, payment_orders=[1]))
+        self.assertEqual((session["status"], self.sent, self.open()), ("in_progress", ["Деньги пришли, приступаю к работе"], []))
         self.assertEqual([to for to, _ in self.edits], [ADMIN, 2], "карточки закрылись у обоих админов")
 
     async def test_files_only_after_the_button_and_even_during_a_pause(self):
@@ -294,7 +294,7 @@ class Money(Queue):
         """Деньги пришли, а клиент ждал ещё и ответа о 50 страницах: доплату она считает и называет сама."""
         payment = await self.claimed(words="перевела, и давайте 50 страниц")
         await control_bot._money_decide(self.bot, payment, "yes", ADMIN)
-        reply = "Деньги пришли, работа у исполнителя. 50 страниц это плюс 1000 ₽ к доплате, согласны?"
+        reply = "Деньги пришли, приступаю к работе. 50 страниц это плюс 1000 ₽ к доплате, согласны?"
         await self.tick(act("save_details", "давайте 50 страниц", page_count=50), text_resp(reply), says(payment_noted=True))
         self.assertEqual((self.sent, self.open(), self.asked()), ([reply], [], []))
         self.assertEqual(db.get_order("A")["price"], 7000, "без согласия цена прежняя")

@@ -1,12 +1,14 @@
 import asyncio
 import copy
 import difflib
+import hashlib
 import json
 import logging
 import os
 import random
 import re
 import shutil
+import threading
 import time
 import uuid
 from collections import Counter, defaultdict
@@ -1962,12 +1964,33 @@ def _resolve_discount_type(chat_id: int, session: dict, new_credit: bool = True)
     return "none", None
 
 
+_sheet_lock = threading.Lock()          # пишем по одному: иначе старая версия заказа могла бы лечь поверх новой
+
+
+def sheet_state(session: dict) -> str:
+    """Отпечаток того, что из заказа видно в Google Таблице: изменился — строку пора переписать (issues.md #126)."""
+    seen = [session.get("status"), session.get("price"), session.get("collected") or {}]
+    return hashlib.sha256(json.dumps(seen, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _sheet_price(session: dict) -> dict:
+    """Скидка и «почему цену назначает человек» для строки: в заказе лежит только итог, а без них эти клетки опустели бы."""
+    result = calculate_price(discount_type=session.get("discount_type") or "none", **_price_kwargs(session.get("collected") or {}))
+    return result if result.get("price") == session.get("price") else {}
+
+
 def sync_order_to_sheet(persona_name: str, chat_id: int, username: str | None, session: dict,
-                         price_result: dict | None = None) -> None:
+                         price_result: dict | None = None) -> bool:
+    """Записать заказ в Таблицу. Не вышло или процесс погиб — строку допишет scheduler.check_sheet. False — ошибка."""
     order_id = session.get("order_id")
     if not order_id or not session.get("saved"):
-        return   # заказ ещё не оформлен через save_order — в таблицу не пишем
-    order = dict(session["collected"])
+        return True   # заказ ещё не оформлен через save_order — в таблицу не пишем
+    order, state = dict(session["collected"]), sheet_state(session)
+    if not price_result:
+        try:
+            price_result = _sheet_price(session)
+        except Exception:
+            logger.exception("no price details for the sheet order=%s", order_id)
     if price_result:
         order.update(price_result)
     elif session.get("price") is not None:
@@ -1978,7 +2001,9 @@ def sync_order_to_sheet(persona_name: str, chat_id: int, username: str | None, s
     order["username"] = username
     order["order_status"] = session["status"]
     try:
-        sheets.upsert_order(persona_name, order, order_id)
+        with _sheet_lock:
+            sheets.upsert_order(persona_name, order, order_id)
+            db.set_sheet_synced(order_id, state)
     except Exception as exc:
         # Sheets — не источник истины (это data/bot.db), но люди на неё смотрят;
         # раньше сбой просто логировался и мог молча копиться неделями. Теперь
@@ -1986,8 +2011,9 @@ def sync_order_to_sheet(persona_name: str, chat_id: int, username: str | None, s
         # админам после нескольких подряд (см. _check_sheet_sync_health, issues.md #9).
         logger.exception("Failed to upsert order to Google Sheets")
         db.record_sheet_sync_result(False, str(exc))
-        return
+        return False
     db.record_sheet_sync_result(True)
+    return True
 
 
 def _tool_save_order(persona_name: str, persona_key: str, chat_id: int, username: str | None,

@@ -5,6 +5,7 @@
 номер отправки (send_id) у ответа один, повтор с ним Telegram отклоняет, а перед повтором ещё и смотрим, нет ли ответа в чате.
 """
 import logging
+from pathlib import Path
 
 from telethon import errors, functions, types
 from telethon.extensions import markdown
@@ -70,4 +71,8 @@ async def send(client, row: dict, again: bool = False) -> None:
 def ours(persona_key: str, event) -> bool:
     """Исходящее сообщение — наш ответ, а не слова админа из этого же аккаунта."""
     text = (event.raw_text or "").strip()
-    return any(_as_sent(row["text"]) == text for row in db.recent_outgoing(persona_key, event.chat_id))
+    if any(_as_sent(row["text"]) == text for row in db.recent_outgoing(persona_key, event.chat_id)):
+        return True
+    name = getattr(getattr(event, "file", None), "name", None)
+    return any(name in {Path(p).name for p in s["paths"]} if name else text and _as_sent(s["text"]) == text
+               for o in db.list_chat_orders(persona_key, event.chat_id) if (s := o["client_sending"]))      # работа по заказу (issues.md #126)

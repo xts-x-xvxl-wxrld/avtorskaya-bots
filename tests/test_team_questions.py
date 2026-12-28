@@ -331,7 +331,7 @@ class PriceByAdmin(Team):
         await self.client_writes("исправьте выводы", fix, ask("guarantee"), text_resp("Узнаю и напишу"), says(comes_back=True))
         self.assertEqual((self.asked(), db.get_order("A")["status"]), (["guarantee"], "completed"))
         await self.tap("yes")
-        await self.news(fix, text_resp("Исправим бесплатно, замечания передала"), says(passed_to_writer=True))
+        await self.news(fix, text_resp("Исправим бесплатно, замечания приняла"), says(passed_to_writer=True))
         self.assertEqual((db.get_order("A")["status"], len(self.sent)), ("revision_requested", 1))
 
     async def test_paid_corrections_become_a_small_order(self):
@@ -465,7 +465,7 @@ class PaidWork(Team):
         self.assertNotIn("Уже было", self.state_text(0), "об этом она сейчас и пишет")
         self.seen_messages.clear()
         await self.client_writes("так что там со сроком?", text_resp("Раньше не успеем"), says())
-        self.assertIn(f"Исполнитель ответил: к {agent._human_date(SOON)} не успеет (курсовая). Срок тогда не изменился", self.state_text(0))
+        self.assertIn(f"К {agent._human_date(SOON)} не успеваем (курсовая). Срок тогда не изменился", self.state_text(0))
         self.assertNotIn("Ответа ещё нет", self.state_text(0))
 
     async def left_in_notes(self, happened=None, **order) -> str:
@@ -613,7 +613,7 @@ class PaidWork(Team):
         await self.news(text_resp("К этому сроку не успеем, остаётся прежний"), says())
         order = db.get_order("A")
         self.assertEqual((order["collected"]["deadline"], order["price"], len(self.sent)), (FAR, 7000, 1))
-        self.assertIn("не успеет", self.state_text(-2))
+        self.assertIn("не успеваем", self.state_text(-2))
 
     async def test_price_does_not_grow_because_time_has_passed(self):
         """Срочность считается со дня заказа: иначе лишние страницы за неделю до срока стоили бы ещё и 30%."""
@@ -696,7 +696,7 @@ class FilesFirst(Team):
     async def fixes(self):
         await self.deliver()
         await self.client_writes("перепишите выводы", act("request_correction", "перепишите выводы", text="переписать выводы"),
-                                 text_resp("Передала"), says(passed_to_writer=True))
+                                 text_resp("Приняла"), says(passed_to_writer=True))
 
     async def reply(self):
         db.save_order_state("A", worker_reply_text="Готово", worker_replied_at="2099-01-01 10:00:00", worker_reply_approved=True)
