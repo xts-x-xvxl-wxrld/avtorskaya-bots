@@ -5139,7 +5139,7 @@ What was done:
 
 Checked afterwards with the real model on three real orders and on live Telegram: see #124.
 
-## 124. Live test of #122 and #123 — items 2-5 DEPLOYED 2026-12-28 (branch `code-decides`), item 1 OPEN
+## 124. Live test of #122 and #123 — items 2-6 DEPLOYED 2026-12-28 (branch `code-decides`), item 1 OPEN
 
 Production, 2026-12-28 02:18-02:43 MSK, an empty test database; the real one was put back unchanged (13 orders). One account played the client, the
 admin and the writer.
@@ -5163,7 +5163,7 @@ Not tried live: several clients at once, Альберт, files from the client i
 Telegram: the new order without the ⚠️ lines, the taken order with «В работе» and its buttons, «Подробнее», the change card with buttons, the list with
 both changes. Not seen: the line about a Google outage (none happened).
 6. The change card still named two requirements that had not changed: «финансовый план и SWOT-анализ» became «финансовый план, SWOT-анализ и таблица…».
-   FIXED 2026-12-28 (offline tests, not deployed): pieces joined by «и» are compared too (`one_loop._not_in`).
+   DEPLOYED 2026-12-28, not seen on live Telegram: pieces joined by «и» are compared too (`one_loop._not_in`).
 
 ---
 
@@ -5276,3 +5276,4 @@ staff twice. Not tried live: a new payment and its refusal, a partial payment, a
 #124 items 2-5 fixed 2026-12-28 (offline tests 1291/1291, not deployed): the change card, the card after taking an order, Google's error page, spare ⚠️ lines. Item 1 (business plan priced as an outline) stays as it is for now, by the owner's decision.
 #124 items 2-5 deployed 2026-12-28 12:06 MSK at the owner's request (branch code-decides eca6280, not master; bot/control_bot.py and bot/one_loop.py; both bots restarted; 162 affected tests passed in a server copy; backup /root/predeploy-124-20261228). Seen on live Telegram the same day.
 #124 item 6 fixed 2026-12-28 (offline tests 1292/1292, not deployed): requirements joined by «и» no longer look changed.
+#124 item 6 deployed 2026-12-28 15:26 MSK at the owner's request (branch code-decides 4da24db, not master; only bot/one_loop.py; both bots restarted; 96 affected tests passed in a server copy; backup /root/predeploy-124b-20261228).
