@@ -5159,6 +5159,12 @@ No errors in the log.
 
 Not tried live: several clients at once, Альберт, files from the client in this run.
 
+**Second live test**, 2026-12-28 15:12-15:22 MSK, an empty test database again, the real one put back unchanged (13 orders), no errors in the log. Seen on
+Telegram: the new order without the ⚠️ lines, the taken order with «В работе» and its buttons, «Подробнее», the change card with buttons, the list with
+both changes. Not seen: the line about a Google outage (none happened).
+6. The change card still named two requirements that had not changed: «финансовый план и SWOT-анализ» became «финансовый план, SWOT-анализ и таблица…».
+   FIXED 2026-12-28 (offline tests, not deployed): pieces joined by «и» are compared too (`one_loop._not_in`).
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -5268,4 +5274,5 @@ staff twice. Not tried live: a new payment and its refusal, a partial payment, a
 #123 fixed 2026-12-27 (offline tests 1281/1281, not deployed): order names, «Что нужно» and one layout for all staff cards.
 #122 and #123 deployed 2026-12-27 at the owner's request (branch code-decides 6f378ed, not master; both bots restarted; column active_orders.brief added on start; backup /root/predeploy-123-20261227). Live test 2026-12-28: #124.
 #124 items 2-5 fixed 2026-12-28 (offline tests 1291/1291, not deployed): the change card, the card after taking an order, Google's error page, spare ⚠️ lines. Item 1 (business plan priced as an outline) stays as it is for now, by the owner's decision.
-#124 items 2-5 deployed 2026-12-28 12:06 MSK at the owner's request (branch code-decides eca6280, not master; bot/control_bot.py and bot/one_loop.py; both bots restarted; 162 affected tests passed in a server copy; backup /root/predeploy-124-20261228). Not yet seen on live Telegram.
+#124 items 2-5 deployed 2026-12-28 12:06 MSK at the owner's request (branch code-decides eca6280, not master; bot/control_bot.py and bot/one_loop.py; both bots restarted; 162 affected tests passed in a server copy; backup /root/predeploy-124-20261228). Seen on live Telegram the same day.
+#124 item 6 fixed 2026-12-28 (offline tests 1292/1292, not deployed): requirements joined by «и» no longer look changed.

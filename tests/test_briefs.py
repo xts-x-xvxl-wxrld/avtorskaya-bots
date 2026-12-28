@@ -254,6 +254,15 @@ class LiveTest(Base):
                          "• Методичка: больше не нужно: SWOT-анализ")
         self.assertEqual(one_loop._change_lines({"wishes": "нет"}, {"wishes": "анкета"}, {}), "• Пожелания: анкета")
 
+    def test_requirements_joined_by_and_are_not_a_change(self):
+        was = "Методички нет. Требования: ГОСТ 7.32-2017, интервал 1,5, не менее 20 источников; финансовый план на 3 года и SWOT-анализ."
+        now = ("Методички нет. Требования: ГОСТ 7.32-2017, интервал 1,5, не менее 25 источников; финансовый план на 3 года, SWOT-анализ и "
+               "таблица с ценами оборудования.")
+        self.assertEqual(one_loop._change_lines({"methodics": was}, {"methodics": now}, {}),
+                         "• Методичка: не менее 25 источников; таблица с ценами оборудования (было: не менее 20 источников)")
+        self.assertEqual(one_loop._change_lines({"wishes": "таблица с ценами"}, {"wishes": "таблица с ценами и сроками"}, {}),
+                         "• Пожелания: таблица с ценами и сроками")
+
     def test_change_card_hides_contacts_and_price_in_the_old_words_too(self):
         text = one_loop._change_lines({"wishes": "писать @client_name; уложиться в 5200"}, {"wishes": "анкета"}, {"price": 5200})
         self.assertNotIn("client_name", text)

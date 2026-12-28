@@ -1296,6 +1296,20 @@ def _parts_of(value) -> list[str]:
     return [p.strip().rstrip(".") for p in re.split(r"[;\n]+|,\s+|\.\s+", str(value or "")) if p.strip(" .")]
 
 
+def _not_in(parts: list[str], other: list[str]) -> str:
+    """Части, которых нет в другом тексте. «Финансовый план и SWOT-анализ» там могло быть двумя отдельными частями или наоборот
+    (issues.md #124), поэтому сверяем и куски через «и»; одинокое слово из них не вырываем: «таблица с ценами и сроками»."""
+    split = lambda p: re.split(r"\s+и\s+", p)      # noqa: E731
+    known = {x.lower() for p in other for x in (p, *split(p))}
+    left = []
+    for p in parts:
+        bits = split(p)
+        new = [b for b in bits if b.lower() not in known]
+        if p.lower() not in known and new:
+            left.append(" и ".join(new) if all(" " in b for b in new) else p)
+    return "; ".join(left)
+
+
 def _change_lines(old: dict, fields: dict, order: dict) -> str:
     """То же, что _change_text, но для карточки исполнителя: по строке на изменение, а в требованиях и пожеланиях —
     только то, чем новый текст отличается от прежнего (issues.md #123)."""
@@ -1307,9 +1321,7 @@ def _change_lines(old: dict, fields: dict, order: dict) -> str:
             now, was = agent._human_date(now) or now, agent._human_date(was) or was
         elif k in ("methodics", "wishes"):
             new, before = _parts_of(now), _parts_of(briefs.said(was))
-            known, left = {p.lower() for p in before}, {p.lower() for p in new}
-            now = "; ".join(p for p in new if p.lower() not in known)
-            was = "; ".join(p for p in before if p.lower() not in left)
+            now, was = _not_in(new, before), _not_in(before, new)
         now, was = agent._for_writer(now, order), agent._for_writer(was, order)
         if now or was:
             lines.append(f"• {_CHANGE_LABELS.get(k, agent.FIELD_LABELS[k])}: " + (f"{now} (было: {was})" if now and was else now or f"больше не нужно: {was}"))
