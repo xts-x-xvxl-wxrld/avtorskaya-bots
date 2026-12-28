@@ -10,7 +10,7 @@ from telethon import TelegramClient, events
 # .env — до импорта модулей бота: переключатели agent (COLLECT_HANDLER и др.) читаются при импорте (issues.md #61)
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
-from . import agent, inbox, scheduler
+from . import agent, inbox, outbox, scheduler
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -63,7 +63,8 @@ def run_persona(persona_key: str, phone_env: str, name_env: str) -> None:
         # события — consume_bot_send() отфильтровывает их по метке, оставленной
         # mark_bot_send() непосредственно перед отправкой. Всё, что осталось —
         # админ напечатал это вручную прямо в Telegram, зайдя в аккаунт персоны.
-        if agent.consume_bot_send(persona_key, event.chat_id):
+        # outbox.ours: ответ ушёл, хотя отправка закончилась ошибкой связи и метку сняли (issues.md #125).
+        if agent.consume_bot_send(persona_key, event.chat_id) or outbox.ours(persona_key, event):
             return
         try:
             await agent.handle_manual_admin_message(persona_key, persona_name, event)

@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from bot import agent, control_bot, db, inbox, one_loop, scheduler  # noqa: E402
+from fake_telegram import Telegram  # noqa: E402
 from test_multi_order_agent import CHAT, ESSAY  # noqa: E402
 from test_one_loop import Harness, act, says  # noqa: E402
 from test_tool_skip_guards import text_resp, tool_resp  # noqa: E402
@@ -28,11 +29,7 @@ class Queue(Harness):
         self.sent, self.number, self.script = [], 100, []
         inbox._failed.clear()
         inbox._receiving.clear()
-
-        async def send(chat_id, text, **_):
-            self.sent.append(text)
-            return SimpleNamespace(id=900 + len(self.sent))
-        self.client = SimpleNamespace(send_message=send)
+        self.client = Telegram(self.sent)
 
     def message(self, text, number=None):
         if number is None:

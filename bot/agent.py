@@ -1771,7 +1771,7 @@ def _api_message(m: dict, labels: dict | None = None) -> dict:
     открытых заказов, с пометкой работы впереди («[курсовая] …», issues.md #36)."""
     out = {k: v for k, v in m.items()
            if k not in ("order", "tg_id", "asked", "files_read", "quote_asked", "cancel_confirm",
-                        "change_request", "did", "cancel_asked", "promised", "files")}
+                        "change_request", "did", "cancel_asked", "promised", "files", "out", "events", "priced")}
     label = (labels or {}).get(m.get("order"))
     if label and m.get("role") in ("user", "assistant") and isinstance(out.get("content"), str):
         out["content"] = f"[{label}] {out['content']}"
@@ -4750,14 +4750,19 @@ async def _deliver(persona_key: str, event, session: dict, user_msg: dict, text:
     text = _hide_system(text)     # issues.md #93
     mark_bot_send(persona_key, chat_id)
     sent = await event.respond(text)
+    _record_reply(persona_key, chat_id, session, user_msg, text, sent, **marks)
+    if tag_files:
+        _tag_uploads(persona_key, chat_id, session.get("order_id"), attachment_paths, text)
+
+
+def _record_reply(persona_key: str, chat_id: int, session: dict, user_msg: dict, text: str, sent=None, **marks) -> None:
+    """Ответ — в переписку, ход — закончен."""
     reply_msg = {"role": "assistant", "content": text, **marks}
     if isinstance(getattr(sent, "id", None), int):
         reply_msg["tg_id"] = sent.id
     session["messages"].append(reply_msg)
     _finish_turn_attribution(persona_key, chat_id, session, user_msg, reply_msg)
     _persist(persona_key, chat_id, session)
-    if tag_files:
-        _tag_uploads(persona_key, chat_id, session.get("order_id"), attachment_paths, text)
 
 
 _CORE_SESSION_KEYS = {"messages", "collected", "greeted", "done", "persona", "chat_id"}
@@ -4955,6 +4960,8 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
         user_msg["events"] = sorted(queue.ids)
         if did := [d for m in earlier for d in m.get("did") or []]:
             user_msg["did_before"] = did
+        if priced := [o for m in earlier for o in m.get("priced") or []]:
+            user_msg["priced"] = priced
     messages.append(user_msg)
     session["last_activity_at"] = _now()
     session["client_username"] = username

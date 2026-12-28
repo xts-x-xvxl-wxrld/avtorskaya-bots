@@ -27,7 +27,7 @@ class Client:
         self.log, self.fail, self.on_typing = [], fail, None
 
     async def __call__(self, request):
-        if self.fail:
+        if self.fail and not isinstance(request, functions.messages.SendMessageRequest):
             raise self.fail
         if isinstance(request, functions.account.UpdateStatusRequest):
             self.log.append("offline" if request.offline else "online")
@@ -37,6 +37,9 @@ class Client:
             if self.on_typing and not stop:
                 hook, self.on_typing = self.on_typing, None
                 await hook()
+        elif isinstance(request, functions.messages.SendMessageRequest):
+            self.log.append(request.message)
+            return types.UpdateShortSentMessage(id=900, pts=0, pts_count=0, date=None, out=True)
 
     async def get_input_entity(self, chat_id):
         return types.InputPeerUser(chat_id, 0)

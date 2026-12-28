@@ -20,7 +20,7 @@ import time
 import unicodedata
 from datetime import datetime, timedelta
 
-from . import agent, client_files, collect, db, methodics, outcomes, pricing, turn_loop, usage
+from . import agent, client_files, collect, db, methodics, outbox, outcomes, pricing, turn_loop, usage
 
 logger = logging.getLogger(__name__)
 
@@ -262,7 +262,6 @@ class Turn:
         self.claim: int | None = None           # заявка об оплате, заведённая на этом ходу
         self.warned: set[str] = set()
         self.did: list[tuple[str, dict, dict]] = []
-        self.priced: dict[str, int] = {}        # цены этого хода: клиент их ещё не видел
         self.cancel_asked: list[str] = []
         self.problems: list[str] = []
         self.hinted: set[str] = set()           # подсказки: каждая — один раз, потом решает модель
@@ -273,6 +272,9 @@ class Turn:
         self.rules = [text for _, text in db.rules()]
         self.words = client_files.words(text)
         self.files: list[dict] = list(user_msg.get("files") or [])      # файлы этого хода и придержанные раньше
+        # Цены, которых клиент ещё не видел: этого хода и прерванного, на который он ответа не получил (issues.md #125)
+        unseen = user_msg.get("priced") or []
+        self.priced: dict[str, int] = {o["order_id"]: o["price"] for o in self.orders() if o["order_id"] in unseen and o.get("price")}
 
     # ---- что видит модель --------------------------------------------------------------------------
     def orders(self) -> list[dict]:
@@ -309,7 +311,8 @@ class Turn:
             lines.append("Дополнительные правила, действуют для всех клиентов: " + " ".join(f"{n}) {text}" for n, text in enumerate(self.rules, 1)))
         if before := self.user_msg.get("did_before"):
             lines.append("На это сообщение ты уже начинала отвечать, клиент ответа не видел. Уже сделано: "
-                         + "; ".join(f"{d[0]} {json.dumps(d[2], ensure_ascii=False)}" for d in before[-8:]) + ". Не повторяй, если это в силе.")
+                         + "; ".join(f"{d[0]} {json.dumps(d[2], ensure_ascii=False)}" for d in before[-8:])
+                         + ". Не делай это снова, если оно в силе, но в ответе скажи клиенту, что вышло: он этого ещё не знает.")
         lines += [f"Файл «{f['name']}»: {f['text'].rstrip('.')}. {self._whose(f)}".strip() for f in self.files]
         return "\n".join(lines) + (f"\n{self.note}" if self.note else "")
 
@@ -1220,6 +1223,13 @@ class Turn:
                 f"сразу.\n\n[Сейчас]\n{self.facts()}\n\n[Клиент дописал]\n{text}")
 
     # ---- ход ---------------------------------------------------------------------------------------
+    def _remember(self) -> None:
+        """Процесс убьют до ответа — повтор хода увидит, что уже сделано (issues.md #125)."""
+        if self.user_msg and any(m is self.user_msg for m in self.session["messages"]):
+            self.user_msg["did"] = [*(self.user_msg.get("did_before") or []), *(list(d) for d in self.did)]
+            self.user_msg["priced"] = list(self.priced)
+            agent._persist(self.key, self.chat_id, self.session)
+
     async def run(self) -> str:
         """Готовый ответ клиенту; "" — ответа нет, причина в self.trouble."""
         fields = {k: v for k, v in agent._read_field_properties().items() if k in FIELDS}
@@ -1242,6 +1252,7 @@ class Turn:
                     name, args = call.function.name, turn_loop._args(call)
                     result = await self.act(name, args)
                     self.did.append((name, args, result))
+                    self._remember()
                     messages.append({"role": "tool", "tool_call_id": call.id, "name": name,
                                      "content": json.dumps(result, ensure_ascii=False)})
                 continue
@@ -1410,16 +1421,26 @@ async def handle(persona_key: str, persona_name: str, event, session: dict, user
             queue.failed, queue.trouble = True, turn.trouble
         agent._persist(persona_key, chat_id, session)
         return False
-    client_files.settle(persona_key, chat_id, session, files)
-    if not after_pause:
-        client_files.announce(persona_key, chat_id, session, turn.files, turn.changed)
-    agent._reset_nudges(persona_key, chat_id, session)
-    session["greeted"] = True
-    await agent._deliver(persona_key, event, session, user_msg, reply, tag_files=False,
-                         **({"cancel_asked": turn.cancel_asked} if turn.cancel_asked else {}),
-                         **({"answers": sorted(queue.ids)} if queue is not None else {}),
-                         # клиент ничего не писал: сделанное помнит сам ответ, иначе «да» на предложенную в нём доплату не считается (#118)
-                         **({"did": [list(d) for d in turn.did]} if news and turn.did else {}))
-    if queue is not None:
-        queue.answered = True
+    marks = {**({"cancel_asked": turn.cancel_asked} if turn.cancel_asked else {}),
+             # клиент ничего не писал: сделанное помнит сам ответ, иначе «да» на предложенную в нём доплату не считается (#118)
+             **({"did": [list(d) for d in turn.did]} if news and turn.did else {})}
+
+    def finish():
+        client_files.settle(persona_key, chat_id, session, files)
+        if not after_pause:
+            client_files.announce(persona_key, chat_id, session, turn.files, turn.changed)
+        agent._reset_nudges(persona_key, chat_id, session)
+        session["greeted"] = True
+    if queue is None:
+        finish()
+        await agent._deliver(persona_key, event, session, user_msg, reply, tag_files=False, **marks)
+        return True
+    reply = agent._hide_system(reply)     # issues.md #93
+    with db.transaction():      # конец хода, ответ и «на это ответили» — разом (issues.md #125): после сбоя не бывает половины
+        finish()
+        row = db.add_outgoing(persona_key, chat_id, reply, queue.ids)
+        agent._record_reply(persona_key, chat_id, session, user_msg, reply, out=row["id"], **marks)
+        db.close_events(queue.ids)
+    queue.answered = True
+    await outbox.send(queue.client, row)
     return True

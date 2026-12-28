@@ -5165,6 +5165,40 @@ both changes. Not seen: the line about a Google outage (none happened).
 6. The change card still named two requirements that had not changed: «финансовый план и SWOT-анализ» became «финансовый план, SWOT-анализ и таблица…».
    DEPLOYED 2026-12-28, not seen on live Telegram: pieces joined by «и» are compared too (`one_loop._not_in`).
 
+## 125. A crash could lose, double or half-save a reply — FIXED 2026-12-28 (offline tests, not deployed)
+
+Incoming messages were already saved before they were answered (#113). Outgoing ones were not. Shown on the old code (45e2437) with a kill at the worst moment:
+
+- killed after the reply was sent, before it was noted: the client got a second, differently worded reply;
+- killed while a confirmed payment was applied: the order went to work, but the client was never told the money had arrived.
+
+Done:
+- New table `outgoing` (additive, created on startup). The end of the turn, the reply and «these messages are answered» are saved in one transaction
+  (`db.transaction`), then the reply is sent (`bot/outbox.py`). After a crash the saved reply is sent, the model is not asked again. The fixed `random_id` lets
+  Telegram refuse a repeat; before a resend the chat is also searched for the same text.
+- A payment decision or a staff answer is applied in one transaction together with «tell the client».
+- A chat that a person took over, or a paused one, drops its unsent reply. Rows are deleted after 30 days.
+- Each action is noted at once, so a repeated turn knows what is already done.
+- Found by the simulation, not by the tests: killed after the price was counted, the repeated turn asked «оформляем?» without ever naming the price. Prices
+  the client has not seen are now remembered with the message (`priced`): the check asks to name them, and payment details are refused until then.
+
+Checked: `tests/test_outbox.py` (21 tests), whole suite 1313/1313. Simulation with the real model, real code, a temporary database and a stand-in for Telegram:
+7-10 clients at once, staff decisions, the bot killed 11-15 times per run. No lost, doubled or mixed-up replies, one order and one payment per client. $0.09.
+
+| model calls at once | clients | median wait | longest |
+|---|---|---|---|
+| 1 (as now) | 10 | 69 s | 239 s, 4 of 10 clients not finished in 7 minutes |
+| 3 | 10 | 34 s | 124 s |
+| 3 (after the price fix) | 7 | 20 s | 82 s |
+
+The waits include the restarts and a shortened pause for the client's words, so compare them only with each other. `MAX_CONCURRENT_MODEL_CALLS` is still 1: OPEN, owner's decision.
+
+Not covered:
+- That the real Telegram refuses a repeat was not checked live.
+- Killed between the transaction and the Google Sheet, the row stays old until the order's next change.
+- A tiny window remains between an action saving the order and the note about it.
+- Files, the scheduler's messages and staff cards do not go through this queue.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -5277,3 +5311,4 @@ staff twice. Not tried live: a new payment and its refusal, a partial payment, a
 #124 items 2-5 deployed 2026-12-28 12:06 MSK at the owner's request (branch code-decides eca6280, not master; bot/control_bot.py and bot/one_loop.py; both bots restarted; 162 affected tests passed in a server copy; backup /root/predeploy-124-20261228). Seen on live Telegram the same day.
 #124 item 6 fixed 2026-12-28 (offline tests 1292/1292, not deployed): requirements joined by «и» no longer look changed.
 #124 item 6 deployed 2026-12-28 15:26 MSK at the owner's request (branch code-decides 4da24db, not master; only bot/one_loop.py; both bots restarted; 96 affected tests passed in a server copy; backup /root/predeploy-124b-20261228).
+#125 fixed 2026-12-28 (offline tests 1313/1313 and a simulation with the real model, not deployed): replies survive a crash, new table `outgoing`. Open: several model calls at once.

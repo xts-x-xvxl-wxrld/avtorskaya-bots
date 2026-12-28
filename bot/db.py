@@ -1,10 +1,12 @@
 import json
 import logging
 import os
+import secrets
 import sqlite3
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -218,7 +220,59 @@ _SCHEMA_VERSION = 1
 _LEGACY_ORDER_COLUMNS_IN_SESSIONS = ["order_id", "collected"] + list(_ORDER_COLUMNS)
 
 
+_shared = threading.local()          # соединение открытой transaction() этого потока
+
+
+class _Nested:
+    """Соединение внутри transaction(): commit и rollback функции касаются только её записей (SAVEPOINT), а в базу всё попадает
+    разом, в конце."""
+    def __init__(self, conn: sqlite3.Connection):
+        self._conn = conn
+        conn.execute("SAVEPOINT nested")
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def execute(self, sql: str, *args):
+        if sql.startswith("BEGIN"):          # блокировка записи уже наша
+            return None
+        return self._conn.execute(sql, *args)
+
+    def commit(self) -> None:
+        self._conn.execute("RELEASE nested")
+        self._conn.execute("SAVEPOINT nested")
+
+    def rollback(self) -> None:
+        self._conn.execute("ROLLBACK TO nested")
+
+    def close(self) -> None:
+        self.rollback()
+        self._conn.execute("RELEASE nested")
+
+
+@contextmanager
+def transaction():
+    """Всё, что записано внутри любыми функциями этого модуля, сохраняется разом или, при ошибке и гибели процесса, никак
+    (issues.md #125). Внутри нельзя ждать (await, сеть): другие процессы в это время не могут писать."""
+    if getattr(_shared, "conn", None) is not None:
+        yield
+        return
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        _shared.conn = conn
+        try:
+            yield
+        finally:
+            _shared.conn = None
+        conn.commit()
+    finally:
+        conn.close()            # не сохранено — SQLite отменит
+
+
 def _connect() -> sqlite3.Connection:
+    if getattr(_shared, "conn", None) is not None:
+        return _Nested(_shared.conn)
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     # Три процесса (run_irina/run_albert/run_control) пишут в один файл: WAL не даёт
     # читателю блокировать писателя, а timeout=30 вместо дефолтных 5 с переживает
@@ -384,6 +438,25 @@ def _connect() -> sqlite3.Connection:
     )
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS events_message ON events (persona, chat_id, tg_id) WHERE kind='message'")
     conn.execute("CREATE INDEX IF NOT EXISTS events_open ON events (persona, chat_id) WHERE closed_at IS NULL")
+    # Ответы клиентам (issues.md #125, bot/outbox.py). send_id — номер отправки для Telegram: повтор с ним клиент не увидит.
+    # events — на какие события отвечает. Ждёт отправки, пока пусты sent_at и dropped_at.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS outgoing (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            persona TEXT NOT NULL,
+            chat_id INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            send_id INTEGER NOT NULL UNIQUE,
+            events TEXT NOT NULL DEFAULT '[]',
+            created_at REAL NOT NULL,
+            tg_id INTEGER,
+            sent_at REAL,
+            dropped_at REAL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS outgoing_waiting ON outgoing (persona, chat_id) WHERE sent_at IS NULL AND dropped_at IS NULL")
     # Заявленные клиентом переводы (#113): решает админ кнопкой, стадии заказов меняет аккаунт персоны (inbox.apply_payment).
     # orders — [{"order_id", "due", "final"}]; decision — yes / no / part (amount — сколько пришло).
     conn.execute(
@@ -1903,6 +1976,73 @@ def has_events(persona: str, chat_id: int) -> bool:
 
 def prune_events(days: int = 60) -> None:
     _execute("DELETE FROM events WHERE closed_at IS NOT NULL AND closed_at<?", (time.time() - days * 86400,))
+
+
+# ---- Ответы клиентам (issues.md #125) --------------------------------------------------------------
+_OUTGOING_COLUMNS = "id, persona, chat_id, text, send_id, events, created_at, tg_id"
+
+
+def _outgoing_where(where: str, params: tuple) -> list[dict]:
+    rows = _query(f"SELECT {_OUTGOING_COLUMNS} FROM outgoing WHERE {where} ORDER BY id", params)
+    return [{**(row := dict(zip(_OUTGOING_COLUMNS.split(", "), r))), "events": json.loads(row["events"])} for r in rows]
+
+
+def add_outgoing(persona: str, chat_id: int, text: str, events) -> dict:
+    send_id = secrets.randbits(62) + 1
+    _execute("INSERT INTO outgoing (persona, chat_id, text, send_id, events, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+             (persona, chat_id, text, send_id, json.dumps(sorted(events)), time.time()))
+    return _outgoing_where("send_id=?", (send_id,))[0]
+
+
+def waiting_outgoing(persona: str, chat_id: int | None = None) -> list[dict]:
+    """Записаны, но не отмечены отправленными."""
+    return _outgoing_where("persona=? AND sent_at IS NULL AND dropped_at IS NULL" + (" AND chat_id=?" if chat_id is not None else ""),
+                           (persona,) if chat_id is None else (persona, chat_id))
+
+
+def recent_outgoing(persona: str, chat_id: int, hours: int = 24) -> list[dict]:
+    return _outgoing_where("persona=? AND chat_id=? AND dropped_at IS NULL AND created_at>?", (persona, chat_id, time.time() - hours * 3600))
+
+
+def _edit_messages(persona: str, chat_id: int, edit) -> None:
+    """Поправить переписку в базе, не трогая остального. edit меняет список на месте. Только внутри transaction()."""
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT messages FROM sessions WHERE persona=? AND chat_id=?", (persona, chat_id)).fetchone()
+        if row:
+            messages = json.loads(row[0])
+            edit(messages)
+            conn.execute("UPDATE sessions SET messages=?, row_version=row_version+1, row_written_by=?, row_written_at=? "
+                         "WHERE persona=? AND chat_id=?", (json.dumps(messages, ensure_ascii=False), _writer_name(),
+                                                           time.strftime("%Y-%m-%d %H:%M:%S"), persona, chat_id))
+            conn.commit()
+    finally:
+        conn.close()
+
+
+def outgoing_sent(row: dict, tg_id: int | None) -> None:
+    """Ответ у клиента: отметить и записать его номер в Telegram в переписку (по нему узнаём, на что клиент ответил)."""
+    def number(messages):
+        for m in messages:
+            if m.get("out") == row["id"] and tg_id is not None:
+                m["tg_id"] = tg_id
+    with transaction():
+        if _execute("UPDATE outgoing SET sent_at=?, tg_id=? WHERE id=? AND sent_at IS NULL", (time.time(), tg_id, row["id"])):
+            _edit_messages(row["persona"], row["chat_id"], number)
+
+
+def drop_outgoing(row: dict) -> None:
+    """Не отправлять: чат взял человек. Из переписки ответ уходит, а то, на что он отвечал, снова открыто."""
+    def remove(messages):
+        messages[:] = [m for m in messages if m.get("out") != row["id"]]
+    with transaction():
+        if _execute("UPDATE outgoing SET dropped_at=? WHERE id=? AND sent_at IS NULL AND dropped_at IS NULL", (time.time(), row["id"])):
+            _edit_messages(row["persona"], row["chat_id"], remove)
+            _execute(f"UPDATE events SET closed_at=NULL WHERE id IN ({', '.join('?' * len(row['events']))})", tuple(row["events"]))
+
+
+def prune_outgoing(days: int = 30) -> None:
+    _execute("DELETE FROM outgoing WHERE COALESCE(sent_at, dropped_at)<?", (time.time() - days * 86400,))
 
 
 # ---- Заявленные переводы (issues.md #113) ----------------------------------------------------------
