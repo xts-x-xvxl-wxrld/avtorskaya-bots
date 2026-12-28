@@ -765,7 +765,8 @@ async def _apply_resume_generic(client: TelegramClient, persona: str, chat_id: i
     session["escalation_last_notified_at"] = None
     _save(session)
 
-    for claimed_by, order_ids in _chat_claimants(persona, chat_id).items():
+    # Приостановить работу исполнителя просили только тогда же: после ручной паузы сообщать ему не о чем (issues.md #128)
+    for claimed_by, order_ids in (_chat_claimants(persona, chat_id) if promised else {}).items():
         try:
             await client.send_message(
                 claimed_by,
@@ -1954,7 +1955,8 @@ async def _notify_escalations(client: TelegramClient) -> None:
     """Эскалация от ИИ, ручной перехват админом (см. agent.handle_manual_admin_message)
     и т.п. — уведомляем ОБОИХ админов с полным контекстом, и — если заказ уже
     кем-то взят в работу — отдельно самого исполнителя (один раз, при первом
-    пуше), коротко и без деталей спора/клиента (тот же принцип, что и у
+    пуше; не при ручном перехвате: там спора нет и работу останавливать незачем),
+    коротко и без деталей спора/клиента (тот же принцип, что и у
     _apply_pause_payment ниже), чтобы работа не продолжалась, пока админ не
     разберётся. В отличие от разового пуша раньше, эскалация теперь пушит
     админов повторно по нарастающему расписанию (_escalation_reminder_interval_minutes),
@@ -1979,15 +1981,18 @@ async def _notify_escalations(client: TelegramClient) -> None:
             continue
         text, buttons = _escalation_card(session, await _claimant_names(client, session))
         buttons = buttons + [_alert_nav_row(_queue_card_id(session, "esc"))]
-        header = f"🚨🚨🚨 НАПОМИНАНИЕ #{count + 1}: БОТ {session['persona'].upper()} ЖДЁТ АДМИНА 🚨🚨🚨"
+        by_hand = session.get("escalation_source") == "manual"      # админ сам написал клиенту, спора нет
+        # Первая карточка — не напоминание: заголовок у неё свой, первой строкой текста (issues.md #128).
+        header = "" if count == 0 else (f"🔔 Напоминание #{count}\n" if by_hand else
+                                        f"🚨🚨🚨 НАПОМИНАНИЕ #{count}: БОТ {session['persona'].upper()} ЖДЁТ АДМИНА 🚨🚨🚨\n")
         for admin_id in recipients:
             mention = await _mention_markdown(client, admin_id)
             try:
-                await client.send_message(admin_id, f"{header}\n{mention}\n\n{text}", buttons=buttons)
+                await client.send_message(admin_id, f"{header}{mention}\n\n{text}", buttons=buttons)
             except Exception:
                 logger.exception("Failed to notify admin=%s about escalation chat=%s", admin_id, session["chat_id"])
 
-        if count == 0:
+        if count == 0 and not by_hand:
             for claimed_by, order_ids in _chat_claimants(session["persona"], session["chat_id"]).items():
                 ids = ", ".join(map(briefs.title, order_ids))
                 try:

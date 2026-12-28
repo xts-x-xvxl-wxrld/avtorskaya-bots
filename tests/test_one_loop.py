@@ -595,6 +595,10 @@ class ReplyCheck(Harness):
 
 
 class Corrections(Harness):
+    def test_corrections_written_as_text_are_enough(self):
+        """Живой тест 2026-12-28: клиент описал правки словами, а она попросила «файл с замечаниями» (issues.md #128)."""
+        self.assertIn("описал правки словами: этого хватает, файл с ними не проси", one_loop.SYSTEM)
+
     async def test_writer_never_sees_contacts_or_sums(self):
         self.course("completed", prepaid_amount=3500, claimed_by=11)
         _, session = await self.run_turn("исправьте введение", act("request_correction", "исправьте введение",

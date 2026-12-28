@@ -151,6 +151,19 @@ class StaffCards(Base):
         admin_text = next(t for to, t in client.messages if to == ADMIN)
         self.assertIn("пауза действует на весь чат", admin_text)
 
+    async def test_writers_are_not_disturbed_when_there_is_no_dispute(self):
+        """Админ сам написал клиенту или нажал «⏸ Пауза бота»: работу не останавливаем и потом не «возобновляем» (#128)."""
+        for source, reason, notified in (("manual", "Админ написал клиенту", False), (None, control_bot.MANUAL_PAUSE_REASON, True)):
+            with self.subTest(reason=reason):
+                self.order("A", COURSE, "in_progress", claimed_by=WRITER, paused=True, escalation_source=source,
+                           escalation_reason=reason, escalation_notified=notified, escalated_at=hours_ago(1))
+                client = Client()
+                with mock.patch.object(control_bot, "_mention_markdown", mock.AsyncMock(return_value="@admin")):
+                    await control_bot._notify_escalations(client)
+                self.assertTrue(await control_bot._apply_resume_generic(client, "irina", CHAT))
+                self.assertNotIn(WRITER, {to for to, _ in client.messages})
+                self.assertFalse(db.get_order("A")["paused"])
+
     async def test_resume_tells_every_writer_of_the_chat(self):
         self.order("A", COURSE, "in_progress", claimed_by=WRITER)
         self.order("B", ESSAY, "in_progress", claimed_by=OTHER_WRITER, paused=True, escalated_at=hours_ago(1))

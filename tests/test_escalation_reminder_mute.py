@@ -111,6 +111,29 @@ class EscalationMuteTests(unittest.IsolatedAsyncioTestCase):
         self.escalate(at="2026-12-03 10:00:00")
         self.assertEqual(await self.tick(), [ADMIN_A, ADMIN_B])
 
+    async def cards(self) -> list[str]:
+        """Первые строки карточек одного админа за три тика."""
+        out = []
+        for _ in range(3):
+            client = FakeClient()
+            await control_bot._notify_escalations(client)
+            out.append(next(text for to, text, _ in client.messages if to == ADMIN_A))
+        return out
+
+    async def test_first_card_is_not_called_a_reminder(self):
+        first, second, third = await self.cards()
+        self.assertNotIn("напоминание", first.lower())
+        self.assertTrue(first.startswith("@admin\n\n🚨 Нужна помощь админа — Ирина"), first)
+        self.assertIn("НАПОМИНАНИЕ #1:", second)
+        self.assertIn("НАПОМИНАНИЕ #2:", third)
+
+    async def test_card_after_a_person_wrote_does_not_say_the_bot_waits(self):
+        self.escalate(source="manual")
+        first, second, _ = await self.cards()
+        self.assertTrue(first.startswith("@admin\n\n⏸ Бот Ирина на паузе"), first)
+        self.assertTrue(second.startswith("🔔 Напоминание #1\n"), second)
+        self.assertNotIn("ЖДЁТ", first + second)
+
     async def test_buttons_refuse_when_chat_not_paused(self):
         db.save_session(PERSONA, CHAT, messages=[], collected={}, greeted=True, done=False,
                         paused=False, escalated_at=None)

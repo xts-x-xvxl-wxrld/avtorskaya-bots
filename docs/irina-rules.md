@@ -60,7 +60,8 @@ The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the p
 
 15. The client agrees the plan with their supervisor; no plan yet, we make one. **S**
 16. The client checks originality at their university; too low, we raise it for free. **S**
-17. Free corrections within the agreed topic and plan, 30 days. **S** After that: she asks the team (free, or a price). **D**
+17. Free corrections within the agreed topic and plan, 30 days. **S** After that: she asks the team (free, or a price). **D** Corrections described in words are
+    enough: she does not ask for a file, unless the client says there is one and has not sent it. **D** (#128)
     Paid work can still change while it is being written (A–C, 2026-12-26). The code counts, she tells the client and waits for a yes:
     - more pages, slides or originality: price again by P, the difference is paid with the final payment. **P 15–19, D**
     - another topic: free while no writer has taken the order, otherwise it is a new order. **S** («смена темы… выполняются отдельно»), **D**
