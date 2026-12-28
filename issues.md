@@ -5278,7 +5278,7 @@ for help. Timing and buttons are the same.
 **Checked.** Real model after the change: 20 of 20 without a request for a file, 5 of 5 asked for the file the client spoke of (about $0.03 with the
 replays before). As the mistake never came back in the replays, they show that the line does no harm, not that it cures. Four new tests fail on the old code.
 
-## 129. Nobody is told when the system itself breaks — BUILT 2026-12-28 (not deployed)
+## 129. Nobody is told when the system itself breaks — DEPLOYED 2026-12-28 (branch `code-decides`)
 
 The owner: admins must get urgent messages about an empty model balance, a server that is down or malfunctioning. Until now the control bot
 reported trouble with one chat or with the Sheet, but a dead control bot, a dead persona or an empty balance were silent.
@@ -5291,7 +5291,7 @@ crashes, the OpenRouter balance, model failures in a row, clients unanswered for
 **Limit.** With the whole server off it is off too. It pings `WATCHDOG_PING_URL` every minute, so an outside service can raise the alarm; the owner
 has to create that account. Without it, admins learn about the outage when the server is back.
 
-## 130. No automatic backups — BUILT 2026-12-28 (not deployed)
+## 130. No automatic backups — DEPLOYED 2026-12-28 (branch `code-decides`)
 
 `deploy/backup.sh` existed, but nothing on the server ran it: the last copy was from a deploy on 2026-12-26.
 
@@ -5423,3 +5423,4 @@ staff twice. Not tried live: a new payment and its refusal, a partial payment, a
 #128 deployed 2026-12-28 22:54 MSK at the owner's request (branch code-decides 08ca2eb, not master; bot/one_loop.py and bot/control_bot.py; both bots restarted, no errors in the log; backup /root/predeploy-128-20261228-225440). Not tested on live Telegram.
 #129 built 2026-12-28 (offline tests 1369/1369, not deployed): the watchdog, urgent messages to admins.
 #130 built 2026-12-28 (offline tests 1371/1371, not deployed): automatic backups.
+#129 and #130 deployed 2026-12-28 23:44 MSK at the owner's request (branch code-decides 8bec50c, not master; five bot files, deploy/, five systemd units; both bots restarted, no errors in the log; backup /root/predeploy-130-20261228-234447). The test message was accepted for both admins; both kinds of copies restored into a test folder with the same rows in all 15 tables; the nightly archive is copied to the owner's computer daily at 12:00. No real alarm seen yet; `WATCHDOG_PING_URL` is not set, so an outage of the whole server is reported only afterwards.
