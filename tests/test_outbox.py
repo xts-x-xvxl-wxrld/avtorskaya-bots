@@ -98,6 +98,24 @@ class Replies(Case):
         self.assertEqual((self.sent, self.waiting()), ([PRICE], []))
         self.assertEqual(agent._pending_bot_sends, {}, "следующее сообщение — уже слова админа")
 
+    async def test_telegram_quietly_accepts_the_repeat(self):
+        """Живой Telegram на повтор отдал номер прежнего сообщения, без ошибки. Нового события нет — нет и метки для него."""
+        await self.killed(text_resp(PRICE), says(), at=(db, "outgoing_sent", False))
+        self.client.refuses = False
+        with mock.patch.object(outbox, "_find", return_value=None):
+            await self.tick()
+        await self.assertAnsweredOnce()
+        self.assertEqual(agent._pending_bot_sends, {}, "следующее сообщение — уже слова админа")
+
+    async def test_a_reply_that_waited_for_days_is_not_taken_for_a_person(self):
+        await self.killed(text_resp(PRICE), says(), at=(db, "add_outgoing", True))
+        row = db.add_outgoing("irina", CHAT, "Ответ из прошлой недели", [])
+        db._execute("UPDATE outgoing SET created_at=created_at-7*86400 WHERE id=?", (row["id"],))
+        event = SimpleNamespace(chat_id=CHAT, raw_text="Ответ из прошлой недели")
+        self.assertTrue(outbox.ours("irina", event))
+        db.outgoing_sent(row, 950)
+        self.assertTrue(outbox.ours("irina", event), "событие пришло сразу после отправки")
+
     async def test_repeat_is_not_sent_even_if_telegram_forgot_the_number(self):
         await self.killed(text_resp(PRICE), says(), at=(db, "outgoing_sent", False))
         self.client.remembers = False

@@ -5165,7 +5165,7 @@ both changes. Not seen: the line about a Google outage (none happened).
 6. The change card still named two requirements that had not changed: «финансовый план и SWOT-анализ» became «финансовый план, SWOT-анализ и таблица…».
    DEPLOYED 2026-12-28, not seen on live Telegram: pieces joined by «и» are compared too (`one_loop._not_in`).
 
-## 125. A crash could lose, double or half-save a reply — FIXED 2026-12-28 (offline tests, not deployed)
+## 125. A crash could lose, double or half-save a reply — DEPLOYED 2026-12-28 (branch `code-decides`)
 
 Incoming messages were already saved before they were answered (#113). Outgoing ones were not. Shown on the old code (45e2437) with a kill at the worst moment:
 
@@ -5182,7 +5182,7 @@ Done:
 - Found by the simulation, not by the tests: killed after the price was counted, the repeated turn asked «оформляем?» without ever naming the price. Prices
   the client has not seen are now remembered with the message (`priced`): the check asks to name them, and payment details are refused until then.
 
-Checked: `tests/test_outbox.py` (21 tests), whole suite 1313/1313. Simulation with the real model, real code, a temporary database and a stand-in for Telegram:
+Checked: `tests/test_outbox.py` (23 tests), whole suite 1315/1315. Simulation with the real model, real code, a temporary database and a stand-in for Telegram:
 7-10 clients at once, staff decisions, the bot killed 11-15 times per run. No lost, doubled or mixed-up replies, one order and one payment per client. $0.09.
 
 | model calls at once | clients | median wait | longest |
@@ -5191,13 +5191,26 @@ Checked: `tests/test_outbox.py` (21 tests), whole suite 1313/1313. Simulation wi
 | 3 | 10 | 34 s | 124 s |
 | 3 (after the price fix) | 7 | 20 s | 82 s |
 
-The waits include the restarts and a shortened pause for the client's words, so compare them only with each other. `MAX_CONCURRENT_MODEL_CALLS` is still 1: OPEN, owner's decision.
+The waits include the restarts and a shortened pause for the client's words, so compare them only with each other. `MAX_CONCURRENT_MODEL_CALLS` is still 1: on 2026-12-28 the owner
+left it so, the gain is small until several clients write within the same minute.
 
 Not covered:
-- That the real Telegram refuses a repeat was not checked live.
 - Killed between the transaction and the Google Sheet, the row stays old until the order's next change.
 - A tiny window remains between an action saving the order and the note about it.
 - Files, the scheduler's messages and staff cards do not go through this queue.
+
+**Live test**, 2026-12-28 16:30-16:45 MSK, an empty test database, the real one put back unchanged (13 orders). The process was killed (`kill -9`) on purpose:
+
+| killed | after the restart |
+|---|---|
+| reply saved, not sent | the same reply went out 12 s later, no model call |
+| reply delivered, not noted | found in the chat, not sent again |
+| staff said «Деньги пришли», not applied | order went to work, the client was told once |
+| price counted, no reply yet | the price was named |
+
+A repeat with the same `random_id`, 47 s and 232 s later: Telegram makes no new message, but gives back the old message's id instead of an error. The code
+left a «this is ours» mark for an event that never comes, and the next words of an admin in that chat would have been taken for the bot's. Fixed: a
+resend leaves no mark, the reply is recognised by its text (`outbox.ours`), also when it waited for more than a day. The fix went live before the last test.
 
 ---
 
@@ -5311,4 +5324,4 @@ staff twice. Not tried live: a new payment and its refusal, a partial payment, a
 #124 items 2-5 deployed 2026-12-28 12:06 MSK at the owner's request (branch code-decides eca6280, not master; bot/control_bot.py and bot/one_loop.py; both bots restarted; 162 affected tests passed in a server copy; backup /root/predeploy-124-20261228). Seen on live Telegram the same day.
 #124 item 6 fixed 2026-12-28 (offline tests 1292/1292, not deployed): requirements joined by «и» no longer look changed.
 #124 item 6 deployed 2026-12-28 15:26 MSK at the owner's request (branch code-decides 4da24db, not master; only bot/one_loop.py; both bots restarted; 96 affected tests passed in a server copy; backup /root/predeploy-124b-20261228).
-#125 fixed 2026-12-28 (offline tests 1313/1313 and a simulation with the real model, not deployed): replies survive a crash, new table `outgoing`. Open: several model calls at once.
+#125 deployed 2026-12-28 16:29 MSK, follow-up 16:43, at the owner's request (branch code-decides, not master; agent, db, inbox, one_loop, outbox, userbot; both bots restarted; offline tests 1315/1315; backup /root/predeploy-125-20261228): replies survive a crash, new table `outgoing`. Open: several model calls at once.

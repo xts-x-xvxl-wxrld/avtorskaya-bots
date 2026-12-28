@@ -2001,7 +2001,10 @@ def waiting_outgoing(persona: str, chat_id: int | None = None) -> list[dict]:
 
 
 def recent_outgoing(persona: str, chat_id: int, hours: int = 24) -> list[dict]:
-    return _outgoing_where("persona=? AND chat_id=? AND dropped_at IS NULL AND created_at>?", (persona, chat_id, time.time() - hours * 3600))
+    """Ответы, чьё сообщение ещё может прийти событием: записанные или ушедшие за hours и все, что ещё ждут отправки."""
+    since = time.time() - hours * 3600
+    return _outgoing_where("persona=? AND chat_id=? AND dropped_at IS NULL AND (created_at>? OR sent_at IS NULL OR sent_at>?)",
+                           (persona, chat_id, since, since))
 
 
 def _edit_messages(persona: str, chat_id: int, edit) -> None:

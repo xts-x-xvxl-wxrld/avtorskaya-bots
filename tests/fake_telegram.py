@@ -1,4 +1,4 @@
-"""Подставной Telegram для ответов клиентам (issues.md #125): хранит чат и, как настоящий, отклоняет повтор с тем же номером отправки."""
+"""Подставной Telegram для ответов клиентам (issues.md #125): хранит чат и, как настоящий, не доставляет повтор с тем же номером отправки."""
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -9,7 +9,8 @@ class Telegram:
     def __init__(self, sent=None):
         self.sent = [] if sent is None else sent        # тексты, которые увидел клиент
         self.history: list = []                         # сообщения аккаунта: новые в конце
-        self.send_ids: set[int] = set()
+        self.send_ids: dict[int, int] = {}              # номер отправки: номер сообщения
+        self.refuses = True                             # False — повтор принят молча: возвращается номер прежнего сообщения (так было живьём 28.12.2026)
         self.fail_before = self.fail_after = None       # исключение до или после доставки
         self.remembers = True                           # False — повтор пришёл так поздно, что номер забыт
 
@@ -22,9 +23,10 @@ class Telegram:
         if self.fail_before:
             raise self.fail_before
         if self.remembers and request.random_id in self.send_ids:
-            raise errors.RandomIdDuplicateError(request)
-        self.send_ids.add(request.random_id)
-        number = self.deliver(request.peer.user_id, request.message)
+            if self.refuses:
+                raise errors.RandomIdDuplicateError(request)
+            return types.UpdateShortSentMessage(id=self.send_ids[request.random_id], pts=0, pts_count=0, date=None, out=True)
+        number = self.send_ids[request.random_id] = self.deliver(request.peer.user_id, request.message)
         if self.fail_after:
             raise self.fail_after
         return types.UpdateShortSentMessage(id=number, pts=0, pts_count=0, date=None, out=True)

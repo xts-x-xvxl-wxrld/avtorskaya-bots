@@ -48,15 +48,21 @@ async def send(client, row: dict, again: bool = False) -> None:
     persona_key, chat_id = row["persona"], row["chat_id"]
     tg_id = await _find(client, row) if again else None
     if tg_id is None:
-        agent.mark_bot_send(persona_key, chat_id)
+        # Повтор Telegram может принять молча: вернёт номер прежнего сообщения, а нового события не будет. Метка осталась бы и
+        # досталась админу, поэтому повтор узнаёт ours()
+        marks = 0 if again else 1
+        if marks:
+            agent.mark_bot_send(persona_key, chat_id)
         try:
             tg_id = await _send(client, row)
         except errors.RandomIdDuplicateError:
-            agent.consume_bot_send(persona_key, chat_id)       # нового сообщения не будет: метка досталась бы админу
+            if marks:
+                agent.consume_bot_send(persona_key, chat_id)       # нового сообщения не будет: метка досталась бы админу
             logger.info("outbox persona=%s chat=%s reply=%s was already sent", persona_key, chat_id, row["id"])
             tg_id = await _find(client, row)
         except BaseException:
-            agent.consume_bot_send(persona_key, chat_id)       # всё-таки ушло — его узнает ours()
+            if marks:
+                agent.consume_bot_send(persona_key, chat_id)       # всё-таки ушло — его узнает ours()
             raise
     db.outgoing_sent(row, tg_id)
 
