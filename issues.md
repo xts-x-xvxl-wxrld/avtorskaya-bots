@@ -5262,7 +5262,7 @@ inventing anyone.
 
 **Not covered.** The real model was not run: only the code around it is tested. The old loop (`ONE_LOOP` off) keeps its old wording.
 
-## 128. Small findings of the live test: a file nobody mentioned, a first «reminder», a writer stopped for nothing — FIXED 2026-12-28 (not deployed)
+## 128. Small findings of the live test: a file nobody mentioned, a first «reminder», a writer stopped for nothing — DEPLOYED 2026-12-28 (branch `code-decides`)
 
 1. **A file nobody mentioned.** The client described the corrections in words; Irina took them and asked for «файл с замечаниями». Nothing in
    her prompt or the tool's answer mentions such a file: the model added it. It is rare: 0 of 30 replays on the unchanged prompt.
@@ -5277,6 +5277,19 @@ for help. Timing and buttons are the same.
 
 **Checked.** Real model after the change: 20 of 20 without a request for a file, 5 of 5 asked for the file the client spoke of (about $0.03 with the
 replays before). As the mistake never came back in the replays, they show that the line does no harm, not that it cures. Four new tests fail on the old code.
+
+## 129. Nobody is told when the system itself breaks — BUILT 2026-12-28 (not deployed)
+
+The owner: admins must get urgent messages about an empty model balance, a server that is down or malfunctioning. Until now the control bot
+reported trouble with one chat or with the Sheet, but a dead control bot, a dead persona or an empty balance were silent.
+
+**Done.** `bot/watchdog.py`, one short run a minute from a systemd timer, separate from the bots; it writes to admins through the Bot API. It
+checks: services running, a sign of life from each bot (`bot/health.py`, written after every round without errors and with a connection),
+crashes, the OpenRouter balance, model failures in a row, clients unanswered for 20 minutes, the database, the disk. The signs are files in
+`data/health/`, no change to the database. It repairs nothing and names no client in its messages. Table and timing: README.
+
+**Limit.** With the whole server off it is off too. It pings `WATCHDOG_PING_URL` every minute, so an outside service can raise the alarm; the owner
+has to create that account. Without it, admins learn about the outage when the server is back.
 
 ---
 
@@ -5399,3 +5412,5 @@ staff twice. Not tried live: a new payment and its refusal, a partial payment, a
 - #56 passed: a message typed from Irina's account paused the chat at once, the admin card came within about a minute, the client's next message got no answer.
 - Seen, open: to a change request written as text Irina also asked for «файл с замечаниями», which the client never mentioned. The first card about the pause is titled «НАПОМИНАНИЕ #1».
 #128 fixed 2026-12-28 (offline tests 1352/1352, not deployed): the file nobody mentioned, the first pause card, no «stop» to the writer when an admin writes by hand.
+#128 deployed 2026-12-28 22:54 MSK at the owner's request (branch code-decides 08ca2eb, not master; bot/one_loop.py and bot/control_bot.py; both bots restarted, no errors in the log; backup /root/predeploy-128-20261228-225440). Not tested on live Telegram.
+#129 built 2026-12-28 (offline tests 1369/1369, not deployed): the watchdog, urgent messages to admins.

@@ -17,7 +17,7 @@ from openai import BadRequestError, NotFoundError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from bot import ai_client, usage  # noqa: E402
+from bot import ai_client, health, usage  # noqa: E402
 
 OPENROUTER = "https://openrouter.ai/api/v1"
 MOONSHOT = "https://api.moonshot.ai/v1"
@@ -102,6 +102,9 @@ class ChatFallback(unittest.TestCase):
             return outcome
 
         ai_client._client_cache = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        signs = mock.patch.object(health, "_write")        # признаки жизни для сторожа — не в настоящую папку data
+        signs.start()
+        self.addCleanup(signs.stop)
 
     def tearDown(self):
         ai_client._client_cache, usage.record = self._orig_client, self._orig_record

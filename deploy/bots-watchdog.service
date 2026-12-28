@@ -1,0 +1,17 @@
+# /etc/systemd/system/bots-watchdog.service — одна проверка (bot/watchdog.py, issues.md #129), запускает таймер.
+[Unit]
+Description=Avtorskaya bots watchdog
+
+[Service]
+Type=oneshot
+User=bots
+Group=bots
+WorkingDirectory=/opt/avtorskaya-bots
+ExecStart=/opt/avtorskaya-bots/.venv/bin/python -m bot.watchdog
+Environment=PYTHONDONTWRITEBYTECODE=1
+TimeoutStartSec=120
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/avtorskaya-bots/data

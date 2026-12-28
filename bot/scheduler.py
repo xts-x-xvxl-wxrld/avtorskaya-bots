@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 from telethon import TelegramClient
 
-from . import agent, db, outbox
+from . import agent, db, health, outbox
 from .tg_limits import as_one_kind, goes_as_photo, send_files_with_text, split_text
 
 logger = logging.getLogger(__name__)
@@ -545,6 +545,7 @@ async def run_loop(client: TelegramClient, persona_key: str, persona_name: str) 
             await check_resumed_chats(client, persona_key, persona_name)
             await check_manual_nudges(client, persona_key, persona_name)
             await check_sheet(persona_key, persona_name)
+            health.beat(persona_key, client)
         except Exception:
             logger.exception("Scheduler tick failed for persona=%s", persona_key)
         await asyncio.sleep(SCHEDULER_INTERVAL_SECONDS)

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from openai import BadRequestError, NotFoundError, OpenAI
 
-from . import usage
+from . import health, usage
 
 logger = logging.getLogger(__name__)
 
@@ -110,8 +110,19 @@ def _extra_params(model: str, tool_choice: str | None = None, reasoning: str | N
     return {"extra_body": body} if body else {}
 
 
-def chat(messages: list[dict], tools: list[dict], tool_choice: str | None = None, meta: dict | None = None,
-         purpose: str = "chat", model: str | None = None, reasoning: str | None = None):
+def chat(*args, **kwargs):
+    """Вызов модели (см. _chat); удачу и сбой видит сторож (bot/watchdog.py, issues.md #129)."""
+    try:
+        response = _chat(*args, **kwargs)
+    except Exception as exc:
+        health.model_failed(exc)
+        raise
+    health.model_ok()
+    return response
+
+
+def _chat(messages: list[dict], tools: list[dict], tool_choice: str | None = None, meta: dict | None = None,
+          purpose: str = "chat", model: str | None = None, reasoning: str | None = None):
     """meta — контекст вызова для учёта токенов (persona, chat_id, turn, ...),
     уходит в строку data/usage.jsonl как есть, см. bot/usage.py. purpose — метка вызова в
     этой строке: "chat" — ответ клиенту, "extract" — фиксация полей заказа (agent._capture_fields).

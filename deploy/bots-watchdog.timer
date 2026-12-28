@@ -1,0 +1,11 @@
+# /etc/systemd/system/bots-watchdog.timer
+[Unit]
+Description=Avtorskaya bots watchdog, every minute
+
+[Timer]
+OnBootSec=60
+OnUnitInactiveSec=60
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target

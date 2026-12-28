@@ -14,7 +14,7 @@ from telethon.errors import InputUserDeactivatedError, MessageNotModifiedError, 
 # .env — до импорта модулей бота: переключатели agent (COLLECT_HANDLER и др.) читаются при импорте (issues.md #61)
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
-from . import agent, briefs, db, one_loop, sheets
+from . import agent, briefs, db, health, one_loop, sheets
 from .scheduler import (CLIENT_DELIVERY_TEXT_LIMIT, DEFAULT_COMPLETION_TEXT, DEFAULT_REVISION_REPLY_TEXT,
                         MANUAL_NUDGE_AFTER_HOURS, completion_text, files_first, manual_nudge_blocker, manual_nudge_text,
                         ready_text)
@@ -3668,6 +3668,7 @@ async def run_control_loop(client: TelegramClient) -> None:
             await _check_sheet_sync_health(client)
             await _notify_deadline_reminders(client)
             await _notify_unanswered_corrections(client)
+            health.beat("control", client)
         except Exception:
             logger.exception("Control bot broadcast tick failed")
         await asyncio.sleep(SCHEDULER_INTERVAL_SECONDS)

@@ -122,6 +122,21 @@ edit `User=`, `WorkingDirectory=`, `ExecStart=` and `ReadWritePaths=` in the uni
 Cap journal size so logs don't fill the disk: set `SystemMaxUse=500M` in
 `/etc/systemd/journald.conf`, then `systemctl restart systemd-journald`.
 
+## 5a. Watchdog: urgent messages to admins
+
+```bash
+sudo cp deploy/bots-watchdog.service deploy/bots-watchdog.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo -u bots .venv/bin/python -m bot.watchdog --test      # every admin gets a test message
+sudo systemctl enable --now bots-watchdog.timer
+journalctl -u bots-watchdog -n 20
+```
+
+It checks once a minute and writes through the control bot's token, so it works when both bots are dead. It cannot
+warn about its own server being off. For that, make a check on healthchecks.io (period 1 minute, grace 5 minutes),
+connect Telegram there and put the check's address in `.env` as `WATCHDOG_PING_URL`. The ping carries no data.
+Before stopping the bots for longer than two minutes, `sudo systemctl stop bots-watchdog.timer`.
+
 ## 6. Backups
 
 ```bash
