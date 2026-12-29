@@ -5332,7 +5332,7 @@ comparison were made by a speech program, no real client's voice was tested.
 
 ---
 
-## 133. An admin shows the client a part of the work — FIXED 2026-12-29 (branch `code-decides`, offline tests, not deployed)
+## 133. An admin shows the client a part of the work — DEPLOYED 2026-12-30 (branch `code-decides`)
 
 **Wrong.** Any file a writer submitted went out as the finished work with the second payment. There was no way to show a chapter, a plan or a
 shortened version, and Irina answered such a request with «показать нечего». The owner asked for it: the admin sends it, Irina knows about it.
@@ -5352,7 +5352,7 @@ chapter asked for after it, then the finished work with the second payment. Not 
 
 ---
 
-## 134. Messages looked automated, and she asked too much — FIXED 2026-12-29 (branch `code-decides`, offline tests, not deployed)
+## 134. Messages looked automated, and she asked too much — DEPLOYED 2026-12-30 (branch `code-decides`)
 
 **Wrong.** The owner showed a delivery message: «По заказу «курсовая»: …», then «Работа готова, отправляю!» after the admin's own text, then a payment block. These are
 ready-made phrases from the code, not the model. In talk Irina asked to confirm what she had just been told.
@@ -5500,3 +5500,4 @@ The outside alarm of #129 is on since 2026-12-29: `WATCHDOG_PING_URL` is set; tw
 #132 deployed 2026-12-29 22:50 MSK at the owner's request (branch code-decides 17bc600, not master; eight bot files; both bots restarted, no errors in the log; backup /root/predeploy-132-20261229-225023). The alarm check passed 23 of 23, and a test recording was recognised on the server with its own key. Not tested on live Telegram.
 #133 fixed 2026-12-29 (offline tests 1411/1411, not deployed): an admin shows the client a part of the work.
 #134 fixed 2026-12-29 (offline tests 1413/1413, not deployed): messages that looked automated, needless questions.
+#133 and #134 deployed 2026-12-30 01:00 MSK at the owner's request (branch code-decides b43b805, not master; five bot files and the tone guide; both bots restarted, no errors in the log; 143 affected tests passed in a server copy; backup /root/predeploy-134-20261230-010049). The alarm check passed 23 of 23. Not tested on live Telegram.
