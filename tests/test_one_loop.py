@@ -275,7 +275,8 @@ class Price(Harness):
         self.assertEqual((event.sent, self.asked()), (["Узнаю по чеку и напишу"], ["fact"]))
 
     async def test_marks_of_the_model_are_removed(self):
-        for text, clean in (("Деньги вернули\n@endsection", "Деньги вернули"), ("Хорошо</p>", "Хорошо"), ("<|im_end|>Да", "Да"), ("Да\n```", "Да"),
+        for text, clean in (("Деньги вернули\n@endsection", "Деньги вернули"), ("Пришлите чек@endsection", "Пришлите чек"),
+                            ("методичка or задание", "методичка или задание"), ("есть методичка, пришлите、】【", "есть методичка, пришлите"), ("почта ivan@section.ru", "почта ivan@section.ru"), ("Хорошо</p>", "Хорошо"), ("<|im_end|>Да", "Да"), ("Да\n```", "Да"),
                             ("Пишите на ivan@end.ru", "Пишите на ivan@end.ru"), ("Наш канал @endorfin", "Наш канал @endorfin"), ("5 < 6 и 7 > 3", "5 < 6 и 7 > 3")):
             with self.subTest(text):
                 self.assertEqual(one_loop.plain(text), clean)

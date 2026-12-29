@@ -15,7 +15,7 @@ from telethon.errors import InputUserDeactivatedError, MessageNotModifiedError, 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 from . import agent, briefs, db, health, one_loop, sheets
-from .scheduler import (CLIENT_DELIVERY_TEXT_LIMIT, DEFAULT_COMPLETION_TEXT, DEFAULT_REVISION_REPLY_TEXT, PREVIEW_TEXT,
+from .scheduler import (CLIENT_DELIVERY_TEXT_LIMIT, READY_TEXT, DEFAULT_REVISION_REPLY_TEXT, PREVIEW_TEXT,
                         MANUAL_NUDGE_AFTER_HOURS, completion_text, files_first, manual_nudge_blocker, manual_nudge_text,
                         ready_text)
 from .pricing import writer_payout
@@ -2445,7 +2445,7 @@ def _deliverable_review_card(session: dict, names: dict | None = None,
         + (f"\n💳 В том же сообщении — реквизиты второй части, {left} ₽: работа уходит до доплаты." if left else "")
     )
     if session.get("client_delivery_text"):
-        text += ("\n\n✏️ Текст админа добавлен перед стандартным. Поменять его можно только до "
+        text += ("\n\n✏️ Это текст админа, он уйдёт слово в слово. Поменять его можно только до "
                  "одобрения; после каждой правки карточка приходит всем админам заново.")
     buttons = [
         [Button.inline("✅ Одобрить", f"approve_delivery:{session['order_id']}")],
@@ -4605,8 +4605,8 @@ def run_control_bot() -> None:
         await event.answer()
         await event.respond(
             f"Напишите следующим сообщением текст для клиента ({briefs.title(order_id)}) — например, "
-            "«отчёт об антиплагиате во втором файле». Он уйдёт вместе с файлами, перед стандартным "
-            f"текстом: «{DEFAULT_COMPLETION_TEXT}»\n\nДо {CLIENT_DELIVERY_TEXT_LIMIT} символов.",
+            "«отчёт об антиплагиате во втором файле». Он уйдёт вместе с файлами слово в слово, вместо "
+            f"«{READY_TEXT}». Остальное бот допишет сам: реквизиты остатка или спасибо за заказ.\n\nДо {CLIENT_DELIVERY_TEXT_LIMIT} символов.",
             buttons=[_cancel_row(CLIENT_TEXT_KIND)],
         )
 

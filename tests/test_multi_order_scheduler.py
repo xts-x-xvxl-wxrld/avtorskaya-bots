@@ -73,7 +73,7 @@ class SchedulerMessages(Base):
         client = Client()
         await scheduler.check_deliveries(client, "irina", "Ирина")
         (to, text), = client.messages
-        self.assertTrue(text.startswith("По заказу «эссе»: работа готова!"), text)
+        self.assertTrue(text.startswith("Это по эссе. Работа готова!"), text)
         self.assertIn("1500 ₽", text)
         session = db.get_session("irina", CHAT)
         self.assertEqual(session["focus_order_id"], "B", "исходящее по заказу переводит фокус на него")
@@ -119,8 +119,13 @@ class SchedulerMessages(Base):
         self.order("B", ESSAY, "collecting")
         client = Client()
         await scheduler.check_payment_pause_notices(client, "irina", "Ирина")
-        self.assertTrue(client.messages[0][1].startswith("По заказу «курсовая»: добрый день!"))
+        self.assertTrue(client.messages[0][1].startswith("Добрый день! Я по курсовой. "))
         self.assertFalse(db.get_order("A")["payment_pause_client_pending"])
+
+    def test_two_works_of_one_kind_are_told_apart(self):
+        for label, text in (("курсовая: маркетинг в соцсетях", "Это по курсовой, маркетинг в соцсетях. Готово"), ("реферат №2", "Это по реферату №2. Готово"),
+                            (None, "Готово")):
+            self.assertEqual(scheduler._named("Готово", label), text)
 
 
 class StaffCards(Base):

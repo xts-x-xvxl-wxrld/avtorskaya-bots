@@ -264,7 +264,7 @@ class SchedulerSends(NudgeBase):
         client = Client()
         await scheduler.check_manual_nudges(client, "irina", "Ирина")
         (_, text), = client.messages
-        self.assertTrue(text.startswith("По заказу «"), text)
+        self.assertEqual(text, "Добрый день! Я по курсовой. Что решили по заказу?")
         self.assertNotIn(CLIENT_NAME, text)
 
     def test_scheduler_loop_runs_it(self):

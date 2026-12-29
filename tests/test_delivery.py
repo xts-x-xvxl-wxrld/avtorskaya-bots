@@ -74,17 +74,17 @@ class Delivery(Harness):
     async def test_fully_paid_work(self):
         self.work(prepaid_amount=7000)
         await self.killed()
-        await self.assertOnce("completed", 1, "Работа готова")
+        await self.assertOnce("completed", 1, scheduler.READY_TEXT)
 
     async def test_release_after_the_second_payment(self):
         self.work("awaiting_final_release")
         await self.killed()
-        await self.assertOnce("completed", 1, "Работа готова")
+        await self.assertOnce("completed", 1, scheduler.READY_TEXT)
 
     async def test_text_only_when_the_client_already_has_the_work(self):
         self.work("awaiting_final_release", owes_balance=True)
         await self.killed()
-        await self.assertOnce("completed", 0, "деньги пришли")
+        await self.assertOnce("completed", 0, scheduler.PAID_TEXT)
 
     async def test_answer_to_corrections(self):
         self.work("revision_in_progress", worker_replied_at="2026-12-28 11:00:00", worker_reply_approved=True,

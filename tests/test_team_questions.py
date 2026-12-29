@@ -666,7 +666,7 @@ class FilesFirst(Team):
     async def test_work_goes_out_with_the_payment_details(self):
         (paths, text), = await self.deliver()
         self.assertEqual(paths, ["/x/work.docx"])
-        for part in ("Работа готова, отправляю!", "3500 ₽", "+79990000000", "чек"):
+        for part in (scheduler.READY_TEXT, "3500 ₽", "+79990000000", "чек"):
             self.assertIn(part, text)
         order = db.get_order("A")
         self.assertEqual((order["status"], order["owes_balance"], control_bot._paid_amount(order), control_bot._client_due(order)),

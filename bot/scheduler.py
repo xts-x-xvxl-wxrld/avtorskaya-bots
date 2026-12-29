@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 from telethon import TelegramClient
 
-from . import agent, db, health, outbox
+from . import agent, db, health, outbox, phrases
 from .tg_limits import as_one_kind, goes_as_photo, send_files_with_text, split_text
 
 logger = logging.getLogger(__name__)
@@ -19,9 +19,10 @@ SCHEDULER_INTERVAL_SECONDS = 60    # как часто проверять тиш
                                     # минуты вместо прежних 15
 SILENCE_NUDGE_HOURS = 20           # через сколько часов тишины после котировки/скидки напомнить о себе
 
-NUDGE_TEXT = "Добрый день, уточните пожалуйста, какое вы приняли решение по заказу?"
+# Эти тексты клиент получает без модели: они должны звучать как у занятого человека, а не как уведомление (issues.md #134)
+NUDGE_TEXT = "Добрый день! Что решили по заказу?"
 PAYMENT_SILENCE_NUDGE_TEXT = (
-    "Добрый день! Подскажите, пожалуйста, получилось перевести оплату?"
+    "Добрый день! Получилось перевести?"
 )
 # Статусы, за тишиной в которых следит check_silence, и текст напоминания для
 # каждого — раньше следили только за котировкой/скидкой, а клиент, которому
@@ -33,18 +34,16 @@ _SILENCE_NUDGE_TEXT_BY_STATUS = {
     "awaiting_prepayment": PAYMENT_SILENCE_NUDGE_TEXT,
     "awaiting_final_payment": PAYMENT_SILENCE_NUDGE_TEXT,
 }
-DEFAULT_COMPLETION_TEXT = (
-    "Работа готова, отправляю! Спасибо за заказ. Если посоветуете нас знакомым, "
-    "на Ваш следующий заказ будет скидка"
-)
-READY_TEXT = "Работа готова, отправляю!"
-PREVIEW_TEXT = "Отправляю часть работы на ознакомление. Посмотрите, пожалуйста, и напишите, если нужно что-то поправить"
-PAID_TEXT = "Спасибо, деньги пришли! Если посоветуете нас знакомым, на Ваш следующий заказ будет скидка"
+READY_TEXT = "Всё готово, держите"
+THANKS_TEXT = "Спасибо за заказ! Посоветуете нас знакомым, на следующий будет скидка"
+DEFAULT_COMPLETION_TEXT = f"{READY_TEXT}. {THANKS_TEXT}"
+PREVIEW_TEXT = "Скидываю пока часть, посмотрите. Если что не так, пишите"
+PAID_TEXT = "Деньги пришли, спасибо! Посоветуете нас знакомым, на следующий заказ будет скидка"
 # Подпись к сданной работе для клиента — всегда этот текст. deliverable_note
 # (комментарий исполнителя при сдаче) — внутренний, для админа, клиенту не
 # уходит никогда (issues.md #23). Ответ на правки (worker_reply_text), наоборот,
 # адресован клиенту и пересылается как есть; без текста — DEFAULT_REVISION_REPLY_TEXT.
-DEFAULT_REVISION_REPLY_TEXT = "Правки внесли, посмотрите, пожалуйста"
+DEFAULT_REVISION_REPLY_TEXT = "Правки готовы, посмотрите"
 # Предел текста админа клиенту (issues.md #29): длинный текст и так уйдёт отдельным
 # сообщением (tg_limits), а предел держит карточку проверки и сообщение в разумных рамках.
 CLIENT_DELIVERY_TEXT_LIMIT = 3000
@@ -56,17 +55,15 @@ def files_first(session: dict) -> bool:
 
 
 def ready_text(session: dict) -> str:
-    """Начало сообщения с готовой работой, вторая часть которой ещё не оплачена."""
-    custom = (session.get("client_delivery_text") or "").strip()
-    return (f"{custom}\n\n" if custom else "") + READY_TEXT
+    """Начало сообщения с готовой работой, вторая часть которой ещё не оплачена. Текст админа — вместо стандартного (#134)."""
+    return (session.get("client_delivery_text") or "").strip() or READY_TEXT
 
 
 def completion_text(session: dict) -> str:
     """Текст клиенту вместе с готовой работой. Текст админа (client_delivery_text)
-    идёт ПЕРЕД стандартным, а не вместо него — стандартный несёт строку про скидку
-    за рекомендацию (issues.md #29)."""
+    заменяет «Всё готово, держите», а строка про скидку за рекомендацию остаётся (issues.md #29, #134)."""
     custom = (session.get("client_delivery_text") or "").strip()
-    return f"{custom}\n\n{DEFAULT_COMPLETION_TEXT}" if custom else DEFAULT_COMPLETION_TEXT
+    return f"{custom}\n\n{THANKS_TEXT}" if custom else DEFAULT_COMPLETION_TEXT
 
 
 # «📨 Напомнить клиенту» в боте команды (issues.md #40, шаг 6): одно ручное напоминание на
@@ -106,9 +103,9 @@ def manual_nudge_blocker(session: dict, sending: bool = False) -> str | None:
 
 
 PAYMENT_PAUSE_NUDGE_TEXT = (
-    "Добрый день! Пока не вижу Ваш перевод. Пришлите, пожалуйста, чек"
+    "Добрый день! Перевод пока не вижу, скиньте чек, пожалуйста"
 )
-PAYMENT_RESUME_TEXT = "Спасибо, оплата нашлась! Продолжаем работу"
+PAYMENT_RESUME_TEXT = "Нашлась оплата, спасибо! Продолжаем"
 
 
 def _hours_since(timestamp_str: str | None) -> float:
@@ -165,9 +162,14 @@ def _work_label(persona_key: str, session: dict) -> str | None:
 
 
 def _named(text: str, label: str | None) -> str:
+    """Работ несколько: сказать, о какой речь, как сказал бы человек: «Это по курсовой. …», «Добрый день! Я по курсовой. …»."""
     if not label:
         return text
-    return f"По заказу «{label}»: {text[:1].lower()}{text[1:]}"
+    kind, _, topic = label.partition(": ")
+    kind, _, number = kind.partition(" №")
+    about = f"по {phrases.forms(kind)[2]}" + (f" №{number}" if number else "") + (f", {topic}" if topic else "")
+    hello = "Добрый день! "
+    return f"{hello}Я {about}. {text[len(hello):]}" if text.startswith(hello) else f"Это {about}. {text}"
 
 
 def _message_id(sent) -> int | None:
@@ -366,12 +368,11 @@ async def check_deliveries(client: TelegramClient, persona_key: str, persona_nam
             logger.exception("Missing payment requisites env vars for persona=%s", persona_key)
             continue
 
-        details = f"{requisites['phone']}\n{requisites['recipient']}\n{requisites['bank']}\n\n"
+        details = f"{requisites['phone']}\n{requisites['recipient']}\n{requisites['bank']}\n"
         first = files_first(session)
         text = _named(
-            f"{ready_text(session)}\n\nОсталась вторая часть оплаты, {remaining} ₽\n{details}"
-            "Не забудьте, пожалуйста, выслать чек. Будут замечания, пишите" if first else
-            f"Работа готова! Для получения файлов нужно доплатить {remaining} ₽\n{details}"
+            f"{ready_text(session)}\n\nОстаток {remaining} ₽ сюда\n{details}Потом скиньте чек, пожалуйста. Если что поправить, пишите" if first else
+            f"Работа готова! Для получения файлов нужно доплатить {remaining} ₽\n{details}\n"
             "Пришлите, пожалуйста, чек",
             label,
         )

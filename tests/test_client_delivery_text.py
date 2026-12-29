@@ -44,14 +44,19 @@ class FieldAndScheduler(Base):
         self.assertEqual(scheduler.completion_text({"client_delivery_text": None}), scheduler.DEFAULT_COMPLETION_TEXT)
         self.assertEqual(scheduler.completion_text({"client_delivery_text": "  "}), scheduler.DEFAULT_COMPLETION_TEXT)
         self.assertEqual(scheduler.completion_text({"client_delivery_text": CUSTOM}),
-                         f"{CUSTOM}\n\n{scheduler.DEFAULT_COMPLETION_TEXT}")
+                         f"{CUSTOM}\n\n{scheduler.THANKS_TEXT}")
+
+    def test_admin_text_replaces_the_ready_phrase(self):
+        """«Смотрите … Работа готова, отправляю!» — после живого текста готовая фраза выдавала автомат (issues.md #134)."""
+        self.assertEqual(scheduler.ready_text({"client_delivery_text": CUSTOM}), CUSTOM)
+        self.assertEqual(scheduler.ready_text({"client_delivery_text": None}), scheduler.READY_TEXT)
 
     async def test_nothing_left_to_pay_uses_custom_text(self):
         self.seed(price=1000, prepaid_amount=1000, deliverable_approved=True, deliverable_paths=["/x/w.docx"],
                   client_delivery_text=CUSTOM, **PENDING)
         client = TelegramLikeClient()
         await scheduler.check_deliveries(client, "irina", "Ирина")
-        expected = f"{CUSTOM}\n\n{scheduler.DEFAULT_COMPLETION_TEXT}"
+        expected = f"{CUSTOM}\n\n{scheduler.THANKS_TEXT}"
         self.assertEqual(client.files, [(1, ["/x/w.docx"], expected)])
         self.assertEqual(self.order()["messages"][-1]["content"], expected)
 
@@ -60,7 +65,7 @@ class FieldAndScheduler(Base):
                   client_delivery_text=CUSTOM, **PENDING)
         client = TelegramLikeClient()
         await scheduler.check_final_release(client, "irina", "Ирина")
-        self.assertEqual(client.files, [(1, ["/x/w.docx"], f"{CUSTOM}\n\n{scheduler.DEFAULT_COMPLETION_TEXT}")])
+        self.assertEqual(client.files, [(1, ["/x/w.docx"], f"{CUSTOM}\n\n{scheduler.THANKS_TEXT}")])
 
     async def test_default_when_null(self):
         self.seed(status="awaiting_final_release", deliverable_paths=["/x/w.docx"], **PENDING)
@@ -105,7 +110,7 @@ class Card(Base):
     def test_card_shows_custom_text_and_reset_button(self):
         self.seed(client_delivery_text=CUSTOM, **PENDING)
         text, buttons, _ = control_bot._deliverable_review_card(self.order())
-        self.assertIn(f"«{CUSTOM}\n\n{scheduler.DEFAULT_COMPLETION_TEXT}»", text)
+        self.assertIn(f"«{CUSTOM}\n\n{scheduler.THANKS_TEXT}»", text)
         self.assertIn(f"cdt:reset:{ORDER}".encode(), _button_data(buttons))
 
 

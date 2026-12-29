@@ -5352,6 +5352,24 @@ chapter asked for after it, then the finished work with the second payment. Not 
 
 ---
 
+## 134. Messages looked automated, and she asked too much — FIXED 2026-12-29 (branch `code-decides`, offline tests, not deployed)
+
+**Wrong.** The owner showed a delivery message: «По заказу «курсовая»: …», then «Работа готова, отправляю!» after the admin's own text, then a payment block. These are
+ready-made phrases from the code, not the model. In talk Irina asked to confirm what she had just been told.
+
+**Done.**
+
+- **Ready-made texts** (`bot/scheduler.py`): rewritten shorter and plainer. With several orders: «Это по курсовой. …» or «Добрый день! Я по курсовой. …».
+- **The admin's text replaces «Всё готово, держите»** instead of standing before it. The line about the referral discount stays (#29), so do the payment details.
+- **Irina's rules** (`one_loop.SYSTEM`): as few questions as possible, no requests to confirm; if a check is needed, «…, да?». 70% is offered only when nothing
+  else is missing. The full terms are said once; after a change only the new price and prepayment. Details from a voice message are named without «поправьте, если не так».
+- **Junk of the model seen on the way**: «чек@endsection» glued to a word, «методичка or задание», «、】【». `one_loop.plain` removes them.
+
+**Checked.** Suite 1413/1413; eight chats with the real model (about 3 cents). Prices, discounts and the order of payment did not change. The old path in `agent.py` and
+`phrases.py` keeps its old wording: it only works with `ONE_LOOP` off. Not tried on live Telegram.
+
+---
+
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
 confirmed via live testing on both 2026-09-25 (bug reproduced, two
 insufficient fix attempts) and 2026-09-26 (final fix verified live against
@@ -5481,3 +5499,4 @@ The outside alarm of #129 is on since 2026-12-29: `WATCHDOG_PING_URL` is set; tw
 #132 fixed 2026-12-29 (offline tests 1399/1399, not deployed): voice messages, the price after a change of kind, slang, stickers and video, the AI question, part of the money.
 #132 deployed 2026-12-29 22:50 MSK at the owner's request (branch code-decides 17bc600, not master; eight bot files; both bots restarted, no errors in the log; backup /root/predeploy-132-20261229-225023). The alarm check passed 23 of 23, and a test recording was recognised on the server with its own key. Not tested on live Telegram.
 #133 fixed 2026-12-29 (offline tests 1411/1411, not deployed): an admin shows the client a part of the work.
+#134 fixed 2026-12-29 (offline tests 1413/1413, not deployed): messages that looked automated, needless questions.
