@@ -15,7 +15,7 @@ from telethon.errors import InputUserDeactivatedError, MessageNotModifiedError, 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 from . import agent, briefs, db, health, one_loop, sheets
-from .scheduler import (CLIENT_DELIVERY_TEXT_LIMIT, DEFAULT_COMPLETION_TEXT, DEFAULT_REVISION_REPLY_TEXT,
+from .scheduler import (CLIENT_DELIVERY_TEXT_LIMIT, DEFAULT_COMPLETION_TEXT, DEFAULT_REVISION_REPLY_TEXT, PREVIEW_TEXT,
                         MANUAL_NUDGE_AFTER_HOURS, completion_text, files_first, manual_nudge_blocker, manual_nudge_text,
                         ready_text)
 from .pricing import writer_payout
@@ -1074,6 +1074,10 @@ def _submit_precheck(order: dict | None, sender_id: int, kind: str, for_button: 
     /reply этого не проверяют — как и раньше, они позволяют дослать файл."""
     if order is None:
         return "Нет такого заказа."
+    if kind == "p":
+        if _role_for(sender_id) != "admin":
+            return "Показать клиенту часть работы может только администратор."
+        return None if order["status"] == "in_progress" else "Часть работы показывают, пока заказ в работе. Сейчас он на другой стадии."
     if order["claimed_by"] != sender_id:
         return "Этот заказ закреплён не за вами."
     if kind == "w":
@@ -1172,7 +1176,7 @@ async def _reply_core(order_id: str, sender_id: int, messages: list, raw_text: s
     return "Принято, отправлено на проверку администратору."
 
 
-SUBMIT_KIND_BY_LETTER = {"w": "submit_work", "r": "submit_reply"}
+SUBMIT_KIND_BY_LETTER = {"w": "submit_work", "r": "submit_reply", "p": "send_preview"}     # p — админ показывает клиенту часть (#133)
 SUBMIT_LETTER_BY_KIND = {kind: letter for letter, kind in SUBMIT_KIND_BY_LETTER.items()}
 
 # Telethon обрабатывает входящие сообщения хендлерами параллельно: два файла,
@@ -1235,7 +1239,32 @@ def _release_button(session: dict, sender_id: int):
     return Button.inline("🙅 Отказаться", f"rl:ask:{order_id}")
 
 
+def _preview_button(order: dict) -> list:
+    """«👀 Показать часть»: кусок или сокращённая версия клиенту до сдачи (issues.md #133). Только админу."""
+    return _inline("👀 Показать часть", f"sub:p:{order['order_id']}") if order.get("order_id") and order.get("status") == "in_progress" else []
+
+
+def _preview_draft_view(order_id: str, payload: dict) -> tuple[str, list]:
+    """Черновик показывает ровно то, что получит клиент: проверять после админа некому."""
+    paths = payload.get("paths") or []
+    text = (f"👀 {briefs.title(order_id)}: часть работы клиенту\n\n"
+            + (f"📎 Файлы: {', '.join(_short_name(p) for p in paths)}\n" if paths else
+               "Пришлите файл: главу, план или сокращённую версию. Всю работу не присылайте, она уйдёт клиенту после «Одобрить».\n")
+            + f"📨 Клиент получит текст: «{payload.get('note') or PREVIEW_TEXT}»\n\n"
+            "Другой текст пришлите сообщением: клиент увидит его слово в слово вместо этого. Заказ останется в работе, доплату не просим.")
+    return text, ([[Button.inline("✅ Отправить клиенту", f"sub:ok:{order_id}")]] if paths else []) + [[Button.inline("✖ Отмена", f"sub:no:{order_id}")]]
+
+
+async def _send_preview(client: TelegramClient, order: dict, paths: list[str], note: str | None, admin_id: int) -> None:
+    """Записать решение; файлы отправит аккаунт персоны (scheduler.check_previews). Просил сам клиент — это ответ на его вопрос."""
+    asked = next((q for q in db.open_questions("admin") if q["kind"] == "preview" and q["order_id"] == order["order_id"]), None)
+    question = asked["id"] if asked else db.add_question(order["persona"], order["chat_id"], order["order_id"], "preview", "показать клиенту часть работы")
+    await _ask_decide(client, question, "shown", admin_id, payload={"paths": paths, "note": note})
+
+
 def _submit_draft_view(order_id: str, letter: str, payload: dict, intro: bool = False) -> tuple[str, list]:
+    if letter == "p":
+        return _preview_draft_view(order_id, payload)
     what = "сдача готовой работы" if letter == "w" else "ответ на правки"
     if intro:
         if letter == "w":
@@ -1349,7 +1378,7 @@ async def _submit_collect(event, messages: list, text: str) -> None:
         await event.respond(view_text, buttons=view_buttons)
 
 
-async def _submit_confirm(sender_id: int, order_id: str) -> str | None:
+async def _submit_confirm(sender_id: int, order_id: str, client: TelegramClient | None = None) -> str | None:
     """«✅ Отправить на проверку»: None при успехе, иначе текст ошибки. Заказ читается
     заново — пока исполнитель собирал файлы, он мог измениться."""
     async with _submit_lock(sender_id):
@@ -1371,11 +1400,15 @@ async def _submit_confirm(sender_id: int, order_id: str) -> str | None:
             return f"{error} Черновик сдачи сброшен."
         if letter == "w" and not paths:
             return "Сначала пришлите файл готовой работы."
+        if letter == "p" and not paths:
+            return "Сначала пришлите файл."
         if letter == "r" and not paths and not note:
             return "Добавьте текст ответа и/или файл."
 
         if letter == "w":
             _finalize_delivery(order, paths, note)
+        elif letter == "p":
+            await _send_preview(client, order, paths, note, sender_id)
         else:
             _finalize_reply(order, paths, note)
         db.clear_pending_admin_input(sender_id)
@@ -2196,7 +2229,7 @@ def _money_amount(payment: dict, text: str) -> tuple[int | None, str]:
 
 ASK_TEXT_KIND, ASK_PRICE_KIND, ASK_RULE_KIND = "ask_text", "ask_price", "ask_rule"
 ASK_DECIDED = {"answer": "✍️ Ответ", "refuse": "✋ Обычные условия", "price": "💰 Цена", "refunded": "💸 Деньги возвращены, заказ закрыт",
-               "self": "🙋 Клиенту ответит админ", "gone": "☑️ Уже не нужно", "told": "✅ Сообщено"}
+               "shown": "👀 Клиенту отправлена часть работы", "self": "🙋 Клиенту ответит админ", "gone": "☑️ Уже не нужно", "told": "✅ Сообщено"}
 ASK_YES_NO = {"payment": ("✅ Деньги пришли", "❌ Не пришли"), "guarantee": ("✅ Исправить бесплатно", None),
               "deadline": ("✅ Успею", "❌ Не успею")}
 ASK_URGENT = ("money_back", "complaint")        # об этих напоминаем и ночью
@@ -2218,7 +2251,7 @@ def _ask_card(q: dict, confirm: bool = False) -> tuple[str, list]:
         yes, no = ASK_YES_NO["deadline"]
         return text, [] if q["decision"] else [[Button.inline(yes, data("yes")), Button.inline(no, data("no"))]]
     title = {**one_loop.WHY_BY_CODE, "money_back": "Клиент просит вернуть деньги", "complaint": "Серьёзная жалоба", "guarantee": "Правки после гарантии",
-             "price": "Нужна цена", "fact": "Клиент спрашивает о нас", "other": "Нужен ваш ответ"}.get(q["kind"], "Нужен ваш ответ")
+             "preview": "Клиент просит показать часть работы", "price": "Нужна цена", "fact": "Клиент спрашивает о нас", "other": "Нужен ваш ответ"}.get(q["kind"], "Нужен ваш ответ")
     lines = [f"❓ {title}", f"👤 {_client_label(order if order.get('persona') else q)}"]
     if order.get("status"):
         volume, paid = _volume_text(order["collected"]), _paid_amount(order)
@@ -2242,7 +2275,7 @@ def _ask_card(q: dict, confirm: bool = False) -> tuple[str, list]:
             [Button.inline("Да, переведены", data("refunded!"))], [Button.inline("◀️ Назад", data("back"))]]
     lines += ["", "Ирина сказала клиенту, что узнает, и отвечает ему на всё остальное." if q["kind"] != "failed" else
               "Клиент ответа пока не видел. Подскажите, что ответить, или напишите ему сами."]
-    buttons = []
+    buttons = [row] if q["kind"] == "preview" and (row := _preview_button(order)) else []
     if yes_no := ASK_YES_NO.get(q["kind"]):
         buttons.append([Button.inline(label, data(action)) for label, action in zip(yes_no, ("yes", "no")) if label])
     if q["payload"].get("suggest") and order.get("status") not in (None, "cancelled", "declined"):
@@ -2420,6 +2453,8 @@ def _deliverable_review_card(session: dict, names: dict | None = None,
         [Button.inline("📝 Заменить файл", f"replace_delivery:{session['order_id']}")],
         [Button.inline("✏️ Текст клиенту", f"cdt:set:{session['order_id']}")],
     ]
+    if row := _preview_button(session):
+        buttons.append(row)
     if session.get("client_delivery_text"):
         buttons.append([Button.inline("↩️ Стандартный текст", f"cdt:reset:{session['order_id']}")])
     paths = session["deliverable_paths"]
@@ -3279,7 +3314,7 @@ def _inline(label: str, data: str | None) -> list:
 def _order_actions(session: dict, ctx: str | None) -> list[list]:
     """Кнопки админа на карточке заказа — только те, что сейчас имеют смысл:
     «👉 Передать» (есть работа для исполнителя), «↩️ В свободные» (взят, не сдан, не на
-    правках — правки в свободные не вернуть), «⏸ Пауза бота» / «▶️ Включить бота» (весь чат
+    правках — правки в свободные не вернуть), «👀 Показать часть» (заказ в работе), «⏸ Пауза бота» / «▶️ Включить бота» (весь чат
     клиента), «💸 Исполнителю оплачено» (работа одобрена, выплата не отмечена), «✖️ Отменить заказ»
     (названа цена, реквизиты ещё не отправлены — issues.md #50)."""
     order_id = session.get("order_id")
@@ -3299,7 +3334,7 @@ def _order_actions(session: dict, ctx: str | None) -> list[list]:
         second += _inline("⏸ Пауза бота", _odata("pz", ctx, order_id))
     if _writer_due(session) > 0:
         second += _inline("💸 Исполнителю оплачено", _odata("pw", ctx, order_id))
-    return [row for row in (first, second) if row]
+    return [row for row in (first, _preview_button(session), second) if row]
 
 
 ADMIN_CANCEL_REFUSED = "Отменить можно только заказ, по которому названа цена и реквизиты ещё не отправлены."
@@ -4474,7 +4509,7 @@ def run_control_bot() -> None:
             reply = await _reply_core(match.group(1), event.sender_id, list(event.messages), text)
             await event.respond(reply)
 
-    @client.on(events.CallbackQuery(pattern=rb"^sub:(w|r|ok|no):(.+)$"))
+    @client.on(events.CallbackQuery(pattern=rb"^sub:(w|r|p|ok|no):(.+)$"))
     async def _cb_submit(event: events.CallbackQuery.Event) -> None:
         """Кнопки сдачи работы исполнителем: w/r — начать («📤 Сдать работу» /
         «📤 Ответить на правки»), ok — «✅ Отправить на проверку», no — «✖ Отмена».
@@ -4487,7 +4522,7 @@ def run_control_bot() -> None:
         action = event.pattern_match.group(1).decode()
         order_id = event.pattern_match.group(2).decode()
 
-        if action in ("w", "r"):
+        if action in ("w", "r", "p"):
             error, view = await _submit_start(event.sender_id, action, order_id)
             if error:
                 await event.answer(error, alert=True)
@@ -4496,19 +4531,20 @@ def run_control_bot() -> None:
             await event.respond(view[0], buttons=view[1])
             return
 
+        preview = (db.get_pending_admin_input(event.sender_id) or {}).get("kind") == SUBMIT_KIND_BY_LETTER["p"]
         if action == "no":
             if not await _submit_cancel(event.sender_id, order_id):
                 await event.answer("Эта сдача уже закрыта.", alert=True)
                 return
             await event.answer("Отменено, файлы удалены.")
-            note = "✖ Сдача отменена."
+            note = "✖ Клиенту ничего не отправлено." if preview else "✖ Сдача отменена."
         else:
-            error = await _submit_confirm(event.sender_id, order_id)
+            error = await _submit_confirm(event.sender_id, order_id, client)
             if error:
                 await event.answer(error, alert=True)
                 return
-            await event.answer("Отправлено на проверку.")
-            note = "✅ Отправлено на проверку администратору."
+            await event.answer("Отправляем клиенту." if preview else "Отправлено на проверку.")
+            note = "✅ Уйдёт клиенту в течение минуты." if preview else "✅ Отправлено на проверку администратору."
         try:
             msg = await event.get_message()
             await event.edit(f"{msg.text}\n\n{note}", buttons=None)

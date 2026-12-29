@@ -78,8 +78,8 @@ class ProblemAndPayoutLists(OrdersBase):
 class ActionButtons(OrdersBase):
     def test_buttons_follow_the_order_state(self):
         self.seed(claimed_by=WRITER)
-        self.assertEqual(_texts(control_bot._card_view("active", 0, "admin", ADMIN)[1])[:4],
-                         ["📖 Подробнее", "👉 Передать", "↩️ В свободные", "⏸ Пауза бота"])
+        self.assertEqual(_texts(control_bot._card_view("active", 0, "admin", ADMIN)[1])[:5],
+                         ["📖 Подробнее", "👉 Передать", "↩️ В свободные", "👀 Показать часть", "⏸ Пауза бота"])
 
         self.seed(claimed_by=WRITER, status="revision_in_progress")
         data = self.card_data("active")

@@ -80,6 +80,11 @@ def of_question(q: dict, orders: list[dict]) -> Outcome:
     if kind == "guarantee" and decision == "yes":
         return Outcome(f"Правки после гарантии ({name}) разрешили сделать бесплатно.", "Оформи их через request_correction и скажи клиенту, что внесёшь.",
                        "Оформляет их request_correction.")
+    if decision == "shown":
+        if not q["applied_at"]:
+            return Outcome(f"Часть работы ({name}) клиенту сейчас отправляют.")
+        return Outcome(f"Клиенту отправили часть работы на ознакомление ({name}), вся работа ещё не готова.",
+                       later="Его замечания к этой части передавай через request_correction.")
     if decision == "price":
         price = q["amount"]
         if order.get("status") in one_loop.PAID and order.get("price") == price:

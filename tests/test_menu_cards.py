@@ -260,7 +260,7 @@ class MenuHandler(CardsBase):
         text, rows = event.edits[0]
         self.assertIn("✍️ @writer", text)
         self.assertIn(f"👤 {CLIENT_NAME} · Ирина", text)
-        self.assertEqual(_texts(rows), ["🔼 Свернуть", "👉 Передать", "↩️ В свободные", "⏸ Пауза бота",
+        self.assertEqual(_texts(rows), ["🔼 Свернуть", "👉 Передать", "↩️ В свободные", "👀 Показать часть", "⏸ Пауза бота",
                                         "◀️ Назад", "🏠 Меню"])
 
 

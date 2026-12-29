@@ -5332,6 +5332,26 @@ comparison were made by a speech program, no real client's voice was tested.
 
 ---
 
+## 133. An admin shows the client a part of the work — FIXED 2026-12-29 (branch `code-decides`, offline tests, not deployed)
+
+**Wrong.** Any file a writer submitted went out as the finished work with the second payment. There was no way to show a chapter, a plan or a
+shortened version, and Irina answered such a request with «показать нечего». The owner asked for it: the admin sends it, Irina knows about it.
+
+**Done.** No new table or column: a shown part is a row in `questions`, kind `preview`, decision `shown`.
+
+- **Admin.** «👀 Показать часть» on the order card and on the review card while the order is `in_progress`. The draft shows the exact text the client
+  will get; without a file it cannot be sent. Writers do not have the button and a forged press is refused.
+- **Sending.** `scheduler.check_previews`, the same crash-safe sending as the finished work (#126). Status, price and debt do not change. It goes out in
+  a paused chat too: a person has just confirmed it. If the order left `in_progress` meanwhile, it is dropped and logged.
+- **Client asks.** Irina asks the team (`ask_team`, `preview`), the card has the same button, and sending answers the question. Not before the prepayment.
+- **Remarks on the part.** `request_correction` while the work is being written and a part was shown: into the order's wishes and to the writer. When
+  the work already waits for review, the review card comes again with them.
+
+**Checked.** Suite 1411/1411. Two pretend chats with the real model and a fast clock (about 1 cent): request, refusal, sending, remarks, a paid
+chapter asked for after it, then the finished work with the second payment. Not tried on live Telegram.
+
+---
+
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
 confirmed via live testing on both 2026-09-25 (bug reproduced, two
 insufficient fix attempts) and 2026-09-26 (final fix verified live against
@@ -5460,3 +5480,4 @@ staff twice. Not tried live: a new payment and its refusal, a partial payment, a
 The outside alarm of #129 is on since 2026-12-29: `WATCHDOG_PING_URL` is set; two live tests with the signal paused raised the alarm in about 6 minutes and closed it after the signal returned.
 #132 fixed 2026-12-29 (offline tests 1399/1399, not deployed): voice messages, the price after a change of kind, slang, stickers and video, the AI question, part of the money.
 #132 deployed 2026-12-29 22:50 MSK at the owner's request (branch code-decides 17bc600, not master; eight bot files; both bots restarted, no errors in the log; backup /root/predeploy-132-20261229-225023). The alarm check passed 23 of 23, and a test recording was recognised on the server with its own key. Not tested on live Telegram.
+#133 fixed 2026-12-29 (offline tests 1411/1411, not deployed): an admin shows the client a part of the work.

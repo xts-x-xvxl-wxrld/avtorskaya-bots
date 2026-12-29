@@ -367,6 +367,8 @@ async def tick(client, persona_key: str, persona_name: str) -> list[asyncio.Task
             except Exception:
                 logger.exception("payment %s was not applied, will retry", payment["id"])
     for question in db.questions_to_apply(persona_key):
+        if question["decision"] == "shown":     # файлы отправляет scheduler.check_previews
+            continue
         if not agent.chat_is_busy(persona_key, question["chat_id"]):
             try:
                 await apply_question(persona_key, persona_name, question)

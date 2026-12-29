@@ -12,7 +12,7 @@ The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the p
 
 | | Question | Originals | Bot before | Agreed |
 |---|---|---|---|---|
-| Q1 (D6) | Show part of the work before payment? | S: «Перед оплатой можем отправить вам часть работы на ознакомление» | Refuses or calls an admin; no recorded decision behind it | The whole finished work goes before the final payment (#115, replaces the preview). Before the prepayment: no, nothing is written yet |
+| Q1 (D6) | Show part of the work before payment? | S: «Перед оплатой можем отправить вам часть работы на ознакомление» | Refuses or calls an admin; no recorded decision behind it | The whole finished work goes before the final payment (#115, replaces the preview). Before the prepayment: no, nothing is written yet. While the work is being written an admin may show a part; asked for one, Irina asks the team (#133, owner 2026-12-29) |
 | Q2 | How to open the chat? | S: one message asking for work, topic, deadline, originality with the service, guidelines | One question at a time | One message as in S, then ask only for what is missing |
 | Q3 (D1) | «Вы бот?» | W: «Я бот компании». S: «Меня зовут Ирина» | Old path: «живой менеджер»; new loop: neither | Do not claim to be human; say she is in touch and go back to the order. «Did AI write my work?»: rule 16 |
 | Q4 | What does the price message contain? | S: price, prepayment 50%, deadline, guarantee 30 days, originality, free corrections | Price and prepayment, sometimes pages | All of S in one short message, once: four short lines (price, prepayment, deadline and originality, corrections and guarantee) |

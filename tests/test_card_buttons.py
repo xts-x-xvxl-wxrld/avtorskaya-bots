@@ -88,8 +88,8 @@ class CardsWithFiles(CardButtonsBase):
         await control_bot._send_deliverable_review(client, order)
         self.assert_card(client, ADMIN, [
             f"approve_delivery:{ORDER}".encode(), f"reject_delivery:{ORDER}".encode(),
-            f"replace_delivery:{ORDER}".encode(), f"cdt:set:{ORDER}".encode(), f"m:file:d:{ORDER}".encode(),
-            f"m:full:queue:0:d-{ORDER}".encode(), b"m:home",
+            f"replace_delivery:{ORDER}".encode(), f"cdt:set:{ORDER}".encode(), f"sub:p:{ORDER}".encode(),
+            f"m:file:d:{ORDER}".encode(), f"m:full:queue:0:d-{ORDER}".encode(), b"m:home",
         ], paths)
 
     async def test_single_file_deliverable_also_split(self):

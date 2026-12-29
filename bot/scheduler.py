@@ -38,6 +38,7 @@ DEFAULT_COMPLETION_TEXT = (
     "на Ваш следующий заказ будет скидка"
 )
 READY_TEXT = "Работа готова, отправляю!"
+PREVIEW_TEXT = "Отправляю часть работы на ознакомление. Посмотрите, пожалуйста, и напишите, если нужно что-то поправить"
 PAID_TEXT = "Спасибо, деньги пришли! Если посоветуете нас знакомым, на Ваш следующий заказ будет скидка"
 # Подпись к сданной работе для клиента — всегда этот текст. deliverable_note
 # (комментарий исполнителя при сдаче) — внутренний, для админа, клиенту не
@@ -291,6 +292,32 @@ async def check_silence(client: TelegramClient, persona_key: str, persona_name: 
                 db.save_order_state(other["order_id"], nudged_at=session["nudged_at"])
 
 
+async def check_previews(client: TelegramClient, persona_key: str, persona_name: str) -> None:
+    """Часть работы, которую админ решил показать клиенту до сдачи (issues.md #133). Стадия заказа и деньги не меняются. Пауза чата
+    не держит: отправку только что подтвердил человек."""
+    for question in db.questions_to_apply(persona_key):
+        if (question["kind"], question["decision"]) != ("preview", "shown") or agent.chat_is_busy(persona_key, question["chat_id"]):
+            continue
+        session = db.get_order(question["order_id"])
+        if session is None or session["status"] != "in_progress":       # пока отправляли, клиент получил всю работу или заказ закрыли
+            logger.warning("preview %s is not needed any more order=%s", question["id"], question["order_id"])
+            db.question_applied(question, False)
+            continue
+        payload = question["payload"]
+        text = payload.get("note") or _named(PREVIEW_TEXT, _work_label(persona_key, session))
+        try:
+            text, sent = await _send_work(client, persona_key, session, f"preview:{question['id']}", payload["paths"], text)
+        except Exception as exc:
+            logger.exception("Failed to send a preview persona=%s chat=%s", persona_key, question["chat_id"])
+            _send_failed(persona_key, session, "часть работы на ознакомление", exc)
+            continue
+        with db.transaction():
+            _send_succeeded(session)
+            _record_outbound(session, text, sent)
+            _persist(persona_key, session)
+            db.question_applied(question, False)
+
+
 async def check_deliveries(client: TelegramClient, persona_key: str, persona_name: str) -> None:
     """Исполнитель сдал работу через /deliver (delivered_at выставлен) — считаем
     остаток к доплате и присылаем клиенту реквизиты. Файлы держим у себя, пока
@@ -538,6 +565,7 @@ async def run_loop(client: TelegramClient, persona_key: str, persona_name: str) 
     while True:
         try:
             await check_silence(client, persona_key, persona_name)
+            await check_previews(client, persona_key, persona_name)
             await check_deliveries(client, persona_key, persona_name)
             await check_final_release(client, persona_key, persona_name)
             await check_correction_replies(client, persona_key, persona_name)
