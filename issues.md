@@ -5311,7 +5311,7 @@ the watchdog gets an alarm without a drill.
 **Limit.** Deploys are done by hand, so nothing starts the check by itself. The alarm healthchecks.io raises is not covered: that takes 7 minutes and
 alerts the group.
 
-## 132. Voice messages, and what the difficult pretend clients broke — FIXED 2026-12-29 (offline tests, not deployed)
+## 132. Voice messages, and what the difficult pretend clients broke — DEPLOYED 2026-12-29 (branch `code-decides`)
 
 Ten pretend clients (a model played the client) went through the real loop. What went wrong, and what was done:
 
@@ -5459,3 +5459,4 @@ staff twice. Not tried live: a new payment and its refusal, a partial payment, a
 #131 deployed 2026-12-29 01:43 MSK at the owner's request (branch code-decides 2954fb9, not master; only the script and DEPLOY.md, no bot code changed, nothing restarted). First run on the server: 23 of 23 passed, the message was accepted for every admin.
 The outside alarm of #129 is on since 2026-12-29: `WATCHDOG_PING_URL` is set; two live tests with the signal paused raised the alarm in about 6 minutes and closed it after the signal returned.
 #132 fixed 2026-12-29 (offline tests 1399/1399, not deployed): voice messages, the price after a change of kind, slang, stickers and video, the AI question, part of the money.
+#132 deployed 2026-12-29 22:50 MSK at the owner's request (branch code-decides 17bc600, not master; eight bot files; both bots restarted, no errors in the log; backup /root/predeploy-132-20261229-225023). The alarm check passed 23 of 23, and a test recording was recognised on the server with its own key. Not tested on live Telegram.
