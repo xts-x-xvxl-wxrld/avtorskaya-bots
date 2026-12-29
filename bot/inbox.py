@@ -14,7 +14,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-from . import agent, briefs, client_files, db, one_loop, outbox, outcomes, presence
+from . import agent, briefs, client_files, db, one_loop, outbox, outcomes, presence, voice
 
 logger = logging.getLogger(__name__)
 
@@ -100,11 +100,12 @@ async def receive(persona_key: str, event) -> None:
     key = (persona_key, chat_id)
     _receiving[key] += 1
     try:
-        text, file_path = await agent._extract_text_and_file(persona_key, chat_id, event)
+        record = await voice.save(persona_key, chat_id, message)
+        text, file_path = ((event.raw_text or "").strip(), None) if record else await agent._extract_text_and_file(persona_key, chat_id, event)
         sender = await event.get_sender()
         contact = agent._pending_contacts.pop(key, None)
         db.add_event(persona_key, chat_id, "message", {
-            "text": text, "raw": (event.raw_text or "").strip(), "file": file_path, "contact": contact,
+            "text": text, "raw": (event.raw_text or "").strip(), "file": file_path, "contact": contact, **({"voice": record} if record else {}),
             "reply_to": getattr(message, "reply_to_msg_id", None),
             "sender": {"username": getattr(sender, "username", None), "first_name": getattr(sender, "first_name", None)}}, message.id)
     finally:
@@ -256,6 +257,7 @@ def _set_price(persona_key: str, order: dict, question: dict) -> dict:
 
 # ---- ходы ------------------------------------------------------------------------------------------
 async def _messages(client, persona_key: str, persona_name: str, chat_id: int, events: list[dict], taken: Taken, note: str = "") -> None:
+    await voice.listen(persona_key, chat_id, events)
     first = _ordered(events)
     sender = next((e["payload"]["sender"] for e in reversed(first) if e["payload"].get("sender")), {})
     reply_to = next((e["payload"]["reply_to"] for e in reversed(first) if e["payload"].get("reply_to")), None)

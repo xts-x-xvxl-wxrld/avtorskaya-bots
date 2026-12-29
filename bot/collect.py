@@ -113,9 +113,13 @@ def accept(key: str, old, new, client_text: str) -> bool:
     return sum(1 for w in words if w in said) * 2 >= len(words)
 
 
+_SAME_STEM = {"курса": "курсо", "курся": "курсо", "преза": "презе", "презу": "презе", "презы": "презе", "презк": "презе"}     # курсач — курсовая
+
+
 def _stem(work_type: str | None) -> str:
     word = _norm(work_type or "").split()
-    return word[0][:5] if word else ""
+    stem = word[0][:5] if word else ""
+    return _SAME_STEM.get(stem, stem)
 
 
 def _same_work(order: dict, fields: dict) -> bool:

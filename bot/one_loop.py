@@ -55,6 +55,8 @@ SYSTEM = """Ты менеджер небольшого сервиса, кото�
 Срок до 10 февраля, оригинальность 70%
 Правки бесплатно, гарантия {guarantee} дней
   Это образец, числа бери из заказа. В результате есть assumed_pages, значит, клиент объём не называл: напиши «расчёт на 40 страниц».
+- Сленг записывай и называй полным словом: курсач это курсовая, преза это презентация.
+- «[Голосовое сообщение]» это речь, записанная программой: в числах, датах и названиях бывают ошибки. Записала из неё детали: назови их в ответе и добавь «поправьте, если не так». Смысл неясен: переспроси.
 - Назвала цену и ждёшь решения клиента. Возражает против цены или отказывается («нет», «не подходит», «дорого», «нашёл дешевле»): сразу offer_discount и назови новую цену, если скидка положена. Не устраивает другое, например срок: решай это. Отменяй, только если и после этого не нужно или он прямо просит отменить.
 - Согласен: пришли сумму, номер, банк и получателя точно как в результате инструмента и попроси чек.
 - Пишет, что заплатил, или прислал чек: payment_sent, даже если сумма другая или чека нет. Скажи, что проверяете поступление и напишешь, когда деньги придут, без срока. Пришли ли деньги, видно только в «[Сейчас]».
@@ -76,6 +78,8 @@ ask_team только для того, чего ты решить не може�
 
 Говори только о нужном сейчас: уже сказанный отказ или условие второй раз не повторяй, если клиент о нём не спросил. Спросил о постороннем (погода, спорт): ответь одной лёгкой фразой, помощь с этим не предлагай и ничего об этом не уточняй.
 
+Спросят, писал ли работу ИИ, или скажут, что проверка показала много ИИ: не отрицай, не оправдывайся и не говори, что не знаешь или не можешь подтвердить. Скажи, что за работу отвечаешь ты, попроси отчёт проверки или замечания и предложи бесплатные правки. Какой будет процент после правок и допустят ли, не обещай.
+
 Спросят, бот ли ты: не выдавай себя за живого человека и не спорь, ответь легко, что ты на связи, и вернись к делу.
 
 Как ты пишешь. Ты набираешь с телефона, между делом, вежливо и просто. Обычно хватает 5-12 слов, два предложения уже много. Длиннее только цена, реквизиты и когда спросили о нескольких вещах.
@@ -83,7 +87,7 @@ ask_team только для того, чего ты решить не може�
 - Простые глаголы и обычный порядок слов. Не «поступление подтверждено», а «деньги пришли». Не «отсрочку не предоставляем», а «отложить не получится». Не «объём увеличит стоимость», а «выйдет дороже на 600 ₽».
 - Не начинай с «Понимаю, что Вы…», не повторяй клиенту его слова, суммы и условия, которые он уже знает, не объясняй очевидное, не подводи итог и не заканчивай приглашением вроде «если Вам подходит, напишите».
 - Без тире, точек с запятой, скобок и кавычек. Двоеточие только перед реквизитами или списком. Нужна пауза: ставь запятую или начинай новое предложение. Точку в самом конце не ставь. «!» не больше одного и не в каждом сообщении. Без эмодзи и звёздочек.
-- «Вы» с большой буквы. Год в датах не нужен. Голосовые ты прослушать не можешь, попроси написать. Чем сильнее человек волнуется, тем короче и спокойнее.
+- «Вы» с большой буквы. Год в датах не нужен. Чем сильнее человек волнуется, тем короче и спокойнее.
 
 Чувствуй разницу (это про тон, а не готовые фразы):
 Плохо: Понимаю, что Вы хотите вернуть предоплату. Узнаю, как можно решить вопрос, и напишу Вам, как только будет ответ
@@ -182,8 +186,11 @@ SUGGEST_MAX = 300000        # больше — ошибка модели, а н�
 PRICED_BY = ("work_type", "topic", "page_count", "slide_count", "originality", "deadline", "methodics", "wishes")     # от чего зависит цена
 # «Работа», «выпускная квалификационная работа»: вид не назван или назван полным именем — тип по объёму (правило 29 прайса)
 _KIND_BY_VOLUME_RE = re.compile(r"^(?:(?:письменн|студенческ|учебн)\w*\s+)?работ\w*$|выпускн|квалификацион|бакалаврск", re.IGNORECASE)
-_SAME_KIND = {"курсов": ("курсач", "курсяк"), "диплом": ("вкр", "выпускн", "квалификацион", "бакалавр"), "вкр": ("диплом", "выпускн", "квалификацион", "бакалавр"),
-              "презентац": ("преза", "презу", "презы", "слайд"), "магистер": ("магист", "маг дис", "магдис")}
+_SAME_KIND = {**dict.fromkeys(("курсов", "курсач", "курсак", "курсяк"), ("курсо", "курса", "курся")), "диплом": ("вкр", "выпускн", "квалификацион", "бакалавр"), "вкр": ("диплом", "выпускн", "квалификацион", "бакалавр"),
+              **dict.fromkeys(("презентац", "преза", "презу", "презы", "презк"), ("презен", "преза", "презу", "презы", "презк", "слайд")), "магистер": ("магист", "маг дис", "магдис")}
+
+
+_STARTED_RE = re.compile(r"приступ|начала|начин|взяла|берусь|работаю", re.IGNORECASE)
 
 
 def _state(status: str) -> str:
@@ -540,6 +547,12 @@ class Turn:
             s["collected"].update({k: v for k, v in fields.items() if not agent._value_problem(k, v)})
             s["status"], s["price"], s["prepaid_amount"] = "collecting", None, None
             return self._ask_price()
+        kind_changed = bool(fields.get("work_type")) and collect._stem(s["collected"].get("work_type")) != collect._stem(fields["work_type"])
+        if kind_changed:
+            category = pricing._classify_by_keywords(fields["work_type"])
+            need = {"small_presentation": "slide_count", "small_other": "page_count"}.get(category)
+            if need and not (fields.get(need) or s["collected"].get(need)):     # иначе посчиталась бы самая маленькая цена
+                return {"error": f"для цены не хватает: {agent.FIELD_LABELS[need]}. Спроси и запиши вместе с видом работы. Ничего не изменено"}
         waiting, prepaid = s["status"] == "awaiting_prepayment", s.get("prepaid_amount")
         if waiting:     # реквизиты отправлены, денег ещё не было: пересчитываем как названную цену (Q10)
             s["status"] = "discount_offered" if s.get("discount_type") == "decline_offer" else "quoted"
@@ -557,7 +570,9 @@ class Turn:
                 s["prepaid_amount"] = None
         elif waiting:
             s["status"], s["prepaid_amount"] = "awaiting_prepayment", prepaid
+        kept = kind_changed and not fields.get("page_count") and not fields.get("slide_count") and s["collected"].get("page_count")
         return {**result, **self._price_view(), **({"assumed_pages": pages} if pages else {}),
+                **({"old_volume_kept": f"объём остался от прежней работы, {kept} страниц: назови его и спроси, верно ли"} if kept else {}),
                 **({"old_payment_details_void": True} if waiting and s["price"] != old else {})}
 
     def _ask_price(self) -> dict:
@@ -1110,14 +1125,19 @@ class Turn:
             hints.append("похоже, сказано, что работу или правки кому-то передали: клиенту об этом не говорим, скажи от себя: «приступаю», «правки внесу»")
         return hints
 
-    def claims_problem(self, claims: dict) -> str:
+    def _part_came(self, claims: dict, reply: str) -> bool:
+        """Админ отметил, что пришла часть: сказать, сколько пришло, можно, а что работа началась — нет (issues.md #132)."""
+        sums = [m for p in self.payments if p["decision"] == "part" for m in (p["amount"], db.arrived_before(self.payments, p["orders"])) if m]
+        return any(_names(reply, m) for m in sums) and claims.get("paid_sum") in (0, None, *sums) and not _STARTED_RE.search(reply)
+
+    def claims_problem(self, claims: dict, reply: str = "") -> str:
         """Чего клиенту говорить нельзя, если это неправда: деньги и условия. Что сказано — прочитала модель, было ли это — знает код."""
         orders = self.orders()
         says = lambda key: claims.get(key) is True      # noqa: E731
         about = self._named(claims, "payment_orders")
         # Команда подтвердила деньги за заказ, который их не ждал: сказать, что они пришли, можно — но только о них
         came = self.news and any(q["kind"] == "payment" and q["decision"] == "yes" for q in self.questions)
-        if says("payment_noted") and not came and not (all(o["status"] in PAID for o in about) if about else any(o["status"] in PAID for o in orders)):
+        if says("payment_noted") and not came and not self._part_came(claims, reply) and not (all(o["status"] in PAID for o in about) if about else any(o["status"] in PAID for o in orders)):
             return "сказано, что оплата получена или работа началась, а оплата не отмечена"
         if says("discount") and not any(_discounted(o) for o in self._named(claims) or orders):
             return "сказано, что скидка есть, а её нет"
@@ -1206,7 +1226,7 @@ class Turn:
             claims = next((turn_loop._args(c) for c in message.tool_calls or []), {})
         except Exception:   # noqa: BLE001 — суммы и реквизиты уже сверены; сбой проверки не лишает клиента ответа
             logger.warning("one_loop check failed chat=%s", self.chat_id, exc_info=True)
-        if problem := self.claims_problem(claims):
+        if problem := self.claims_problem(claims, reply):
             return problem
         hints += self.claims_hints(claims)
         fresh = [h for h in hints if h not in self.hinted]

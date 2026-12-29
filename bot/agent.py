@@ -2763,6 +2763,8 @@ async def _extract_text_and_file(persona_key: str, chat_id: int, event: NewMessa
             _pending_contacts[(persona_key, chat_id)] = contact
         note = f"[Клиент переслал контакт: {contact[1]}]"
         text = f"{text}\n{note}" if text else note
+    if note := voice.note(event.message):     # стикер, видео, голосовое (issues.md #132)
+        return f"{text}\n{note}" if text else note, None
     file_path, rejection = await _download_attachment(persona_key, chat_id, event)
     if file_path:
         note = f"[Клиент прислал файл: {Path(file_path).name}]"
@@ -4278,7 +4280,10 @@ def _loop_facts(persona_name: str, persona_key: str, chat_id: int, session: dict
 def _loop_change_details(persona_name: str, persona_key: str, chat_id: int, username: str | None,
                          session: dict, args: dict) -> dict:
     """Записать изменения и пересчитать цену одним действием. Не вышло — заказ остаётся каким был."""
-    fields = {k: v for k, v in args.items() if k in _LOOP_CHANGE_FIELDS and v}
+    # Всё, что есть в заказе: пропущенный молча вид работы оставлял цену прежнего вида, а рекомендация терялась (issues.md #132)
+    fields = {k: v for k, v in args.items() if k in FIELD_LABELS and v}
+    if _NO_REFERRAL_RE.match(str(fields.get("referral") or "")) or _PLAIN_NO_RE.match(str(fields.get("referral") or "")):
+        fields.pop("referral")
     if not fields:
         return {"error": "не сказано, что изменить: передай поля, которые назвал клиент"}
     before, status, old_price = dict(session["collected"]), session["status"], session["price"]
@@ -5983,4 +5988,4 @@ async def _process_message(persona_key: str, persona_name: str, event: NewMessag
 
 
 # В конце файла: one_loop сам пользуется функциями этого модуля
-from . import client_files, inbox, one_loop  # noqa: E402
+from . import client_files, inbox, one_loop, voice  # noqa: E402

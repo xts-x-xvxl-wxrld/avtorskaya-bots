@@ -12,7 +12,7 @@ import re
 import shutil
 from pathlib import Path
 
-from . import agent, ai_client, db, file_text, methodics, usage
+from . import agent, ai_client, db, file_text, methodics, usage, voice
 
 logger = logging.getLogger(__name__)
 
@@ -24,8 +24,8 @@ UNPAID = ("collecting", "quoted", "discount_offered", "awaiting_prepayment")
 
 
 def words(text: str) -> str:
-    """Слова клиента без пометок о файлах: число в имени файла — не сумма."""
-    return MARKER_RE.sub(" ", text).strip()
+    """Слова клиента без пометок о файлах и голосовых: число в имени файла — не сумма."""
+    return voice.NOTES_RE.sub(" ", MARKER_RE.sub(" ", text)).strip()
 
 
 def is_image(path) -> bool:

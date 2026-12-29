@@ -5311,6 +5311,25 @@ the watchdog gets an alarm without a drill.
 **Limit.** Deploys are done by hand, so nothing starts the check by itself. The alarm healthchecks.io raises is not covered: that takes 7 minutes and
 alerts the group.
 
+## 132. Voice messages, and what the difficult pretend clients broke — FIXED 2026-12-29 (offline tests, not deployed)
+
+Ten pretend clients (a model played the client) went through the real loop. What went wrong, and what was done:
+
+- **Voice messages were refused.** `bot/voice.py`: the recording is saved with the message, turned into text when the turn starts, and the text is
+  stored in the event, so a crash neither loses it nor pays twice. Six models were compared on ten Russian recordings, clean and noisy:
+  `openai/gpt-transcribe` got every date and number right and heard no words in noise; the Whisper models wrote «Продолжение следует...» there.
+- **The price stayed that of the old kind of work.** `_loop_change_details` silently dropped every field missing from its list, and the kind of work
+  was missing: эссе changed to реферат, 12 pages, cost 2400 ₽ instead of 4500 ₽. Now everything an order holds is taken; a presentation or a small
+  work without its volume is not priced; when the old volume is kept, she names it.
+- **«курсач», «преза» had no price** and went to the team. Added to the price list's words, and she writes the full word; the rates did not change. контрольная, сочинение and дз are
+  not in the list and still go to the team.
+- **A sticker was a photo she could not read, a video was a rejected file.** Now each has its own note.
+- **«Did AI write this?»** got «не могу подтвердить». Rule 16 in `docs/irina-rules.md`.
+- **«1000 ₽ came, 2500 ₽ missing» was blocked** as «payment confirmed». Allowed when an admin entered that sum and the reply does not say the work began.
+
+**Not done.** Recordings do not go to writers: the client can say a name or a price in them (#2); the text in the order does. The recordings in the
+comparison were made by a speech program, no real client's voice was tested.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -5439,3 +5458,4 @@ staff twice. Not tried live: a new payment and its refusal, a partial payment, a
 #131 built 2026-12-28 (offline tests 1380/1380): the alarm check after every deploy.
 #131 deployed 2026-12-29 01:43 MSK at the owner's request (branch code-decides 2954fb9, not master; only the script and DEPLOY.md, no bot code changed, nothing restarted). First run on the server: 23 of 23 passed, the message was accepted for every admin.
 The outside alarm of #129 is on since 2026-12-29: `WATCHDOG_PING_URL` is set; two live tests with the signal paused raised the alarm in about 6 minutes and closed it after the signal returned.
+#132 fixed 2026-12-29 (offline tests 1399/1399, not deployed): voice messages, the price after a change of kind, slang, stickers and video, the AI question, part of the money.

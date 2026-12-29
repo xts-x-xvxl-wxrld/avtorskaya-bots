@@ -5,6 +5,7 @@ import os
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from openai import BadRequestError, NotFoundError, OpenAI
 
@@ -161,6 +162,26 @@ def _chat(messages: list[dict], tools: list[dict], tool_choice: str | None = Non
         response = client.chat.completions.create(**kwargs)
     usage.record(response, purpose, model, started, meta)
     return response
+
+
+VOICE_MODEL = "openai/gpt-transcribe"      # из шести проверенных одна не ошиблась в числах и не выдумала слов в шуме (issues.md #132)
+VOICE_HINT = "Студент заказывает учебную работу: курсач, курсовая, ВКР, диплом, реферат, методичка, антиплагиат, оригинальность."
+
+
+def voice_model() -> str:
+    """Модель, которая слушает голосовые; "" — выключено. Сама включается только на OpenRouter: у других такой модели нет."""
+    model = _setting("LLM_VOICE_MODEL", default=VOICE_MODEL if _is_openrouter() else "").strip()
+    return "" if model.lower() == "off" else model
+
+
+def transcribe(path: str, kind: str, meta: dict | None = None) -> str:
+    """Речь в текст. Ошибку отдаёт наверх (bot/voice.py)."""
+    model, started = voice_model(), time.monotonic()
+    response = get_client().audio.transcriptions.create(
+        model=model, file=(f"voice.{kind}", Path(path).read_bytes(), f"audio/{kind}"), language="ru", prompt=VOICE_HINT, timeout=60)
+    spent = response.model_dump().get("usage") or {}
+    usage.record(SimpleNamespace(usage=SimpleNamespace(model_dump=lambda: spent)), "voice", model, started, meta)
+    return response.text
 
 
 def analyze_payment_screenshot(image_path: str, expected_amount: int, expected_recipient: str) -> dict:
