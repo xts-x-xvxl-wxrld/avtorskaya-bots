@@ -40,7 +40,7 @@ class Taken:
         self.trouble = ""
         self.presence: presence.Presence | None = None
 
-    def more(self) -> tuple[str, list[str]] | None:
+    async def more(self) -> tuple[str, list[str]] | None:
         """Что клиент дописал, пока готовился ответ."""
         new = [e for e in db.open_events(self.key, self.chat_id) if e["kind"] in ("message", "edit") and e["id"] not in self.ids]
         if not new:
@@ -48,8 +48,15 @@ class Taken:
         self.ids |= {e["id"] for e in new}
         if self.presence:
             self.presence.see(_last_message(new))
+        await self.listen(new)
         db.mark_events_seen([e["id"] for e in new])
         return _text(new), _files(new)
+
+    async def listen(self, events: list[dict]) -> None:
+        """Голосовые — в слова; клиент увидит, что они прослушаны (issues.md #136)."""
+        played = await voice.listen(self.key, self.chat_id, events)
+        if self.presence:
+            self.presence.listened(played)
 
     def person_wrote(self) -> bool:
         """Пока готовился ответ, клиенту из аккаунта персоны написал человек."""
@@ -257,7 +264,7 @@ def _set_price(persona_key: str, order: dict, question: dict) -> dict:
 
 # ---- ходы ------------------------------------------------------------------------------------------
 async def _messages(client, persona_key: str, persona_name: str, chat_id: int, events: list[dict], taken: Taken, note: str = "") -> None:
-    await voice.listen(persona_key, chat_id, events)
+    await taken.listen(events)
     first = _ordered(events)
     sender = next((e["payload"]["sender"] for e in reversed(first) if e["payload"].get("sender")), {})
     reply_to = next((e["payload"]["reply_to"] for e in reversed(first) if e["payload"].get("reply_to")), None)
@@ -285,7 +292,8 @@ async def _answer(client, persona_key: str, persona_name: str, chat_id: int, aga
         news.append(one_loop.RETURNED)
     taken, note = Taken(persona_key, chat_id, events, client=client), "\n".join(news)
     if events:
-        taken.presence = presence.Presence(client, persona_key, chat_id, _last_message(messages), again).start()
+        taken.presence = presence.Presence(client, persona_key, chat_id, _last_message(messages), again,
+                                           voice=any(e["payload"].get("voice") for e in messages)).start()
     try:
         if messages:
             await _messages(client, persona_key, persona_name, chat_id, messages, taken, note)

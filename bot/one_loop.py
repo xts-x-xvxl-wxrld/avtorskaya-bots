@@ -1268,7 +1268,7 @@ class Turn:
 
     async def _wrote_more(self) -> str:
         """Клиент дописал, пока готовился ответ: одним ответом сразу на всё (issues.md #113)."""
-        if self.queue is None or self.late >= MAX_LATE or not (new := self.queue.more()):
+        if self.queue is None or self.late >= MAX_LATE or not (new := await self.queue.more()):
             return ""
         self.late += 1
         text, files = new

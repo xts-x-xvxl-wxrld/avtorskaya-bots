@@ -5401,6 +5401,19 @@ handing in work and declining work. Not pressed live: «Назвать цену�
 A question with broken data (made by the test itself) could not be applied; after three tries the admins got «Ирина не смогла ответить», as intended.
 Swapping the database made the watchdog send one false «База заказов не читается»: stop `bots-watchdog.timer` before any such swap.
 
+## 136. Voice messages keep the «not listened» dot, and one sent mid-answer was lost — FIXED 2026-12-30 (offline tests, not deployed)
+
+**Wrong.** The owner's screenshot: Irina answered three voice messages, and all three still show the dot. `send_read_acknowledge` marks the chat as read;
+«listened» is a separate request to Telegram, and nobody sent it. A person cannot answer a recording without playing it.
+Found on the way: a voice message that came while she was preparing an answer was never turned into text. `Taken.more` took it as
+«(пустое сообщение без текста)», and the answer closed it, so its words were lost.
+
+**Done.** `Presence.listened` sends `messages.readMessageContents` after the recording has become text and before «печатает». `Taken.more` listens too.
+The dot stays where she did not hear it: the service failed, longer than 10 minutes, a video, a chat led by a person. Old messages are not touched.
+
+**Checked.** Suite 1419/1419; three of the five new tests fail on the code before this entry, the other two guard the cases where the dot must stay.
+Not tried on live Telegram.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -5536,3 +5549,4 @@ The outside alarm of #129 is on since 2026-12-29: `WATCHDOG_PING_URL` is set; tw
 #133 and #134 deployed 2026-12-30 01:00 MSK at the owner's request (branch code-decides b43b805, not master; five bot files and the tone guide; both bots restarted, no errors in the log; 143 affected tests passed in a server copy; backup /root/predeploy-134-20261230-010049). The alarm check passed 23 of 23. Not tested on live Telegram.
 #135 fixed 2026-12-30 (offline tests 1414/1414, not deployed): every button of the team bot is pressed by a test, and what broke is repaired.
 #135 deployed 2026-12-30 20:20 MSK at the owner's request (branch code-decides c3ce0ad, not master; bot/control_bot.py and bot/db.py; both bots restarted, no errors; backup /root/predeploy-135-20261230-182004). The alarm check passed 23 of 23, also after the test. Tested on live Telegram the same evening with a test database, see the entry.
+#136 fixed 2026-12-30 (offline tests 1419/1419, not deployed): voice messages are marked as listened, and one sent while she answers is heard.

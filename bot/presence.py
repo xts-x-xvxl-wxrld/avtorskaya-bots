@@ -27,12 +27,16 @@ _leaving: dict[str, asyncio.Task] = {}
 
 class Presence:
     """Один ход в одном чате. again — повтор после сбоя: «печатает» только когда ответ уже есть."""
-    def __init__(self, client, persona_key: str, chat_id: int, read_to: int | None = None, again: bool = False):
+    def __init__(self, client, persona_key: str, chat_id: int, read_to: int | None = None, again: bool = False,
+                 voice: bool = False):
         self.client, self.key, self.chat_id = client, persona_key, chat_id
         self.read_to, self.read = read_to or 0, 0
+        self.played: list[int] = []         # голосовые, которые прослушала, а Telegram ещё не знает
         self.typing_since: float | None = None
         self.broken = False
-        self._may_type, self._typing = asyncio.Event(), asyncio.Event()
+        self._may_type, self._typing, self._listened = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        if not voice:
+            self._listened.set()
         if not again:
             self._may_type.set()
 
@@ -47,10 +51,17 @@ class Presence:
         """Клиент дописал: прочитаем и это."""
         self.read_to = max(self.read_to, message_id or 0)
 
+    def listened(self, message_ids: list[int]) -> None:
+        """Голосовые прослушаны: точка «не прослушано» у клиента погаснет (issues.md #136). Пусто — слушать было нечего."""
+        self.played += message_ids
+        self._listened.set()
+
     async def _run(self) -> None:
         try:
             await self.client(functions.account.UpdateStatusRequest(offline=False))
             await asyncio.sleep(random.uniform(*OPEN_SECONDS))
+            await self._read()
+            await self._listened.wait()     # сначала дослушает, потом печатает
             await self._read()
             await asyncio.sleep(random.uniform(*READ_SECONDS))
             await self._may_type.wait()
@@ -74,6 +85,9 @@ class Presence:
         if (upto := self.read_to) > self.read:
             await self.client.send_read_acknowledge(self.chat_id, max_id=upto)
             self.read = upto
+        if played := list(self.played):
+            await self.client(functions.messages.ReadMessageContentsRequest(id=played))
+            self.played = self.played[len(played):]
 
     async def typed(self, text: str) -> None:
         """Дождаться, пока такой ответ можно было бы набрать. Время, пока думала модель, уже засчитано."""

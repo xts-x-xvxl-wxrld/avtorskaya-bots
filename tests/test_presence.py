@@ -37,6 +37,8 @@ class Client:
             if self.on_typing and not stop:
                 hook, self.on_typing = self.on_typing, None
                 await hook()
+        elif isinstance(request, functions.messages.ReadMessageContentsRequest):
+            self.log.append(f"listened {request.id}")
         elif isinstance(request, functions.messages.SendMessageRequest):
             self.log.append(request.message)
             return types.UpdateShortSentMessage(id=900, pts=0, pts_count=0, date=None, out=True)

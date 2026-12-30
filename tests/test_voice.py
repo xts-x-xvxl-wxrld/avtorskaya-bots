@@ -2,6 +2,7 @@
 
 Запуск:  python -m unittest discover -s tests -v
 """
+import asyncio
 import sys
 import unittest
 from pathlib import Path
@@ -11,8 +12,9 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from bot import agent, ai_client, client_files, collect, db, one_loop, pricing, voice  # noqa: E402
+from bot import agent, ai_client, client_files, collect, control_bot, db, one_loop, presence, pricing, voice  # noqa: E402
 from test_inbox import CHAT, Queue  # noqa: E402
+from test_presence import Client  # noqa: E402
 from test_multi_order_agent import ESSAY  # noqa: E402
 from test_one_loop import Harness, act, says  # noqa: E402
 from test_tool_skip_guards import text_resp  # noqa: E402
@@ -114,6 +116,63 @@ class Listening(Queue):
         await self.send(voice=True)
         await self.tick(act("payment_sent", "я перевела"), text_resp("Проверяем, напишу"), says(comes_back=True))
         self.assertEqual((self.claims()[-1]["words"], db.get_order("A")["status"]), ("я перевела", "awaiting_prepayment"))
+
+
+    async def test_voice_sent_while_she_answers_is_heard_too(self):
+        """Раньше запись, пришедшая посреди ответа, считалась пустым сообщением и терялась (issues.md #136)."""
+        self.course()
+        await self.write("сколько стоит?")
+        self.watch()
+        self.client.on_typing = lambda: self.send(voice=True)
+        session = await self.tick(text_resp("7000 ₽"), says(), text_resp("Поняла"), says())
+        self.assertIn("[Голосовое сообщение] нужна курсовая, сорок страниц", self.last(session))
+        self.assertIn("listened [102]", self.client.log)
+
+    def watch(self):
+        """Записывать, что видит клиент: «прочитано», точку «не прослушано», «печатает»."""
+        self.client = Client()
+        for name, value in (("OPEN_SECONDS", (0, 0)), ("READ_SECONDS", (0, 0)), ("ONLINE_AFTER", (0, 0)), ("TYPING_EVERY", 0.01),
+                            ("CHARS_PER_SECOND", 1000)):
+            patcher = mock.patch.object(presence, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def test_listened_after_reading_and_before_typing(self):
+        self.course()
+        self.watch()
+        await self.write("здравствуйте")
+        await self.send(voice=True)
+        await self.tick(text_resp("Поняла"), says())
+        await asyncio.gather(*presence._leaving.values())
+        self.assertEqual(self.client.seen(), ["online", "read 102", "listened [102]", "typing", "Поняла", "offline"])
+
+    async def test_what_she_did_not_hear_keeps_the_dot(self):
+        self.course()
+        self.watch()
+        self.heard.side_effect = ConnectionError("down")
+        await self.send(voice=True)
+        await self.send(voice=True, duration=voice.MAX_SECONDS + 1)
+        with self.assertLogs("bot.voice", "WARNING"):
+            await self.tick(text_resp("Напишите, пожалуйста, текстом"), says())
+        self.assertFalse([x for x in self.client.log if x.startswith("listened")])
+        self.assertIn("typing", self.client.log)
+
+    async def test_heard_before_a_crash_is_marked_on_the_next_try(self):
+        self.course()
+        self.watch()
+        await self.send(voice=True)
+        await voice.listen("irina", CHAT, db.open_events("irina", CHAT))
+        await self.tick(text_resp("Поняла"), says())
+        self.assertIn("listened [101]", self.client.log)
+        self.heard.assert_called_once()
+
+    async def test_chat_led_by_a_person_keeps_the_dot(self):
+        self.course()
+        self.watch()
+        control_bot._apply_pause_chat("irina", CHAT)
+        await self.send(voice=True)
+        await self.tick()
+        self.assertEqual(self.client.log, [])
 
 
 class Service(unittest.TestCase):

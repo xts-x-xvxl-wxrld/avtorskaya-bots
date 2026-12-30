@@ -58,16 +58,23 @@ async def save(persona_key: str, chat_id: int, message) -> str | None:
     return str(await message.download_media(file=str(path)) or path)
 
 
-async def listen(persona_key: str, chat_id: int, events: list[dict]) -> None:
-    """Записи без расшифровки — в слова, до ответа. Не вышло — клиента попросят написать."""
+async def listen(persona_key: str, chat_id: int, events: list[dict]) -> list[int]:
+    """Записи без расшифровки — в слова, до ответа. Не вышло — клиента попросят написать. Возвращает сообщения, которые
+    прослушаны, в том числе раньше: до сбоя или пока чат вёл человек."""
+    played = []
     for e in sorted(events, key=lambda e: e["id"]):
         path = e["payload"].get("voice")
-        if not path or e["payload"].get("heard"):
+        if not path:
+            continue
+        if e["payload"].get("heard"):
+            played += [e["tg_id"]] if FAILED not in e["payload"]["text"] else []
             continue
         heard = await _transcribe(persona_key, chat_id, path)
         words = f"{MARK} {heard}" if heard else FAILED if heard is None else UNCLEAR
         e["payload"] = {**e["payload"], "heard": True, "text": "\n".join(t for t in (e["payload"].get("raw"), words) if t)}
         db.set_event_payload(e["id"], e["payload"])
+        played += [e["tg_id"]] if heard is not None else []
+    return played
 
 
 async def _transcribe(persona_key: str, chat_id: int, path: str) -> str | None:
