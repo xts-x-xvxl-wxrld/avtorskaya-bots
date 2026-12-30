@@ -1721,7 +1721,7 @@ def list_pending_worker_replies(persona: str) -> list[dict]:
 
 
 def claim_order(order_id: str, telegram_id: int) -> bool:
-    """Atomically claim an order. Returns True if this call won the claim."""
+    """Atomically claim an order. Returns True if this call won the claim. Закрытый заказ не взять (issues.md #135)."""
     conn = _connect()
     try:
         # row_version растёт и здесь: иначе claim, сделанный, пока у персоны идёт ход
@@ -1730,7 +1730,7 @@ def claim_order(order_id: str, telegram_id: int) -> bool:
         cur = conn.execute(
             "UPDATE active_orders SET claimed_by=?, claimed_at=?, row_version=row_version+1, "
             "row_written_by=?, row_written_at=? "
-            "WHERE order_id=? AND claimed_by IS NULL",
+            "WHERE order_id=? AND claimed_by IS NULL AND status NOT IN ('completed', 'cancelled', 'declined')",
             (telegram_id, now, _writer_name(), now, order_id),
         )
         conn.commit()

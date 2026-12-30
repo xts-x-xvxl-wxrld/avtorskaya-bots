@@ -5370,6 +5370,31 @@ ready-made phrases from the code, not the model. In talk Irina asked to confirm 
 
 ---
 
+## 135. Every button of the team bot is pressed by a test — FIXED 2026-12-30 (offline tests, not deployed)
+
+**Wrong.** Eleven of the 24 button handlers and eight typed commands had never been run by a test. Pressing all of them showed:
+
+- **A writer could open the client's receipt and files under review** with the data of an admin's button (`m:proof`, `m:file`): only «is in the team» was checked.
+  No writer was ever shown these buttons.
+- **«❌ На доработку» answered with a photo without text was lost without a word**: the bot dropped the question, the writer was not told. Same for «➕ Добавить исполнителя».
+- **A second press messaged people again**: «⏸ Оплаты нет» — the writer and the client, «↩️ Стандартный текст» — a new card to every admin.
+- **Pressing what is already open** (menu, pager, settings, rules, team, money, questions) raised `MessageNotModifiedError`; it was seen once in the server log.
+- **Old cards**: a cancelled order could be claimed; «Оплаты нет» / «Оплата нашлась» wrote to the writer of a closed order, and the second one could lift a pause set
+  for another reason; «На доработку» and «Заменить файл» asked for an answer nobody needed any more.
+- **A file that is gone or refused by Telegram**: the button did nothing.
+
+**Done.** `_redraw` for all card edits, `_show_files` for all file buttons (admins only for receipts and files under review), `_review_over` before a question is asked,
+`_paused_for_payment`; `db.claim_order` does not give away a closed order. Prices, texts to clients and the database structure did not change.
+
+**The test** (`tests/test_every_button.py`, about 20 seconds). A database with orders at every stage, payments and questions; the notifications go out, then every button
+shown is pressed, asked-for answers are given, and the buttons of the answers are pressed too. Each one also twice, by a writer and by a stranger, after the order
+was cancelled and after it is gone. It fails on an error, silence, a repeated message, a leak to a non-admin, a text or button over Telegram's limits.
+A new button that it cannot reach fails it too, with the line number.
+
+**Checked.** Suite 1414/1414; on the code before this entry the new test fails with 29 findings. Telegram itself is a stand-in: not tried live.
+
+---
+
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
 confirmed via live testing on both 2026-09-25 (bug reproduced, two
 insufficient fix attempts) and 2026-09-26 (final fix verified live against
@@ -5501,3 +5526,4 @@ The outside alarm of #129 is on since 2026-12-29: `WATCHDOG_PING_URL` is set; tw
 #133 fixed 2026-12-29 (offline tests 1411/1411, not deployed): an admin shows the client a part of the work.
 #134 fixed 2026-12-29 (offline tests 1413/1413, not deployed): messages that looked automated, needless questions.
 #133 and #134 deployed 2026-12-30 01:00 MSK at the owner's request (branch code-decides b43b805, not master; five bot files and the tone guide; both bots restarted, no errors in the log; 143 affected tests passed in a server copy; backup /root/predeploy-134-20261230-010049). The alarm check passed 23 of 23. Not tested on live Telegram.
+#135 fixed 2026-12-30 (offline tests 1414/1414, not deployed): every button of the team bot is pressed by a test, and what broke is repaired.

@@ -689,12 +689,20 @@ def _removed_writer_orders_view(telegram_id: int) -> tuple[str, list | None]:
     return "\n".join(lines), rows or None
 
 
+def _paused_for_payment(order: dict) -> bool:
+    return bool(order["paused"]) and (order.get("escalation_reason") or "").startswith(db.PAYMENT_NOT_FOUND_REASON)
+
+
 async def _apply_pause_payment(client: TelegramClient, order_id: str, note: str = "") -> tuple[dict | None, str | None]:
     """Общая логика для /pause_payment и кнопки «Оплата не найдена». Возвращает
     (order, None) при успехе или (None, текст ошибки)."""
     order = db.get_order(order_id)
     if order is None:
         return None, "Нет такого заказа."
+    if order["status"] in agent._CLOSED_STATUSES:
+        return None, "Заказ уже закрыт — предупреждать некого."
+    if _paused_for_payment(order):      # второе нажатие снова писало исполнителю и клиенту (issues.md #135)
+        return None, "Уже отмечено, что оплаты нет."
 
     reason = db.PAYMENT_NOT_FOUND_REASON + (f": {note}" if note else "")
     order["paused"] = True
@@ -724,8 +732,10 @@ async def _apply_resume_payment(client: TelegramClient, order_id: str) -> tuple[
     order = db.get_order(order_id)
     if order is None:
         return None, "Нет такого заказа."
-    if not order["paused"]:
-        return None, "Этот заказ и так не на паузе."
+    if not _paused_for_payment(order):      # чат могли поставить на паузу уже по другой причине — её эта кнопка не снимает
+        return None, "Пауза из-за оплаты уже снята."
+    if order["status"] in agent._CLOSED_STATUSES:
+        return None, "Заказ уже закрыт. Включить бота в чате можно на его карточке."
 
     order["paused"] = False
     order["escalation_reason"] = None
@@ -931,6 +941,8 @@ async def _apply_client_delivery_text(client: TelegramClient, order_id: str, tex
     if error:
         return None, error
     text = (text or "").strip() or None
+    if text is None and not order.get("client_delivery_text"):      # иначе каждое нажатие рассылает карточку всем (issues.md #135)
+        return None, "Текст и так стандартный."
     if text and len(text) > CLIENT_DELIVERY_TEXT_LIMIT:
         return None, f"Слишком длинно ({len(text)} симв.) — не больше {CLIENT_DELIVERY_TEXT_LIMIT}."
     order["client_delivery_text"] = text
@@ -1500,11 +1512,20 @@ def _replace_draft_view(order_id: str, letter: str, current: list[str], payload:
     return text, rows
 
 
+def _review_over(order: dict | None, letter: str) -> str | None:
+    """Почему по этой карточке проверки уже нечего решать; None — ещё можно. Спрашиваем до «напишите следующим сообщением»,
+    а не после (issues.md #135)."""
+    if order is None:
+        return "Заказ не найден."
+    waits = order.get("delivered_at") and order["status"] == "in_progress" if letter == "d" else order.get("worker_replied_at")
+    return None if waits and order["status"] not in agent._CLOSED_STATUSES else NOT_PENDING_TEXT
+
+
 async def _replace_start(sender_id: int, letter: str, order_id: str) -> tuple[str | None, tuple[str, list] | None]:
     """Нажата «📝 Заменить файл» на карточке проверки. (ошибка, None) или (None, вид)."""
     order = db.get_order(order_id)
-    if order is None:
-        return "Заказ не найден.", None
+    if error := _review_over(order, letter):
+        return error, None
     if not _replace_still_pending(order, letter):
         return NOT_PENDING_TEXT, None
     kind = REPLACE_KIND_BY_LETTER[letter]
@@ -3667,6 +3688,26 @@ def _nav_rows(buttons) -> list:
     return rows or [[Button.inline("🏠 Меню", "m:home")]]
 
 
+async def _show_files(client: TelegramClient, event, files: list, caption: str) -> None:
+    """Кнопки «📎 Файлы» и «🧾 Чек». Файла уже нет или Telegram его не принял — говорим об этом, а не молчим (issues.md #135)."""
+    if not files:
+        await event.answer("Файлов нет.", alert=True)
+        return
+    await event.answer()
+    if failed := await send_files(client, event.sender_id, files, caption):
+        names = ", ".join(_short_name(p) for p in failed[:5])
+        await event.respond(f"⚠️ Не удалось прислать: {names}. Попробуйте ещё раз; не поможет — попросите прислать файл заново.")
+
+
+async def _redraw(event, text: str, buttons=None) -> None:
+    """event.edit для карточек. Нажали второй раз, а на карточке уже то же самое — Telegram отвечает ошибкой, обработчик падал
+    до event.answer(), и кнопка крутилась, будто бот завис (issues.md #135)."""
+    try:
+        await event.edit(text, buttons=buttons)
+    except MessageNotModifiedError:
+        pass
+
+
 async def _stamp_card(client: TelegramClient, event, stamp: str, extra_rows: list | None = None) -> None:
     """После действия карточка остаётся на месте: внизу «✅ Одобрено · @кто, сегодня в 14:02»,
     кнопки действий убраны, навигация (пейджер, Назад/Меню) — нет (issues.md #40).
@@ -3792,7 +3833,10 @@ def run_control_bot() -> None:
             return
 
         if kind == "add_writer":
-            if not text or text.startswith("/"):
+            if not text:
+                await event.respond("Нужен @username текстом — или нажмите «✖ Отмена».", buttons=[_cancel_row(kind)])
+                return
+            if text.startswith("/"):
                 db.clear_pending_admin_input(sender_id)
                 return  # админ передумал/ввёл другую команду — она обработается своим хендлером
 
@@ -3836,8 +3880,11 @@ def run_control_bot() -> None:
             return
 
         if kind in ("reject_delivery", "reject_reply"):
-            if not text or text.startswith("/"):
+            if text.startswith("/"):
                 db.clear_pending_admin_input(sender_id)
+                return
+            if not text:        # прислали скриншот без подписи: раньше доработка молча терялась (issues.md #135)
+                await event.respond("Нужен текст: напишите, что доработать, — или нажмите «✖ Отмена».", buttons=[_cancel_row(kind)])
                 return
 
             db.clear_pending_admin_input(sender_id)
@@ -3960,7 +4007,7 @@ def run_control_bot() -> None:
         if action == "home":
             await event.answer()
             text, buttons = _menu_home_view(role, event.sender_id)
-            await event.edit(text, buttons=buttons)
+            await _redraw(event, text, buttons=buttons)
             return
 
         if action == "homenew":
@@ -3977,7 +4024,7 @@ def run_control_bot() -> None:
                 return
             await event.answer()
             text, buttons = _orders_menu_view(event.sender_id)
-            await event.edit(text, buttons=buttons)
+            await _redraw(event, text, buttons=buttons)
             return
 
         if action == "cancel":
@@ -4009,7 +4056,7 @@ def run_control_bot() -> None:
                 return
             await event.answer()
             text, buttons = await _team_view(client, index, event.sender_id, member_id)
-            await event.edit(text, buttons=buttons)
+            await _redraw(event, text, buttons=buttons)
             return
 
         if action in ("set", "sub"):
@@ -4021,7 +4068,7 @@ def run_control_bot() -> None:
                 db.set_subscribed(event.sender_id, parts[1] == "1")
             await event.answer()
             text, buttons = _settings_view(role, event.sender_id)
-            await event.edit(text, buttons=buttons)
+            await _redraw(event, text, buttons=buttons)
             return
 
         if action in ("cat", "full", "it"):
@@ -4046,35 +4093,20 @@ def run_control_bot() -> None:
             names = await _card_names(client, key, index, role, event.sender_id, order_id)
             text, buttons = _card_view(key, index, role, event.sender_id, full=(action == "full"),
                                        order_id=order_id, names=names)
-            await event.edit(text, buttons=buttons)
+            await _redraw(event, text, buttons=buttons)
             return
 
-        if action == "proof":
-            order_id = parts[1]
-            order = db.get_order(order_id)
-            files = order.get("payment_proof_paths") if order else None
-            if not files:
-                await event.answer("Файлов нет.", alert=True)
+        if action in ("proof", "file") and len(parts) == (2 if action == "proof" else 3):
+            # Чек и файлы на проверке — только админам: чек исполнителю показывать нельзя (issues.md #11, #135).
+            if role != "admin":
+                await event.answer("Нет доступа.", alert=True)
                 return
-            await event.answer()
-            try:
-                await send_files(client, event.sender_id, files, f"Чек: {briefs.title(order)}")
-            except Exception:
-                logger.exception("Failed to resend payment proof for order_id=%s", order_id)
-            return
-
-        if action == "file":
-            kind, order_id = parts[1], parts[2]
-            order = db.get_order(order_id)
-            files = (order.get("deliverable_paths") if kind == "d" else order.get("worker_reply_paths")) if order else None
-            if not files:
-                await event.answer("Файлов нет.", alert=True)
-                return
-            await event.answer()
-            try:
-                await send_files(client, event.sender_id, files, f"Файл: {briefs.title(order)}")
-            except Exception:
-                logger.exception("Failed to resend review file for order_id=%s kind=%s", order_id, kind)
+            order = db.get_order(parts[-1]) or {}
+            if action == "proof":
+                files, title = order.get("payment_proof_paths"), "Чек"
+            else:
+                files, title = order.get("deliverable_paths" if parts[1] == "d" else "worker_reply_paths"), "Файл"
+            await _show_files(client, event, files, f"{title}: {briefs.title(order)}" if files else "")
             return
 
         await event.answer(STALE_CARD_TEXT, alert=True)
@@ -4095,7 +4127,7 @@ def run_control_bot() -> None:
         if action == "add":
             await event.answer()
             db.set_pending_admin_input(sender_id, "add_writer")
-            await event.edit(
+            await _redraw(event,
                 "➕ Пришлите @username нового исполнителя следующим сообщением.\n\n"
                 "Бот найдёт человека, только если у него есть публичный @username и он хотя бы раз "
                 "писал этому боту (ограничение Telegram). Если не найдёт — попросите его сначала "
@@ -4114,7 +4146,7 @@ def run_control_bot() -> None:
         if action == "ord":
             await event.answer()
             text, rows = await _member_orders_view(client, index, target)
-            await event.edit(text, buttons=rows)
+            await _redraw(event, text, buttons=rows)
             return
 
         if action in ("rm", "yrm"):
@@ -4135,7 +4167,7 @@ def run_control_bot() -> None:
                 count = _open_orders_count(target)
                 orders = (f"\n\nЗа ним(ней) заказов в работе: {count} — после этого их нужно будет передать "
                           "другим." if count else "")
-                await event.edit(
+                await _redraw(event,
                     f"👥 Команда\n\n{_member_card(member, name, sender_id)}\n\n➖ Убрать {name} из команды? "
                     f"Доступ к боту пропадёт сразу.{orders}",
                     buttons=[[Button.inline("✅ Да, убрать", f"t:yrm:{index}:{target}"), back]],
@@ -4147,7 +4179,7 @@ def run_control_bot() -> None:
             await event.answer()
             line = await _stamp_line(client, sender_id, f"➖ {name} убран(а) из команды")
             tail, order_rows = _removed_writer_orders_view(target)
-            await event.edit(_clip(f"{line}{tail}", CARD_TEXT_LIMIT),
+            await _redraw(event, _clip(f"{line}{tail}", CARD_TEXT_LIMIT),
                              buttons=(order_rows or []) + [[Button.inline("◀️ К команде", "m:staff"),
                                                             Button.inline("🏠 Меню", "m:home")]])
             return
@@ -4178,7 +4210,7 @@ def run_control_bot() -> None:
         if action == "cd":
             await event.answer()
             text, rows = _order_card_view(order, ctx, await _claimant_names(client, order))
-            await event.edit(text, buttons=rows)
+            await _redraw(event, text, buttons=rows)
             return
 
         if action == "pk":
@@ -4187,7 +4219,7 @@ def run_control_bot() -> None:
                 return
             await event.answer()
             text, rows = await _picker_view(client, order, ctx, sender_id)
-            await event.edit(text, buttons=rows)
+            await _redraw(event, text, buttons=rows)
             return
 
         if action in ("to", "yto"):
@@ -4207,7 +4239,7 @@ def run_control_bot() -> None:
                     "уведомление, что заказ с него снят, новому — карточка заказа.",
                     "✅ Да, передать", _odata("yto", ctx, order_id, str(target)),
                     await _claimant_names(client, order))
-                await event.edit(text, buttons=rows)
+                await _redraw(event, text, buttons=rows)
                 return
             _, error = await _apply_reassign(client, order_id, target, sender_id)
             if error:
@@ -4215,7 +4247,7 @@ def run_control_bot() -> None:
                 return
             await event.answer()
             text, rows = await _order_done_view(client, order_id, ctx, f"👉 Передан: {name}", sender_id)
-            await event.edit(text, buttons=rows)
+            await _redraw(event, text, buttons=rows)
             return
 
         if action in ("fr", "yfr"):
@@ -4225,7 +4257,7 @@ def run_control_bot() -> None:
                     order, ctx, "↩️ Вернуть заказ в свободные? Он снимется с исполнителя, и всей "
                     "команде снова придёт оповещение с кнопкой «Взять».",
                     "✅ Да, в свободные", _odata("yfr", ctx, order_id), await _claimant_names(client, order))
-                await event.edit(text, buttons=rows)
+                await _redraw(event, text, buttons=rows)
                 return
             _, error = await _apply_reassign(client, order_id, None, sender_id)
             if error:
@@ -4233,7 +4265,7 @@ def run_control_bot() -> None:
                 return
             await event.answer()
             text, rows = await _order_done_view(client, order_id, ctx, "↩️ Возвращён в свободные", sender_id)
-            await event.edit(text, buttons=rows)
+            await _redraw(event, text, buttons=rows)
             return
 
         if action in ("pw", "ypw"):
@@ -4248,7 +4280,7 @@ def run_control_bot() -> None:
                     order, ctx, f"💸 Отметить, что исполнителю {writer} перевели {due} ₽? Сам перевод бот "
                     "не делает — только убирает строку из вкладки «Касса».",
                     "✅ Да, выплачено", _odata("ypw", ctx, order_id), await _claimant_names(client, order))
-                await event.edit(text, buttons=rows)
+                await _redraw(event, text, buttons=rows)
                 return
             _, error = _apply_paid_writer(order_id)
             if error:
@@ -4256,7 +4288,7 @@ def run_control_bot() -> None:
                 return
             await event.answer()
             text, rows = await _order_done_view(client, order_id, ctx, "💸 Выплата исполнителю отмечена", sender_id)
-            await event.edit(text, buttons=rows)
+            await _redraw(event, text, buttons=rows)
             return
 
         if action in ("nd", "ynd"):
@@ -4275,7 +4307,7 @@ def run_control_bot() -> None:
                             "если клиент за это время напишет сам — не уйдёт.")
                 view_text, rows = _confirm_view(order, ctx, question, "✅ Да, напомнить", _odata("ynd", ctx, order_id),
                                                 await _claimant_names(client, order))
-                await event.edit(view_text, buttons=rows)
+                await _redraw(event, view_text, buttons=rows)
                 return
             if not db.request_manual_nudge(order_id, sender_id):
                 await event.answer("Напоминание уже поставлено в очередь или уже было.", alert=True)
@@ -4283,7 +4315,7 @@ def run_control_bot() -> None:
             await event.answer()
             view_text, rows = await _order_done_view(client, order_id, ctx,
                                                      "📨 Напоминание клиенту поставлено в очередь", sender_id)
-            await event.edit(view_text, buttons=rows)
+            await _redraw(event, view_text, buttons=rows)
             return
 
         if action in ("cx", "ycx"):
@@ -4300,14 +4332,14 @@ def run_control_bot() -> None:
                             f"если он напишет снова, «{persona}» увидит, что заказ отменён.")
                 text, rows = _confirm_view(order, ctx, question, "✅ Да, отменить", _odata("ycx", ctx, order_id),
                                            await _claimant_names(client, order))
-                await event.edit(text, buttons=rows)
+                await _redraw(event, text, buttons=rows)
                 return
             if not await asyncio.to_thread(_apply_admin_cancel, order_id, sender_id):
                 await event.answer(ADMIN_CANCEL_REFUSED, alert=True)
                 return
             await event.answer()
             text, rows = await _order_done_view(client, order_id, ctx, "✖️ Заказ отменён", sender_id)
-            await event.edit(text, buttons=rows)
+            await _redraw(event, text, buttons=rows)
             return
 
         if action in ("pz", "rs"):
@@ -4323,7 +4355,7 @@ def run_control_bot() -> None:
                 stamp = "▶️ Бот снова отвечает в чате"
             await event.answer()
             text, rows = await _order_done_view(client, order_id, ctx, stamp, sender_id)
-            await event.edit(text, buttons=rows)
+            await _redraw(event, text, buttons=rows)
             return
 
         await event.answer(STALE_CARD_TEXT, alert=True)
@@ -4351,7 +4383,7 @@ def run_control_bot() -> None:
             await _submit_cancel(sender_id)  # незаконченный черновик сдачи иначе остался бы на диске
             db.set_pending_admin_input(sender_id, RELEASE_REASON_KIND, order_id)
             await event.answer()
-            await event.edit(
+            await _redraw(event,
                 f"🙅 Отказ от заказа\n\n{_short_card(order, 'worker')}\n\n"
                 "Напишите коротко, почему отказываетесь. Это увидят только админы.\n\n"
                 "Пока админ не ответит, заказ остаётся за вами — продолжайте работу по нему.",
@@ -4380,7 +4412,7 @@ def run_control_bot() -> None:
             writer = names.get(order["claimed_by"]) or "исполнителя"
             db.set_pending_admin_input(sender_id, RELEASE_KEEP_KIND, order_id)
             await event.answer()
-            await event.edit(
+            await _redraw(event,
                 f"{_short_card(order, 'admin', names)}\n\n✋ Оставить заказ у {writer}?\n\n"
                 "Можно написать исполнителю комментарий следующим сообщением — его увидит только он. "
                 "Или нажмите «✅ Оставить без комментария».",
@@ -4416,14 +4448,7 @@ def run_control_bot() -> None:
             await event.answer("Этот заказ закреплён не за вами.", alert=True)
             return
         files = _uploaded_files(order["persona"], order["chat_id"], order.get("order_started_at"), order.get("order_id"))
-        if not files:
-            await event.answer("Файлов нет.", alert=True)
-            return
-        await event.answer()
-        try:
-            await send_files(client, event.sender_id, files, f"Файлы: {briefs.title(order_id)}")
-        except Exception:
-            logger.exception("Failed to resend files for order_id=%s to sender=%s", order_id, event.sender_id)
+        await _show_files(client, event, files, f"Файлы: {briefs.title(order_id)}")
 
     @client.on(events.CallbackQuery(pattern=rb"^claim:(.+)$"))
     async def _cb_claim(event: events.CallbackQuery.Event) -> None:
@@ -4433,12 +4458,14 @@ def run_control_bot() -> None:
         order_id = event.pattern_match.group(1).decode()
         won = await _apply_claim(client, order_id, event.sender_id)
         if not won:
-            await event.answer("Уже кто-то забрал этот заказ.", alert=True)
+            order = db.get_order(order_id)
+            free = order and not order["claimed_by"]
+            await event.answer("Этот заказ уже закрыт." if free or not order else "Уже кто-то забрал этот заказ.", alert=True)
             return
         await event.answer("Заказ закреплён за вами.")
         try:
             text, buttons = _claimed_card(db.get_order(order_id), event.sender_id)
-            await event.edit(text, buttons=buttons)
+            await _redraw(event, text, buttons=buttons)
         except Exception:
             logger.exception("Failed to edit claim message for order_id=%s", order_id)
 
@@ -4547,7 +4574,7 @@ def run_control_bot() -> None:
             note = "✅ Уйдёт клиенту в течение минуты." if preview else "✅ Отправлено на проверку администратору."
         try:
             msg = await event.get_message()
-            await event.edit(f"{msg.text}\n\n{note}", buttons=None)
+            await _redraw(event, f"{msg.text}\n\n{note}", buttons=None)
         except Exception:
             logger.exception("Failed to edit submit message for order_id=%s", order_id)
 
@@ -4570,8 +4597,8 @@ def run_control_bot() -> None:
             await event.answer("Нет доступа.", alert=True)
             return
         order_id = event.pattern_match.group(1).decode()
-        if db.get_order(order_id) is None:
-            await event.answer("Заказ не найден.", alert=True)
+        if error := _review_over(db.get_order(order_id), "d"):
+            await event.answer(error[:200], alert=True)
             return
         db.set_pending_admin_input(event.sender_id, "reject_delivery", order_id)
         await event.answer()
@@ -4652,7 +4679,7 @@ def run_control_bot() -> None:
         await event.answer()
         try:
             msg = await event.get_message()
-            await event.edit(f"{msg.text}\n\n{note}", buttons=None)
+            await _redraw(event, f"{msg.text}\n\n{note}", buttons=None)
         except Exception:
             logger.exception("Failed to edit replace-draft message for order_id=%s", order_id)
 
@@ -4675,8 +4702,8 @@ def run_control_bot() -> None:
             await event.answer("Нет доступа.", alert=True)
             return
         order_id = event.pattern_match.group(1).decode()
-        if db.get_order(order_id) is None:
-            await event.answer("Заказ не найден.", alert=True)
+        if error := _review_over(db.get_order(order_id), "r"):
+            await event.answer(error[:200], alert=True)
             return
         db.set_pending_admin_input(event.sender_id, "reject_reply", order_id)
         await event.answer()
@@ -4716,8 +4743,7 @@ def run_control_bot() -> None:
             await event.answer("Такой оплаты нет.", alert=True)
             return
         if action == "file":
-            await event.answer()
-            await send_files(client, event.sender_id, payment["receipts"], "Чек клиента")
+            await _show_files(client, event, payment["receipts"], "Чек клиента")
             return
         if payment["decision"]:
             await event.answer(f"Уже решено: {_money_stamp(payment, await _display_name(client, payment['decided_by']))}", alert=True)
@@ -4727,7 +4753,7 @@ def run_control_bot() -> None:
             stamp = await _money_decide(client, payment_id, action[:-1], event.sender_id)
             await event.answer(stamp[:200])
             text = _money_card(db.get_payment(payment_id))[0]
-            await event.edit(text, buttons=menu)       # карточка могла быть открыта и из «Ждут решения»
+            await _redraw(event, text, buttons=menu)       # карточка могла быть открыта и из «Ждут решения»
             return
         if action == "sum":
             db.set_pending_admin_input(event.sender_id, MONEY_SUM_KIND, str(payment_id))
@@ -4739,7 +4765,7 @@ def run_control_bot() -> None:
             payment["muted"] = 1
         await event.answer("Напоминаний больше не будет. Карточка осталась в «Ждут решения»." if action == "mute" else None)
         text, buttons = _money_card(payment, action if action in ("yes", "no") else "")
-        await event.edit(text, buttons=buttons + menu)
+        await _redraw(event, text, buttons=buttons + menu)
 
     @client.on(events.CallbackQuery(pattern=rb"^ask:([a-z]+!?|take\d+):(\d+)$"))
     async def _cb_ask(event: events.CallbackQuery.Event) -> None:
@@ -4756,8 +4782,7 @@ def run_control_bot() -> None:
             await event.respond(f"Напишите правило одной фразой, без этого клиента. Например:\n«{_one_line(q['answer'], 300)}»", buttons=[_cancel_row(ASK_RULE_KIND)])
             return
         if action == "show":
-            await event.answer()
-            await send_files(client, sender_id, q["payload"].get("files") or [], "Чек клиента")
+            await _show_files(client, event, q["payload"].get("files"), "Чек клиента")
             return
         if q["decision"]:
             await event.answer(f"Уже решено: {_ask_stamp(q)}"[:200], alert=True)
@@ -4785,7 +4810,7 @@ def run_control_bot() -> None:
             await event.answer(stamp[:200])
             text = _ask_card(db.get_question(question_id))[0]
             try:
-                await event.edit(text if q["audience"] == "admin" else f"{text}\n\n{stamp}", buttons=menu or None)
+                await _redraw(event, text if q["audience"] == "admin" else f"{text}\n\n{stamp}", buttons=menu or None)
             except MessageNotModifiedError:     # эту карточку уже обновил _ask_decide
                 pass
             return
@@ -4794,7 +4819,7 @@ def run_control_bot() -> None:
             q["muted"] = 1
         await event.answer("Напоминаний больше не будет. Карточка осталась в «Ждут решения»." if action == "mute" else None)
         text, buttons = _ask_card(q, confirm=action == "refunded")
-        await event.edit(text, buttons=buttons + menu)
+        await _redraw(event, text, buttons=buttons + menu)
 
     @client.on(events.CallbackQuery(pattern=rb"^rule:(list|del):(\d+)$"))
     async def _cb_rules(event: events.CallbackQuery.Event) -> None:
@@ -4805,7 +4830,7 @@ def run_control_bot() -> None:
             db.remove_rule(int(event.pattern_match.group(2)))
         await event.answer()
         text, buttons = _rules_view()
-        await event.edit(text, buttons=buttons)
+        await _redraw(event, text, buttons=buttons)
 
     @client.on(events.CallbackQuery(pattern=rb"^pause_payment:(.+)$"))
     async def _cb_pause_payment(event: events.CallbackQuery.Event) -> None:
