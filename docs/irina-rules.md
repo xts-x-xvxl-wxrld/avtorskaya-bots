@@ -89,7 +89,7 @@ The new loop (#97, `bot/one_loop.py`) is built from this page only. Change the p
 ## When she asks the team
 
 She decides everything the rules above cover. She asks only about: money back, or cancelling an order that is paid or has a receipt; a real
-complaint or threat; corrections after the guarantee; a price that is in no rule (article, practice report, реферат over 80%, any kind of work the
+complaint or threat; a part of a paid work that is still being written; less work than was paid for; corrections after the guarantee; a price that is in no rule (article, practice report, реферат over 80%, any kind of work the
 price list does not name); money sent for an order that is not waiting for it; a fact about us she does not know (receipt, contract); something no
 rule covers. **S, D (2026-12-26, 2026-12-27)** She promises nothing while she asks: «Узнаю по чеку и напишу». Special terms she declines herself. **D**
 

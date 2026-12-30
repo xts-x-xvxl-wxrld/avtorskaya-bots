@@ -5448,6 +5448,35 @@ the model were replayed with pretend clients (13 chats, about $0.03). #20, #106,
 
 Tests: `tests/test_old_problems.py`. One check in `tests/test_client_files.py` repeated the old wording of item 4 and was changed with it.
 
+## 138. Her instructions disagreed with each other in ten places — FIXED 2026-12-30 (offline tests and 11 replayed chats, not deployed)
+
+All texts the model reads were put side by side: the main instructions, action descriptions, notes that actions return, news about team decisions,
+file descriptions, reply checks, the rules page and the tone guide. The cause of most disagreements is one: the notes of the old code still reach the new
+loop, and nothing compared a note with the rules.
+
+**Dead ends.** A note told her to use an action she does not have.
+1. The topic of a priced order becomes technical: the note said `call_person`, which exists only in the old loop. She is now told that we do not take
+   such works and that the order stays as it was. The same check now covers an order whose price a person named; there a technical topic went through.
+2. A wrong date in a paid order said `update_order`; missing requisites or writer said `escalate_to_admin`; `save_order`. `one_loop.own_tools`
+   translates the old notes to her own actions.
+3. The description of the deadline field pointed to a «Состояние заказа» block that is called «[Сейчас]» here.
+
+**Opposite orders.**
+4. Less work than was paid for: one note said «ask_team, other», the next one refused the question once («точно ли нужно?»). If the code itself sent her
+   to ask, it is not questioned.
+5. Remarks to a shown part go through `request_correction`, but its description said «only finished work».
+6. «ask_team only for…» left out showing a part of the work, which the conditions above it send to the team.
+7. After counting an extra payment the note told her to ask the client if they agree, the style rules forbid such questions. Now: name it and wait.
+
+**Forbidden words in her own notes.** 8. Eight notes mentioned the writer («Исполнитель его пока не увидит», «исполнитель уже пишет»…), the word she must never say
+(#127). 9. Two said «цену назвала команда». 10. The tone guide still described the old path (voice messages, previews, balance before the work): marked.
+
+**So it does not come back.** `tests/test_instructions_agree.py`: every note goes through the same word checks as her replies, and every action a note names must be in
+her list. 7 of its 8 tests fail on the old code.
+
+**Open, for the owner.** A client objects to a price that an admin named: the code gives no discount (#114), the rules page promises 10% on the first order
+and names no exception. Not changed.
+
 ---
 
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
@@ -5586,3 +5615,4 @@ The outside alarm of #129 is on since 2026-12-29: `WATCHDOG_PING_URL` is set; tw
 #136 fixed 2026-12-30 (offline tests 1419/1419, not deployed): voice messages are marked as listened, and one sent while she answers is heard.
 #136 deployed 2026-12-30 21:10 MSK at the owner's request (branch code-decides ba44627, not master; bot/inbox.py, one_loop.py, presence.py, voice.py; both bots restarted, no errors; backup /root/predeploy-136-20261230-211016). The alarm check passed 23 of 23. Not tested on live Telegram yet.
 #137 fixed 2026-12-30 (offline tests 1430/1430, not deployed): the seven old open entries (#20, #65, #105, #106, #109, #110, #112) checked on today's code; what was still broken is fixed.
+#138 fixed 2026-12-30 (offline tests 1438/1438 and replay, not deployed): her instruction texts agree with each other, a test keeps it so.

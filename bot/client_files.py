@@ -51,7 +51,7 @@ def _receipt_text(entry: dict) -> str:
     if amount := amount_on(entry):
         return f"чек перевода на {amount} ₽"
     if not_a_receipt(entry):
-        return "изображение, но не чек перевода. Исполнитель его пока не увидит: это материалы к работе — вызови file_for_order"
+        return "изображение, но не чек перевода. К заказу он пока не приложен: это материалы к работе — вызови file_for_order"
     return "похоже на чек, но суммы не видно"
 
 
@@ -147,7 +147,7 @@ async def describe(key: str, chat_id: int, session: dict, paths: list[str], turn
         if fact:
             _use(entry, fact)
             if entry.get("receipt"):
-                entry["text"] += ". Это не чек. Исполнитель его пока не увидит: материалы к работе — вызови file_for_order"
+                entry["text"] += ". Это не чек. К заказу он пока не приложен: материалы к работе — вызови file_for_order"
     return out
 
 
