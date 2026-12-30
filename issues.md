@@ -5401,7 +5401,7 @@ handing in work and declining work. Not pressed live: «Назвать цену�
 A question with broken data (made by the test itself) could not be applied; after three tries the admins got «Ирина не смогла ответить», as intended.
 Swapping the database made the watchdog send one false «База заказов не читается»: stop `bots-watchdog.timer` before any such swap.
 
-## 136. Voice messages keep the «not listened» dot, and one sent mid-answer was lost — FIXED 2026-12-30 (offline tests, not deployed)
+## 136. Voice messages keep the «not listened» dot, and one sent mid-answer was lost — DEPLOYED 2026-12-30 (branch `code-decides`)
 
 **Wrong.** The owner's screenshot: Irina answered three voice messages, and all three still show the dot. `send_read_acknowledge` marks the chat as read;
 «listened» is a separate request to Telegram, and nobody sent it. A person cannot answer a recording without playing it.
@@ -5550,3 +5550,4 @@ The outside alarm of #129 is on since 2026-12-29: `WATCHDOG_PING_URL` is set; tw
 #135 fixed 2026-12-30 (offline tests 1414/1414, not deployed): every button of the team bot is pressed by a test, and what broke is repaired.
 #135 deployed 2026-12-30 20:20 MSK at the owner's request (branch code-decides c3ce0ad, not master; bot/control_bot.py and bot/db.py; both bots restarted, no errors; backup /root/predeploy-135-20261230-182004). The alarm check passed 23 of 23, also after the test. Tested on live Telegram the same evening with a test database, see the entry.
 #136 fixed 2026-12-30 (offline tests 1419/1419, not deployed): voice messages are marked as listened, and one sent while she answers is heard.
+#136 deployed 2026-12-30 21:10 MSK at the owner's request (branch code-decides ba44627, not master; bot/inbox.py, one_loop.py, presence.py, voice.py; both bots restarted, no errors; backup /root/predeploy-136-20261230-211016). The alarm check passed 23 of 23. Not tested on live Telegram yet.
