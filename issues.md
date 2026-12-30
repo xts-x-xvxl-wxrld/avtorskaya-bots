@@ -5370,7 +5370,7 @@ ready-made phrases from the code, not the model. In talk Irina asked to confirm 
 
 ---
 
-## 135. Every button of the team bot is pressed by a test — FIXED 2026-12-30 (offline tests, not deployed)
+## 135. Every button of the team bot is pressed by a test — DEPLOYED 2026-12-30 (branch `code-decides`)
 
 **Wrong.** Eleven of the 24 button handlers and eight typed commands had never been run by a test. Pressing all of them showed:
 
@@ -5391,7 +5391,15 @@ shown is pressed, asked-for answers are given, and the buttons of the answers ar
 was cancelled and after it is gone. It fails on an error, silence, a repeated message, a leak to a non-admin, a text or button over Telegram's limits.
 A new button that it cannot reach fails it too, with the line number.
 
-**Checked.** Suite 1414/1414; on the code before this entry the new test fails with 29 findings. Telegram itself is a stand-in: not tried live.
+**Checked.** Suite 1414/1414; on the code before this entry the new test fails with 29 findings. Telegram itself is a stand-in there.
+
+**Live 2026-12-30** (production bots on a separate test database, the owner's Telegram; the real database put back and compared, 13 orders, identical).
+Pressed twice where it matters: take an order, «На доработку» with a photo, a missing file, «Стандартный текст», «Оплаты нет», «Оплата нашлась», «Деньги пришли»,
+the suggested price, «Успею», «Показать часть», «Включить бота», «Одобрить», decline and «В свободные». Every action happened once, the client got one message for each.
+The same account without admin rights: only free and own orders, no client name, money or receipt; an old admin card answers «Нет доступа», `/pause` is ignored,
+handing in work and declining work. Not pressed live: «Назвать цену», «Не успею», «Передать», «Отменить заказ», «Исполнителю оплачено» and the answer to corrections.
+A question with broken data (made by the test itself) could not be applied; after three tries the admins got «Ирина не смогла ответить», as intended.
+Swapping the database made the watchdog send one false «База заказов не читается»: stop `bots-watchdog.timer` before any such swap.
 
 ---
 
@@ -5527,3 +5535,4 @@ The outside alarm of #129 is on since 2026-12-29: `WATCHDOG_PING_URL` is set; tw
 #134 fixed 2026-12-29 (offline tests 1413/1413, not deployed): messages that looked automated, needless questions.
 #133 and #134 deployed 2026-12-30 01:00 MSK at the owner's request (branch code-decides b43b805, not master; five bot files and the tone guide; both bots restarted, no errors in the log; 143 affected tests passed in a server copy; backup /root/predeploy-134-20261230-010049). The alarm check passed 23 of 23. Not tested on live Telegram.
 #135 fixed 2026-12-30 (offline tests 1414/1414, not deployed): every button of the team bot is pressed by a test, and what broke is repaired.
+#135 deployed 2026-12-30 20:20 MSK at the owner's request (branch code-decides c3ce0ad, not master; bot/control_bot.py and bot/db.py; both bots restarted, no errors; backup /root/predeploy-135-20261230-182004). The alarm check passed 23 of 23, also after the test. Tested on live Telegram the same evening with a test database, see the entry.
