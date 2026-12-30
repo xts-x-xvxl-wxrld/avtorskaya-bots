@@ -2514,6 +2514,16 @@ async def _notify_pending_deliveries(client: TelegramClient) -> None:
         _save(session)
 
 
+def _reply_warnings(session: dict) -> str:
+    """Что в ответе исполнителя клиенту видеть нельзя или нечего (issues.md #112). Решает админ: слова уходят как есть."""
+    text, lines = session.get("worker_reply_text") or "", []
+    if agent._for_writer(text, {}) != text.strip():
+        lines.append("⚠️ В тексте похоже есть контакт (телефон, @ник, почта или ссылка): клиент его увидит")
+    if not session["worker_reply_paths"] and re.search(r"\bфайл|во вложени|прикреп|прилага|приложил", text, re.IGNORECASE):
+        lines.append("⚠️ Исполнитель пишет о файле, а файла нет")
+    return "\n\n" + "\n".join(lines) if lines else ""
+
+
 def _reply_review_card(session: dict, names: dict | None = None,
                        full: bool = False) -> tuple[str, list, list]:
     """Тот же принцип, что и _deliverable_review_card, но для ответа на правки."""
@@ -2523,6 +2533,7 @@ def _reply_review_card(session: dict, names: dict | None = None,
         f"📨 Клиент получит этот текст как есть: "
         f"«{session.get('worker_reply_text') or DEFAULT_REVISION_REPLY_TEXT}»"
         f"{'' if session.get('worker_reply_text') else ' (исполнитель текста не написал — стандартный)'}"
+        f"{_reply_warnings(session)}"
     )
     buttons = [
         [Button.inline("✅ Одобрить", f"approve_reply:{session['order_id']}")],
@@ -3823,6 +3834,15 @@ def run_control_bot() -> None:
         kind = pending["kind"]
         order_id = pending["order_id"]
 
+        if text.startswith("/") and kind in CANCELLABLE_KINDS:
+            # Передумал: команда обработается своим хендлером. Но молчать нельзя — напечатанная после неё причина
+            # уходила в пустоту, а человек думал, что вернул работу (issues.md #112)
+            db.clear_pending_admin_input(sender_id)
+            if kind != "remove_writer" and _role_for(sender_id) is not None:
+                await event.respond("✖ Вы начали отвечать и не закончили, поэтому ничего не отправлено и не изменено. "
+                                    "Если это ещё нужно, нажмите ту же кнопку снова.")
+            return
+
         if kind in SUBMIT_LETTER_BY_KIND:
             # Черновик сдачи работы исполнителем (кнопки «📤 Сдать работу»/«📤 Ответить
             # на правки»). Альбом приходит как несколько NewMessage подряд — их
@@ -3836,10 +3856,6 @@ def run_control_bot() -> None:
             if not text:
                 await event.respond("Нужен @username текстом — или нажмите «✖ Отмена».", buttons=[_cancel_row(kind)])
                 return
-            if text.startswith("/"):
-                db.clear_pending_admin_input(sender_id)
-                return  # админ передумал/ввёл другую команду — она обработается своим хендлером
-
             if _role_for(sender_id) != "admin":
                 db.clear_pending_admin_input(sender_id)
                 return  # сняли с роли, пока ждали ответ
@@ -3874,20 +3890,18 @@ def run_control_bot() -> None:
             # Вопрос от убранной команды /remove_writer, оставшийся открытым с прошлой версии
             # бота. Убирают теперь кнопкой «➖ Убрать» с подтверждением (issues.md #40, шаг 4).
             db.clear_pending_admin_input(sender_id)
-            if text and not text.startswith("/"):
+            if text:
                 await event.respond("Убрать человека теперь можно кнопкой «➖ Убрать» на его карточке в "
                                     "«👥 Команда».", buttons=[[Button.inline("👥 Команда", "m:staff")]])
             return
 
         if kind in ("reject_delivery", "reject_reply"):
-            if text.startswith("/"):
-                db.clear_pending_admin_input(sender_id)
-                return
             if not text:        # прислали скриншот без подписи: раньше доработка молча терялась (issues.md #135)
                 await event.respond("Нужен текст: напишите, что доработать, — или нажмите «✖ Отмена».", buttons=[_cancel_row(kind)])
                 return
 
             db.clear_pending_admin_input(sender_id)
+            own_text = kind == "reject_delivery" and (db.get_order(order_id) or {}).get("client_delivery_text")
             if kind == "reject_delivery":
                 order, error = await _apply_reject_deliverable(client, order_id, text, sender_id)
             else:
@@ -3895,7 +3909,8 @@ def run_control_bot() -> None:
             if error:
                 await event.respond(error)
                 return
-            await event.respond(f"Возвращено исполнителю на доработку: {briefs.title(order)}")
+            await event.respond(f"Возвращено исполнителю на доработку: {briefs.title(order)}" + (
+                f"\n\nВаш текст клиенту снят вместе с этой версией. Нужен к новой — вставьте его снова:\n{own_text}" if own_text else ""))
             return
 
         if kind in (ASK_TEXT_KIND, ASK_PRICE_KIND, ASK_RULE_KIND):
@@ -3939,9 +3954,6 @@ def run_control_bot() -> None:
 
         if kind == RELEASE_REASON_KIND:
             # Причина «🙅 Отказаться» от исполнителя (issues.md #40, шаг 5).
-            if text.startswith("/"):
-                db.clear_pending_admin_input(sender_id)
-                return
             if not text:
                 await event.respond("Нужна причина обычным текстом — или нажмите «✖ Отмена».",
                                     buttons=[_cancel_row(RELEASE_REASON_KIND)])

@@ -116,6 +116,7 @@ def _fact_text(fact) -> str:
              (("page_count", "объём"), ("slide_count", "слайды")) if key in fact.hints]
     if "originality" in fact.hints:
         named.append(f"оригинальность: от {fact.hints['originality']}%")
+    named += [f"{label}: {value}" for label, value in (("тема", fact.topic), ("срок сдачи", fact.deadline)) if value]
     return f"требования к работе. {fact.summary}" + (f" ({'; '.join(named)})" if named else "")
 
 

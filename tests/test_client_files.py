@@ -123,7 +123,7 @@ class Guidelines(Files):
         self.course("in_progress", claimed_by=11, prepaid_amount=3500)
         _, session = await self.send("вот ещё требования", [self.docx()], describe(),
                                      text_resp("Спасибо, учту"), says(passed_to_writer=True))
-        self.assertIn("Исполнителю он уйдёт сам", self.now(1))
+        self.assertIn("Файл уже в работе", self.now(1))
         self.assertFalse(session["paused"])
         self.assertEqual(self.of("A"), ["metod.docx"])
 

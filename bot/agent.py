@@ -2983,6 +2983,8 @@ def _value_problem(key: str, value) -> str | None:
     if key == "deadline":
         return None
     text = str(value).strip()
+    if key == "originality" and any(int(n) > 100 for n in re.findall(r"(\d+)\s*(?:%|процент)", text) or re.findall(r"^\d+$", text)):
+        return "оригинальность не бывает больше 100%: скажи об этом клиенту и спроси, сколько нужно"      # issues.md #112
     if key == "referral":
         if _CONFIRMATION_RE.match(text) or _NO_REFERRAL_RE.match(text):
             return "это не имя и не ник того, кто порекомендовал (непустой referral записывается как рекомендация)"

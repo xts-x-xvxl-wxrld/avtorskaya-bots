@@ -31,6 +31,8 @@ SYSTEM = """Ты — модуль чтения файлов в сервисе п
 - page_min / page_max — сколько страниц должна быть работа по этим требованиям, только если это прямо написано («объём 6–7 страниц» → 6 и 7; «не менее 15 страниц» → 15 и пусто; «до 10 страниц» → пусто и 10; «20 страниц» → 20 и 20). Не считай страницы самого файла.
 - slide_min / slide_max — то же для числа слайдов презентации.
 - originality — минимальная оригинальность в процентах, только если она прямо указана («оригинальность не ниже 70%» → 70).
+- topic — тема работы, слово в слово, только если для работы указана одна определённая тема. Список тем на выбор, название дисциплины или самого документа — не тема.
+- deadline — срок сдачи работы, как он написан («14 февраля 2027 года»), только если он прямо указан. Дата документа, даты в теме и сроки консультаций — не срок.
 - summary — коротко, до 300 символов, по-русски: что за работа и главные требования (объём, оригинальность, структура, число источников, оформление, приложения). Без оценок и без советов. Для other — одной фразой, что это за файл.
 
 Чего в тексте нет — не заполняй и не угадывай."""
@@ -90,6 +92,8 @@ def tools() -> list[dict]:
                     "page_min": integer, "page_max": integer,
                     "slide_min": integer, "slide_max": integer,
                     "originality": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "topic": {"type": "string"},
+                    "deadline": {"type": "string"},
                     "summary": {"type": "string"},
                 },
                 "required": ["kind", "summary"],
@@ -114,6 +118,8 @@ class FileFacts:
     kind: str
     summary: str
     hints: dict      # {"page_count": [min, max], "slide_count": [min, max], "originality": n}
+    topic: str = ""
+    deadline: str = ""      # как в файле; дату из него записывает модель, ведущая чат (issues.md #65)
 
 
 def _int(value, low: int, high: int) -> int | None:
@@ -159,7 +165,9 @@ def parse(file_name: str, args: dict | None, sanitize=lambda s: s) -> FileFacts 
             hints["slide_count"] = slides
         if originality:
             hints["originality"] = originality
-    return FileFacts(file_name, args["kind"], summary, hints)
+    topic, deadline = (re.sub(r"\s+", " ", sanitize(str(args.get(k) or ""))).strip()[:limit] if args["kind"] == REQUIREMENTS else ""
+                       for k, limit in (("topic", SUMMARY_LIMIT), ("deadline", 60)))
+    return FileFacts(file_name, args["kind"], summary, hints, topic, deadline)
 
 
 def methodics_note(facts: FileFacts) -> str:

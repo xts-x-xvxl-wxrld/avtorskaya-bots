@@ -677,7 +677,7 @@ actual plan/quota before relying on this bot for real traffic, since even
 with the retry/backoff above, a single normal order-collection turn can
 still take 20-60+ seconds longer than expected if it collides with the cap.
 
-## 20. Possible cross-process lost update on the session row — OPEN, instrumented; first check 2026-12-15 inconclusive (too little traffic)
+## 20. Possible cross-process lost update on the session row — FIXED (built earlier, checked 2026-12-30, see the end of the entry)
 
 Found in the pre-deploy design review by reading the code; **not reproduced on
 real traffic**. `db.save_session` rewrites the whole `sessions` row from a snapshot
@@ -769,6 +769,8 @@ number of staff pressing buttons (#40 adds more control-bot writes).
 #31–#35 and #37. Build it on its own branch before the team or traffic grows noticeably, or
 immediately if the log records a real overwrite. Re-check the log after a few dozen real
 orders.
+
+**Checked again 2026-12-30 (#137):** the planned design is in `db._save`: only the fields this side changed are written, messages of both sides are kept, and a warning is logged only when both changed the same field. Covered by `tests/test_lost_update_log.py`. The server has 4 warnings, all on 2026-12-26, and none since.
 
 ## 21. Chat model skips `update_order` on single-field turns — order data never saved — FIXED (code-side capture), not yet deployed
 
@@ -3477,7 +3479,7 @@ text. In focus was the delivered курсовая. Irina asked «Вижу, чт�
 - **Topic and deadline are still asked.** Only page count and originality are taken from files (#65).
 - **Not checked on the real model or live Telegram.**
 
-## 65. Topic and deadline in the client's files are still asked for — OPEN
+## 65. Topic and deadline in the client's files are still asked for — FIXED 2026-12-30 with #137 (offline tests and real models, not deployed)
 
 Even with the files read (#64), `describe_file` returns only `kind`, page/slide range, originality and a
 summary, and the details step asks topic and deadline with the ready-made questions. In the live test
@@ -3486,6 +3488,8 @@ is the limit noted in #45 («Deadline, work type and topic from the file are onl
 **Fix idea:** have `describe_file` also return `topic` and `deadline`, and offer them the way page count
 and originality are offered («В задании указана тема «…» — верно?»), recorded only after the client's
 yes. It changes what the reader records, so it needs the owner's yes.
+
+**Checked again 2026-12-30 (#137):** replayed: with both in the file she said «в задании не вижу срока». `describe_file` now returns `topic` and `deadline`, she sees them with the file and saves them like the volume. Replayed twice: the price came at once, without a question.
 
 ## 66. «Доплатил» was not recorded the first time; Irina promised files «автоматически» — FIXED 2026-12-23; DEPLOYED 2026-12-23 ~18:22 MSK
 
@@ -4825,7 +4829,7 @@ The same conversation replayed locally on real models. First replay (2 runs): on
 locked cancellation. After fixing them, 2 runs of 2: right totals, 2000 refused, 5750 accepted for both orders, the third cancelled, no repeated
 pause. Chats 7, 8, 36, 45, 53, 54, 56, 58 also right (`$0.082` in total). Offline tests 1135/1135.
 
-## 105. Small things from the live test — OPEN
+## 105. Small things from the live test — FIXED 2026-12-30 with #137 (offline tests and real models, not deployed)
 
 - «Передам файл исполнителю» was said while the file was not sent (an admin was asked first). Seen again in the replay: after the switch-on she
   promises to pass the file, but it is not queued for the writer.
@@ -4835,10 +4839,14 @@ pause. Chats 7, 8, 36, 45, 53, 54, 56, 58 also right (`$0.082` in total). Offlin
 
 Live test 2026-12-26, 04:15-05:14 MSK (6748c2b, one test chat, a difficult client plus the staff bot): one order went from the prepayment to delivery and a correction round; the others were paid, changed, cancelled or refused. 26 turns, 14 pauses, $0.033, no crashes or restarts. #103 works live: one 5750 ₽ transfer was credited to two orders and the third was cancelled. Found #106-#112.
 
-## 106. She says the work has started on an order nobody paid for — OPEN
+**Checked again 2026-12-30 (#137):** the guarantee, the topic of a new реферат and the file are right in the replay. The tool's own note still told her to promise «передам», against #127; now «учтёшь». «Вы бот?»: she answered «я виртуальный помощник» and «я программа». Left as it is: it is true, and she must not claim to be a person.
+
+## 106. She says the work has started on an order nobody paid for — FIXED with #120 (checked 2026-12-30)
 
 Essay cancelled by the admin, client: «ок подтверждаю 2600, 1300 уже перевел». After «▶️ Включить бота»: «Спасибо, начинаем эссе. Остаток 1 300 ₽». The order was `collecting`, no price, no payment, no writer; due the next day.
 Cause: `claims_problem` accepts "paid / started" if **any** order in the chat is paid, not the one she speaks about. "Cancelled" is checked the same way.
+
+**Checked again 2026-12-30 (#137):** replayed on a cancelled and on an unpaid essay next to a paid курсовая: «пока не приступила, жду предоплату 650 ₽». `claims_problem` looks at the order she speaks about.
 
 ## 107. A client message is lost for good after a pause — FIXED 2026-12-26 with #113 (offline tests, not deployed)
 
@@ -4854,22 +4862,26 @@ Cause: `claims_problem` accepts "paid / started" if **any** order in the chat is
 - «я уже всё оплатил, 5750»: it was the two prepayments; she could have said so and named the remaining 2250, but called a person.
 - Receipt with another recipient: she says the sum and recipient "are not visible", which is false. The model is not told the date, so today's date was read as "in the future".
 
-## 109. The admin cannot finish a payment case from the staff bot — OPEN
+## 109. The admin cannot finish a payment case from the staff bot — FIXED with #113 (checked 2026-12-30 by reading the code and in the live walk of #135)
 
 - «Включить бота» on a payment question pauses the chat again a minute later (3 of 3), though the card says the bot will answer.
 - No button "money received", no cancel or refund for an order after the payment details were sent.
 - The card shows the focus order, not the disputed one (3 times): реферат dispute → card of the диплом; эссе dispute → card of the реферат. It said «Предложена скидка» when none was given.
 - Each pause tells the writers of all the client's orders to stop, each switch-on to go on: up to 14 pairs of messages in an hour about work that had nothing to do with it.
 
-## 110. Two checks contradict each other and the client gets nothing — OPEN
+**Checked again 2026-12-30 (#137):** payment questions no longer pause the chat; the card has «Деньги пришли», «Не пришли», «Пришла другая сумма», a refund button on the question card, and names the orders of this transfer.
+
+## 110. Two checks contradict each other and the client gets nothing — FIXED with the new loop (checked 2026-12-30)
 
 The price changed and `call_person` was called in one turn. One check demands the new price in the reply, `NO_PROMISE` demands a promise without a refusal; each rewrite satisfied one of them, three attempts were used up, nothing was sent. Seen once as silence and once as a near miss.
+
+**Checked again 2026-12-30 (#137):** a new price together with a question to the team, and with a refused question, both got an answer. `NO_PROMISE` is gone; hints are given once and do not block.
 
 ## 111. The finished work is sent on the word «доплатил» — FIXED 2026-12-26 with #113 (offline tests and real models, not deployed)
 
 No receipt, 04:45 at night: the file was sent about a minute after the payment was marked (`check_final_release`, by design since #7). An admin has to press «Оплаты нет» within that minute. Options: wait for an admin's button, or send at once only with a receipt that fits.
 
-## 112. Smaller findings of the same test — OPEN
+## 112. Smaller findings of the same test — FIXED 2026-12-30 with #137 (offline tests and real models, not deployed)
 
 - Originality 150% was saved and quoted; corrected only when the client asked.
 - «60 страниц будет дешевле, чем 70» without counting: both cost 41600 ₽.
@@ -4879,6 +4891,8 @@ No receipt, 04:45 at night: the file was sent about a minute after the payment w
 - «Передам файл исполнителю, но использовать его не получится», and the file was not passed on (#105).
 - Payment-pause texts are fixed phrases: «По заказу «…»: добрый день! … ваш».
 - Staff bot: `/menu` silently drops an unfinished «На доработку», and the reason typed after it is ignored without a reply; the custom client text is lost after a rework; the correction card does not warn about a missing file or a writer's contact; the payment card shows raw JSON and one order's share instead of the sum on the receipt; after «Взять заказ» the card still says «Свободен» and has no next button.
+
+**Checked again 2026-12-30 (#137):** already gone: the uncounted price (60 and 65 pages are counted), the edited message (`inbox.edited`), the burst (six messages, one answer), the payment card, the card after «Взять заказ» (#124). Fixed now: originality over 100%, talk about internal instructions, `/menu` in the middle of an answer, the admin's own text after a rework, warnings on the card of a correction reply. See #137.
 
 ## 113. New core: one queue per chat, payment by an admin's button, questions instead of pauses — STEPS 1 AND 2 BUILT 2026-12-26 (offline tests and real models, not deployed)
 
@@ -5416,6 +5430,26 @@ Not tried on live Telegram.
 
 ---
 
+## 137. The old open entries, checked on today's code — FIXED 2026-12-30 (offline tests 1430/1430 and real models, not deployed)
+
+Seven entries (#20, #65, #105, #106, #109, #110, #112) were still OPEN from before the new loop. Each was read against the code, and those that depend on
+the model were replayed with pretend clients (13 chats, about $0.03). #20, #106, #109 and #110 were already solved by later work. Fixed now:
+
+1. **Topic and deadline in the client's file** (#65): `methodics.describe_file` returns them, only for guidelines and only when written there. A list of
+   topics or the name of a subject is not a topic. Five other files, read twice each, returned neither.
+2. **Originality over 100%** is not saved (`agent._value_problem`); she says so and asks.
+3. **«Внутренние инструкции не показываю»**: asked for them, she goes back to the order.
+4. **The note about a file** told her to say «передам», which another check forbids (#127). Now «учтёшь».
+5. **Staff bot, a command in the middle of an answer** (`/menu` after «❌ На доработку», «✍️ Ответить» and the rest): it used to drop the question silently,
+   and the reason typed next went nowhere. Now it says that nothing was sent.
+6. **Staff bot, the admin's own text to the client** is still taken off with the rejected version (#29), but the answer shows it, so it can be pasted again.
+7. **Staff bot, the card of a reply to corrections** warns when the writer's text has a contact in it or speaks of a file that is not there. The client gets
+   that text as it is.
+
+Tests: `tests/test_old_problems.py`. One check in `tests/test_client_files.py` repeated the old wording of item 4 and was changed with it.
+
+---
+
 #1–#14 fixed. #15 informational only (no fix planned). #16 fixed and
 confirmed via live testing on both 2026-09-25 (bug reproduced, two
 insufficient fix attempts) and 2026-09-26 (final fix verified live against
@@ -5551,3 +5585,4 @@ The outside alarm of #129 is on since 2026-12-29: `WATCHDOG_PING_URL` is set; tw
 #135 deployed 2026-12-30 20:20 MSK at the owner's request (branch code-decides c3ce0ad, not master; bot/control_bot.py and bot/db.py; both bots restarted, no errors; backup /root/predeploy-135-20261230-182004). The alarm check passed 23 of 23, also after the test. Tested on live Telegram the same evening with a test database, see the entry.
 #136 fixed 2026-12-30 (offline tests 1419/1419, not deployed): voice messages are marked as listened, and one sent while she answers is heard.
 #136 deployed 2026-12-30 21:10 MSK at the owner's request (branch code-decides ba44627, not master; bot/inbox.py, one_loop.py, presence.py, voice.py; both bots restarted, no errors; backup /root/predeploy-136-20261230-211016). The alarm check passed 23 of 23. Not tested on live Telegram yet.
+#137 fixed 2026-12-30 (offline tests 1430/1430, not deployed): the seven old open entries (#20, #65, #105, #106, #109, #110, #112) checked on today's code; what was still broken is fixed.
